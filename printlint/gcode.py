@@ -11,6 +11,7 @@ Distilled from real Bambu P1S / OrcaSlicer / PrusaSlicer printing lessons:
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import re
@@ -156,7 +157,7 @@ class GcodeAnalysis:
 
 
 _NUM_RE = re.compile(r"([XYZEIJRFSP])([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORECASE)
-_TOTAL_FILAMENT_G_RE = re.compile(r"total filament weight \[g\]\s*[:=]\s*([\d.]+)", re.IGNORECASE)
+_TOTAL_FILAMENT_G_RE = re.compile(r"total filament weight \[g\]\s*[:=]\s*([\d.,;\s]+)", re.IGNORECASE)
 _FILAMENT_USED_G_RE = re.compile(r"(?:filament used \[g\]|filament weight \[g\])\s*[:=]\s*([\d.,;\s]+)", re.IGNORECASE)
 _TIME_RE = re.compile(
     r"(?:estimated printing time[^:=]*|model printing time|total estimated time)\s*[:=]\s*(.+)", re.IGNORECASE
@@ -452,6 +453,7 @@ def _parse_duration_s(raw: str) -> float | None:
 
 MAX_GCODE_META_BYTES = 16 * 1024 * 1024  # 16 MiB cap for XML/JSON metadata inside .gcode.3mf
 MAX_GCODE_TOTAL_BYTES = 128 * 1024 * 1024  # 128 MiB total decompressed G-code cap
+MAX_GCODE_LINES = 10_000_000  # 10M line cap to bound pathological comment-only archives
 
 
 def _read_zip_member_limited(
@@ -661,56 +663,78 @@ def _parse_gcode_text(
     seg_stride = 1
     seg_seen = 0
 
-    for raw_line in text.splitlines():
+    line_count = 0
+    for raw_line in io.StringIO(text):
+        line_count += 1
+        if line_count > MAX_GCODE_LINES:
+            raise ValueError(f"{source}: G-code exceeds {MAX_GCODE_LINES} line cap")
         line = raw_line.strip()
         if not line:
             continue
         if line.startswith(";"):
-            m_tg = _TOTAL_FILAMENT_G_RE.search(line)
-            if m_tg and total_filament_g is None:
-                total_filament_g = _try_float(m_tg.group(1))
-            elif not header_filament_weights:
-                m_ug = _FILAMENT_USED_G_RE.search(line)
-                if m_ug:
-                    vals = [v for part in re.split(r"[,;\s]+", m_ug.group(1).strip()) if (v := _try_float(part)) is not None]
-                    if vals:
-                        header_filament_weights = vals
-            m_t = _TIME_RE.search(line)
-            if m_t and print_time_s is None:
-                parsed_t = _parse_duration_s(m_t.group(1))
-                if parsed_t is not None:
-                    print_time_s = parsed_t
-            if header_printer_model is None:
-                m_pm = _PRINTER_MODEL_RE.match(line)
-                if m_pm:
-                    header_printer_model = _clean_meta_str(m_pm.group(1))
-            if header_printer_model_id is None:
-                m_pmid = _PRINTER_MODEL_ID_RE.match(line)
-                if m_pmid:
-                    header_printer_model_id = _clean_meta_str(m_pmid.group(1))
-            if header_printer_settings_id is None:
-                m_psid = _PRINTER_SETTINGS_ID_RE.match(line)
-                if m_psid:
-                    header_printer_settings_id = _clean_meta_str(m_psid.group(1))
-            if header_nozzle_mm is None:
-                m_nz = _NOZZLE_DIAM_RE.match(line)
-                if m_nz:
-                    header_nozzle_mm = _parse_first_float(m_nz.group(1))
-            if not header_filament_types:
-                m_ft = _FILAMENT_TYPE_RE.match(line)
-                if m_ft:
-                    header_filament_types = list(_parse_str_list(m_ft.group(1)))
-            if _SPIRAL_VASE_RE.match(line):
-                spiral_vase = True
-            m_obj = _PRINTING_OBJ_RE.match(line)
-            if m_obj:
-                obj_label = m_obj.group(1).strip()
-                if obj_label and obj_label not in named_objects_seen:
-                    named_objects_seen.add(obj_label)
-                    named_objects.append(obj_label)
-                in_start_block = False
-                saw_model_marker = True
+            # Fast-skip short or plain comments that carry no metadata/markers
+            if len(line) < 4:
                 continue
+            has_kv = (":" in line) or ("=" in line)
+            if has_kv:
+                m_tg = _TOTAL_FILAMENT_G_RE.search(line)
+                if m_tg:
+                    t_vals = [
+                        v for part in re.split(r"[,;\s]+", m_tg.group(1).strip()) if (v := _try_float(part)) is not None
+                    ]
+                    if t_vals:
+                        if total_filament_g is None:
+                            total_filament_g = round(sum(t_vals), 4)
+                        if len(t_vals) > 1 and not header_filament_weights:
+                            header_filament_weights = t_vals
+                elif not header_filament_weights:
+                    m_ug = _FILAMENT_USED_G_RE.search(line)
+                    if m_ug:
+                        vals = [
+                            v
+                            for part in re.split(r"[,;\s]+", m_ug.group(1).strip())
+                            if (v := _try_float(part)) is not None
+                        ]
+                        if vals:
+                            header_filament_weights = vals
+                if print_time_s is None:
+                    m_t = _TIME_RE.search(line)
+                    if m_t:
+                        parsed_t = _parse_duration_s(m_t.group(1))
+                        if parsed_t is not None:
+                            print_time_s = parsed_t
+                if header_printer_model is None:
+                    m_pm = _PRINTER_MODEL_RE.match(line)
+                    if m_pm:
+                        header_printer_model = _clean_meta_str(m_pm.group(1))
+                if header_printer_model_id is None:
+                    m_pmid = _PRINTER_MODEL_ID_RE.match(line)
+                    if m_pmid:
+                        header_printer_model_id = _clean_meta_str(m_pmid.group(1))
+                if header_printer_settings_id is None:
+                    m_psid = _PRINTER_SETTINGS_ID_RE.match(line)
+                    if m_psid:
+                        header_printer_settings_id = _clean_meta_str(m_psid.group(1))
+                if header_nozzle_mm is None:
+                    m_nz = _NOZZLE_DIAM_RE.match(line)
+                    if m_nz:
+                        header_nozzle_mm = _parse_first_float(m_nz.group(1))
+                if not header_filament_types:
+                    m_ft = _FILAMENT_TYPE_RE.match(line)
+                    if m_ft:
+                        header_filament_types = list(_parse_str_list(m_ft.group(1)))
+                if not spiral_vase and _SPIRAL_VASE_RE.match(line):
+                    spiral_vase = True
+            if "printing" in line.lower():
+                m_obj = _PRINTING_OBJ_RE.match(line)
+                if m_obj:
+                    obj_label = m_obj.group(1).strip()
+                    if obj_label and obj_label not in named_objects_seen:
+                        named_objects_seen.add(obj_label)
+                        named_objects.append(obj_label)
+                    in_start_block = False
+                    saw_model_marker = True
+                    continue
             up = line.upper()
             if up.startswith(";TYPE:") or up.startswith("; FEATURE:") or up.startswith(";FEATURE:"):
                 label = line.split(":", 1)[1].strip()
@@ -1075,9 +1099,25 @@ def parse_gcode_plates(path: str | Path, *, max_segments: int = 250_000) -> list
     try:
         with zipfile.ZipFile(p, "r") as zf:
             names = zf.namelist()
-            gcode_members = sorted((n for n in names if n.lower().endswith(".gcode")), key=_plate_sort_key)
+            gcode_members = sorted(
+                (
+                    n
+                    for n in names
+                    if n.lower().endswith(".gcode")
+                    and "__macosx/" not in n.lower()
+                    and not Path(n).name.startswith("._")
+                ),
+                key=_plate_sort_key,
+            )
             if not gcode_members:
                 raise ValueError(f"{p.name}: no .gcode entry inside .gcode.3mf archive")
+
+            declared_total = sum(zf.getinfo(m).file_size for m in gcode_members)
+            if declared_total > MAX_GCODE_TOTAL_BYTES:
+                raise ValueError(
+                    f"{p.name}: declared decompressed G-code ({declared_total} bytes) exceeds "
+                    f"{MAX_GCODE_TOTAL_BYTES // (1024 * 1024)} MiB cap"
+                )
 
             lower_map = {n.lower(): n for n in names}
             slice_by_idx: dict[int, _SlicePlateMeta] = {}

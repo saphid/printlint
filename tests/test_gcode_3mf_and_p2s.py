@@ -640,3 +640,35 @@ def test_gcode_review_regressions_nozzle_implicit_ams_types_only_and_zip_cap(tmp
     with pytest.raises(ValueError, match="cap"):
         parse_gcode(big_3mf)
     monkeypatch.undo()
+
+    # R1 (Round 2): Bambu Studio multi-filament comma-separated `; total filament weight [g] : 16.41,3.71`
+    bambu_multi = tmp_path / "bambu_multi_total.gcode"
+    bambu_multi.write_text(
+        _make_box_gcode(
+            layers=5,
+            bed_temp=55,
+            tool_cmds=["T0", "T1"],
+            header_comments=[
+                "; total filament weight [g] : 16.41,3.71",
+                "; filament_type = PLA;PLA",
+            ],
+        ),
+        encoding="utf-8",
+    )
+    rep_bm = check(bambu_multi, printer="p2s", material="pla")
+    assert rep_bm.metrics["gcode"]["filament_g"] == 20.12
+    assert len(rep_bm.metrics["gcode"]["filaments"]) == 2
+    g006_bm = next(f for f in rep_bm.findings if f.rule == "G006")
+    assert g006_bm.ok is True
+
+    # R7 (Round 2): Finder __MACOSX/._plate_1.gcode resource forks are ignored in .gcode.3mf archives
+    macos_3mf = _write_3mf(
+        tmp_path / "finder_rezip.gcode.3mf",
+        {
+            "Metadata/plate_1.gcode": _make_box_gcode(layers=5, bed_temp=55),
+            "__MACOSX/Metadata/._plate_1.gcode": "\x00\x05\x16\x07Mac OS X resource fork",
+        },
+    )
+    rep_mac = check(macos_3mf, printer="p2s", material="pla")
+    assert rep_mac.passed is True
+    assert rep_mac.metrics["gcode"]["plate_count"] == 1

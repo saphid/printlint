@@ -104,4 +104,8 @@ def slice_stl(
         if target is None:
             return None
 
-        return SliceResult(engine=engine, binary=binary, analysis=parse_gcode(target))
+        try:
+            analysis = parse_gcode(target)
+        except ValueError:
+            return None
+        return SliceResult(engine=engine, binary=binary, analysis=analysis)

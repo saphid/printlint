@@ -20,6 +20,7 @@ from shapely.ops import unary_union
 MAX_MESH_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
 MAX_MESH_FACES = 500_000  # 500k triangle safety cap
 MAX_3MF_XML_BYTES = 64 * 1024 * 1024  # 64 MiB decompressed XML safety cap
+MAX_3MF_XML_ELEMENTS = 4_000_000  # pre-DOM XML tag cap (500k faces + vertices ~ 2M tags)
 MAX_3MF_COMPONENT_DEPTH = 32  # guard against deeply nested component trees
 MAX_3MF_COMPONENT_VISITS = 10_000  # guard against empty-node exponential fan-out
 
@@ -106,6 +107,8 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
                 raise ValueError(f"{path.name}: missing referenced 3MF model '{model_key}'")
             raw_xml = _read_zip_limited(zf, info, uncompressed_budget, path.name, MAX_3MF_XML_BYTES)
             uncompressed_budget -= len(raw_xml)
+            if raw_xml.count(b"<") > MAX_3MF_XML_ELEMENTS:
+                raise ValueError(f"{path.name}: 3MF XML exceeds {MAX_3MF_XML_ELEMENTS} element cap in {info.filename}")
             try:
                 root_el = ET.fromstring(raw_xml)
             except ET.ParseError as e:

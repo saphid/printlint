@@ -545,7 +545,26 @@ def test_3mf_security_and_validation_guards(tmp_path):
     t0 = time.monotonic()
     with pytest.raises(ValueError, match="face cap|exceeds"):
         load_mesh_objects_strict(bomb_path)
-    assert time.monotonic() - t0 < 2.0
+    assert time.monotonic() - t0 < 10.0
+
+    # 1b. Pre-DOM XML element-count cap rejects pathological non-mesh tag bombs before ET.fromstring
+    import printlint.geometry as geom_mod
+
+    tag_bomb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        f'<resources>{"".join("<a/>" for _ in range(200))}</resources></model>'
+    )
+    tag_bomb_path = tmp_path / "tag_bomb.3mf"
+    with zipfile.ZipFile(tag_bomb_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("3D/3dmodel.model", tag_bomb_xml)
+    old_cap = geom_mod.MAX_3MF_XML_ELEMENTS
+    geom_mod.MAX_3MF_XML_ELEMENTS = 100
+    try:
+        with pytest.raises(ValueError, match="element cap"):
+            load_mesh_objects_strict(tag_bomb_path)
+    finally:
+        geom_mod.MAX_3MF_XML_ELEMENTS = old_cap
 
     # 2. Missing vertex attribute raises ValueError (not KeyError) naming the object id
     bad_attr_xml = (

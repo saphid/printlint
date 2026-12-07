@@ -196,9 +196,6 @@ def eval_targets(ctx: Context, f: str) -> list[tuple[str, trimesh.Trimesh]]:
     return [(f, ctx.meshes[f])]
 
 
-_eval_targets = eval_targets
-
-
 def _find_object_overlaps(
     valid_mans: list[tuple[str, trimesh.Trimesh, object]],
 ) -> list[tuple[str, str, float]]:
@@ -393,7 +390,7 @@ def fits_bed(ctx: Context) -> Iterator[Finding]:
 def seated(ctx: Context) -> Iterator[Finding]:
     """Each mesh sits flat on Z = 0 with adequate bed contact (advises brim on slender/narrow bases)."""
     for f in ctx.meshes:
-        for label, m in _eval_targets(ctx, f):
+        for label, m in eval_targets(ctx, f):
             zmin = float(m.bounds[0][2])
             down = (m.face_normals[:, 2] < -0.99) & (m.triangles[:, :, 2].max(axis=1) < zmin + max(BED_TOL_MM, 0.15))
             contact = float(m.area_faces[down].sum())
@@ -542,7 +539,7 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
     lim = ctx.brief.max_overhang_mm2
     sev = "warning" if (ctx.brief.supports or ctx.brief.mode == "advisory") else "error"
     for f in ctx.meshes:
-        for label, m in _eval_targets(ctx, f):
+        for label, m in eval_targets(ctx, f):
             rep = analyze_overhangs(
                 m,
                 overhang_deg=prof.max_overhang_deg,
@@ -571,7 +568,7 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
     lim = ctx.profile.min_wall_mm
     sev = "warning" if ctx.brief.mode == "advisory" else "error"
     for f in ctx.meshes:
-        for label, m in _eval_targets(ctx, f):
+        for label, m in eval_targets(ctx, f):
             if not m.is_watertight:
                 yield Finding("P006", False, "skipped (mesh not watertight)", label, severity=sev, tier=2)
                 continue
@@ -596,7 +593,7 @@ def no_floating_islands(ctx: Context) -> Iterator[Finding]:
     prof = ctx.profile
     sev = "warning" if (ctx.brief.supports or ctx.brief.mode == "advisory") else "error"
     for f in ctx.meshes:
-        for label, m in _eval_targets(ctx, f):
+        for label, m in eval_targets(ctx, f):
             islands = find_floating_islands(m, first_layers_mm=prof.first_layers_mm)
             if islands:
                 first = islands[0]
@@ -620,7 +617,7 @@ def no_floating_islands(ctx: Context) -> Iterator[Finding]:
 def slender_features(ctx: Context) -> Iterator[Finding]:
     """Flag fragile narrow Z-loaded necks (delamination risk) and slender cantilevered clips/fingers."""
     for f in ctx.meshes:
-        for label, m in _eval_targets(ctx, f):
+        for label, m in eval_targets(ctx, f):
             rep = analyze_slender_features(m)
             necks: list[dict] = rep["necks"]  # type: ignore[assignment]
             cants: list[dict] = rep["cantilevers"]  # type: ignore[assignment]

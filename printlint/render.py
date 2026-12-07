@@ -364,12 +364,20 @@ def _build_assembled(
 def _render_gcode(gcode_path: Path, out: Path, *, blind: bool = False) -> Path:
     """Render a 4-panel orthographic toolpath sheet (model in blue, supports in amber, full G2/G3 arcs)."""
     analysis = parse_gcode(gcode_path)
-    segs = analysis.segments
+    render_plate = analysis
+    plate_idx = 1
+    if len(analysis.plates) > 1:
+        for i, pl in enumerate(analysis.plates, start=1):
+            if pl.segments:
+                render_plate = pl
+                plate_idx = i
+                break
+    segs = render_plate.segments
     if not segs:
         raise ValueError(f"{gcode_path}: no extruding segments to render")
 
-    bmin = np.array(analysis.bbox_min, dtype=np.float64)
-    bmax = np.array(analysis.bbox_max, dtype=np.float64)
+    bmin = np.array(render_plate.bbox_min, dtype=np.float64)
+    bmax = np.array(render_plate.bbox_max, dtype=np.float64)
     center = 0.5 * (bmin + bmax)
     half_extent = max(0.5 * float(np.linalg.norm(bmax - bmin)) * 1.05, 5.0)
 
@@ -383,14 +391,15 @@ def _render_gcode(gcode_path: Path, out: Path, *, blind: bool = False) -> Path:
     pad, header_h, label_h = 14, 44, 22
     canvas = Image.new("RGB", (pad + 2 * (pw + pad), header_h + pad + 2 * (ph + label_h + pad)), (11, 15, 23))
     draw = ImageDraw.Draw(canvas)
-    ex = analysis.extents_mm
-    wt = f"{analysis.filament_g:.1f} g" if analysis.filament_g is not None else "? g"
+    ex = render_plate.extents_mm
+    wt = f"{render_plate.filament_g:.1f} g" if render_plate.filament_g is not None else "? g"
     title = "Blind G-code Toolpath" if blind else gcode_path.name
     if analysis.plate_count > 1:
-        title = f"{title} (plate 1/{analysis.plate_count})"
+        pl_name = render_plate.plate_label or f"plate_{plate_idx}"
+        title = f"{title} ({pl_name}, {plate_idx}/{analysis.plate_count})"
     draw.text(
         (pad, 14),
-        f"{title}  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {analysis.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support",
+        f"{title}  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {render_plate.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support",
         fill=(226, 232, 240),
     )
 
