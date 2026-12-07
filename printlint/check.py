@@ -158,6 +158,7 @@ def check(
     slicer: str = "off",
     profile_file: str | Path | None = None,
     supports: bool = False,
+    multicolor: bool | None = None,
 ) -> Report:
     """Check a submission directory, single mesh file (.stl/.3mf/.obj), or sliced G-code (.gcode/.gcode.3mf)."""
     target = Path(root)
@@ -177,7 +178,11 @@ def check(
     if target.is_file() and is_gcode_path(target):
         try:
             findings, analysis = check_gcode(
-                target, prof, max_mass_g=(brief.mass_limit_g if brief is not None else None)
+                target,
+                prof,
+                max_mass_g=(brief.mass_limit_g if brief is not None else None),
+                multicolor=multicolor,
+                explicit_printer=(printer is not None),
             )
         except Exception as e:
             return Report([Finding("G000", False, str(e), target.name, tier=1)])

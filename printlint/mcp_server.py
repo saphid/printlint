@@ -35,7 +35,7 @@ TOOLS: list[dict[str, Any]] = [
                 "target": {"type": "string", "description": "Path to mesh file, submission directory, or .gcode/.gcode.3mf"},
                 "brief": {"type": "string", "description": "Optional path to typed brief.toml"},
                 "rebuild": {"type": "boolean", "default": False, "description": "Re-run CAD source and compare (M002)"},
-                "printer": {"type": "string", "description": "Printer profile override (e.g. p1s, a1mini, mk4)"},
+                "printer": {"type": "string", "description": "Printer profile override (e.g. p2s, p1s, a1mini, mk4)"},
                 "material": {"type": "string", "description": "Material profile override (e.g. pla, pla_silk, petg, asa, tpu)"},
                 "nozzle_mm": {"type": "number", "description": "Nozzle diameter in mm (default 0.4)"},
                 "layer_height_mm": {"type": "number", "description": "Layer height in mm (default 0.2)"},
@@ -43,6 +43,7 @@ TOOLS: list[dict[str, Any]] = [
                 "profile": {"type": "string", "description": "Optional custom TOML profile path"},
                 "slicer": {"type": "string", "enum": ["off", "auto", "prusa", "orca", "bambu"], "default": "off"},
                 "supports": {"type": "boolean", "default": False, "description": "Downgrade overhang/island errors to warnings"},
+                "multicolor": {"type": "boolean", "description": "Allow intentional AMS/multicolor filament changes (G006); auto-detected when omitted"},
                 "strict": {"type": "boolean", "default": False, "description": "Treat warnings as failures"},
             },
             "required": ["target"],
@@ -105,7 +106,14 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "printlint_profiles":
         return {
             "printers": {
-                k: {"bed_mm": list(v.bed_mm), "enclosed": v.enclosed, "nozzle_mm": v.nozzle_mm}
+                k: {
+                    "bed_mm": list(v.bed_mm),
+                    "enclosed": v.enclosed,
+                    "active_chamber_cooling": v.active_chamber_cooling,
+                    "nozzle_mm": v.nozzle_mm,
+                    "exclusion_zones_mm": [list(z) for z in v.exclusion_zones_mm],
+                    "aux_fan_zones_mm": [list(z) for z in v.aux_fan_zones_mm],
+                }
                 for k, v in PRINTER_PROFILES.items()
             },
             "materials": {
@@ -154,6 +162,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             slicer=str(args.get("slicer", "off")),
             profile_file=args.get("profile"),
             supports=bool(args.get("supports", False)),
+            multicolor=args.get("multicolor"),
         )
         data = rep.to_dict()
         if args.get("strict"):

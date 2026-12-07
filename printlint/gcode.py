@@ -11,8 +11,10 @@ Distilled from real Bambu P1S / OrcaSlicer / PrusaSlicer printing lessons:
 
 from __future__ import annotations
 
+import json
 import math
 import re
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,6 +70,19 @@ class GcodeAnalysis:
     max_non_planar_dz_mm: float = 0.0
     max_non_planar_angle_deg: float = 0.0
     first_non_planar_loc: tuple[float, float, float] | None = None
+    printer_model: str | None = None
+    printer_model_id: str | None = None
+    printer_settings_id: str | None = None
+    nozzle_diameter_mm: float | None = None
+    bed_type: str | None = None
+    filaments: tuple[dict[str, Any], ...] = ()
+    declared_filament_types: tuple[str, ...] = ()
+    used_filament_count: int = 0
+    slice_info_present: bool = False
+    dropped_printer_model_id: bool = False
+    plate_label: str | None = None
+    plate_count: int = 1
+    plates: tuple[GcodeAnalysis, ...] = ()
 
     @property
     def multi_object(self) -> bool:
@@ -86,7 +101,33 @@ class GcodeAnalysis:
         tot = self.model_length_mm + self.support_length_mm
         return (self.support_length_mm / tot) if tot > 1e-6 else 0.0
 
+    def _plate_metrics(self) -> dict[str, Any]:
+        return {
+            "plate": self.plate_label or "plate_1",
+            "source": self.source,
+            "filament_g": round(self.filament_g, 2) if self.filament_g is not None else None,
+            "print_time_s": round(self.print_time_s, 1) if self.print_time_s is not None else None,
+            "layer_count": self.layer_count,
+            "layer_height_mm": self.layer_height_mm,
+            "nozzle_temp_c": self.nozzle_temp_c,
+            "bed_temp_c": self.bed_temp_c,
+            "tool_changes": self.tool_changes,
+            "extents_mm": list(self.extents_mm),
+            "support_fraction": round(self.support_fraction, 3),
+            "arc_moves": self.arc_moves,
+            "linear_moves": self.linear_moves,
+            "min_layer_time_s": round(self.min_layer_time_s, 1) if self.min_layer_time_s is not None else None,
+            "object_names": list(self.object_names),
+            "multi_object": self.multi_object,
+            "non_planar_moves": self.non_planar_moves,
+            "printer_model": self.printer_model,
+            "printer_model_id": self.printer_model_id,
+            "nozzle_diameter_mm": self.nozzle_diameter_mm,
+            "filaments": [dict(f) for f in self.filaments],
+        }
+
     def to_metrics(self) -> dict[str, Any]:
+        plate_objs = self.plates if self.plates else (self,)
         return {
             "source": self.source,
             "filament_g": round(self.filament_g, 2) if self.filament_g is not None else None,
@@ -104,19 +145,297 @@ class GcodeAnalysis:
             "object_names": list(self.object_names),
             "multi_object": self.multi_object,
             "non_planar_moves": self.non_planar_moves,
+            "printer_model": self.printer_model,
+            "printer_model_id": self.printer_model_id,
+            "nozzle_diameter_mm": self.nozzle_diameter_mm,
+            "bed_type": self.bed_type,
+            "filaments": [dict(f) for f in self.filaments],
+            "plate_count": len(plate_objs),
+            "plates": [pl._plate_metrics() for pl in plate_objs],
         }
 
 
 _NUM_RE = re.compile(r"([XYZEIJRFSP])([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORECASE)
-_FILAMENT_G_RE = re.compile(
-    r"(?:total filament weight \[g\]|filament used \[g\])\s*[:=]\s*([\d.]+)", re.IGNORECASE
-)
+_TOTAL_FILAMENT_G_RE = re.compile(r"total filament weight \[g\]\s*[:=]\s*([\d.]+)", re.IGNORECASE)
+_FILAMENT_USED_G_RE = re.compile(r"(?:filament used \[g\]|filament weight \[g\])\s*[:=]\s*([\d.,;\s]+)", re.IGNORECASE)
 _TIME_RE = re.compile(
     r"(?:estimated printing time[^:=]*|model printing time|total estimated time)\s*[:=]\s*(.+)", re.IGNORECASE
 )
 _SPIRAL_VASE_RE = re.compile(r"^;\s*spiral_vase\s*[:=]\s*(1|true)\b", re.IGNORECASE)
 _PRINTING_OBJ_RE = re.compile(r"^;\s*printing\s+object\s+(.+)$", re.IGNORECASE)
 _EXCLUDE_OBJ_NAME_RE = re.compile(r"\bNAME=([^\s]+)", re.IGNORECASE)
+_PRINTER_MODEL_RE = re.compile(r"^;\s*printer_model\s*[:=]\s*(.+)$", re.IGNORECASE)
+_PRINTER_MODEL_ID_RE = re.compile(r"^;\s*printer_model_id\s*[:=]\s*(.+)$", re.IGNORECASE)
+_PRINTER_SETTINGS_ID_RE = re.compile(r"^;\s*printer_settings_id\s*[:=]\s*(.+)$", re.IGNORECASE)
+_NOZZLE_DIAM_RE = re.compile(r"^;\s*nozzle_diameter\s*[:=]\s*(.+)$", re.IGNORECASE)
+_FILAMENT_TYPE_RE = re.compile(r"^;\s*filament_type\s*[:=]\s*(.+)$", re.IGNORECASE)
+_PLATE_NUM_RE = re.compile(r"plate[_\-]?(\d+)", re.IGNORECASE)
+
+_PRINTER_MODEL_ID_MAP: dict[str, str] = {
+    "n7": "p2s",
+    "c12": "p1s",
+    "c11": "p1p",
+    "bl-p001": "x1c",
+    "bl-p002": "x1",
+    "c13": "x1e",
+    "n1": "a1mini",
+    "n2s": "a1",
+}
+
+
+@dataclass
+class _SlicePlateMeta:
+    index: int | None = None
+    printer_model_id: str | None = None
+    printer_model: str | None = None
+    nozzle_diameter_mm: float | None = None
+    prediction_s: float | None = None
+    weight_g: float | None = None
+    filaments: tuple[dict[str, Any], ...] = ()
+    dropped_printer_model_id: bool = False
+
+
+@dataclass
+class _ProjectMeta:
+    printer_model: str | None = None
+    printer_settings_id: str | None = None
+    nozzle_diameter_mm: float | None = None
+    filament_types: tuple[str, ...] = ()
+    curr_bed_type: str | None = None
+
+
+def _clean_meta_str(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    val = raw.strip().strip('"').strip("'").strip()
+    return val if val else None
+
+
+def _try_float(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    s = str(raw).strip().strip('"').strip("'")
+    if not s:
+        return None
+    try:
+        val = float(s)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
+
+
+def _parse_first_float(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            val = _parse_first_float(item)
+            if val is not None:
+                return val
+        return None
+    s = str(raw).strip()
+    for part in re.split(r"[,;\s]+", s):
+        val = _try_float(part)
+        if val is not None and val > 0:
+            return val
+    return None
+
+
+def _parse_str_list(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        out = [c for item in raw if (c := _clean_meta_str(str(item))) is not None]
+        return tuple(out)
+    s = str(raw).strip()
+    if not s:
+        return ()
+    parts = re.split(r"[;,]+", s)
+    return tuple(c for p in parts if (c := _clean_meta_str(p)) is not None)
+
+
+def _plate_sort_key(member_name: str) -> tuple[int, int, str]:
+    m = _PLATE_NUM_RE.search(member_name)
+    if m:
+        return (0, int(m.group(1)), member_name.lower())
+    return (1, 0, member_name.lower())
+
+
+def _plate_index_from_name(member_name: str) -> int | None:
+    m = _PLATE_NUM_RE.search(member_name)
+    return int(m.group(1)) if m else None
+
+
+def _normalize_printer_model(
+    model_id: str | None,
+    model_name: str | None,
+    settings_id: str | None = None,
+) -> str | None:
+    """Normalize Bambu/Prusa/Creality/Voron printer model codes & names to printlint profile keys."""
+    if model_id:
+        low_id = model_id.strip().lower()
+        if low_id in _PRINTER_MODEL_ID_MAP:
+            return _PRINTER_MODEL_ID_MAP[low_id]
+    for raw in (model_name, settings_id, model_id):
+        if not raw:
+            continue
+        low = raw.strip().lower()
+        if low in _PRINTER_MODEL_ID_MAP:
+            return _PRINTER_MODEL_ID_MAP[low]
+        if re.search(r"\ba1[\s_-]*mini\b", low):
+            return "a1mini"
+        if re.search(r"\bp2s\b", low):
+            return "p2s"
+        if re.search(r"\bp1s\b", low):
+            return "p1s"
+        if re.search(r"\bp1p\b", low):
+            return "p1p"
+        if re.search(r"\bx1[\s_-]*carbon\b|\bx1c\b", low):
+            return "x1c"
+        if re.search(r"\bx1e\b", low):
+            return "x1e"
+        if re.search(r"\bbambu\s+lab\s+a1\b|\ba1\b", low):
+            return "a1"
+        if re.search(r"\bmk4s?\b", low):
+            return "mk4"
+        if re.search(r"\bender[\s_-]*3\b", low):
+            return "ender3"
+        if re.search(r"\bvoron[\s_-]*2\.?4\b", low):
+            return "voron24_350"
+    return None
+
+
+def _material_family(raw: str) -> str | None:
+    """Map slicer filament type or printlint material name into a coarse thermal material family."""
+    s = raw.strip().lower()
+    if not s:
+        return None
+    if any(tok in s for tok in ("support", "pva", "bvoh", "hips")):
+        return None
+    if "petg" in s or "pctg" in s:
+        return "petg"
+    if "pla" in s:
+        return "pla"
+    if "asa" in s or "abs" in s:
+        return "abs_asa"
+    if "tpu" in s or "tpe" in s or "flex" in s:
+        return "tpu"
+    if re.search(r"\bpa\d*\b|\bpa-|\bnylon\b|\bpaht\b", s):
+        return "pa"
+    if re.search(r"\bpc\b|\bpc-|\bpolycarbonate\b", s):
+        return "pc"
+    return None
+
+
+def _is_filament_used(fil: dict[str, Any]) -> bool:
+    ug = fil.get("used_g")
+    um = fil.get("used_m")
+    if ug is None and um is None:
+        return True
+    return (ug is not None and ug > 0.0) or (um is not None and um > 0.0)
+
+
+def _parse_slice_info_xml(raw_bytes: bytes) -> tuple[dict[int, _SlicePlateMeta], list[_SlicePlateMeta]]:
+    by_index: dict[int, _SlicePlateMeta] = {}
+    ordered: list[_SlicePlateMeta] = []
+    try:
+        root = ET.fromstring(raw_bytes.decode("utf-8", errors="replace"))
+    except ET.ParseError:
+        return by_index, ordered
+
+    for plate_el in root.findall(".//plate"):
+        meta_map: dict[str, str] = {}
+        for m_el in plate_el.findall("metadata"):
+            k = m_el.attrib.get("key")
+            if k is not None:
+                meta_map[k] = m_el.attrib.get("value", "")
+
+        idx_raw = meta_map.get("index")
+        plate_idx: int | None = None
+        if idx_raw is not None:
+            try:
+                plate_idx = int(idx_raw.strip())
+            except ValueError:
+                plate_idx = None
+
+        has_model_id_key = "printer_model_id" in meta_map
+        model_id = _clean_meta_str(meta_map.get("printer_model_id"))
+        model_name = _clean_meta_str(meta_map.get("printer_model"))
+        dropped_id = (has_model_id_key and model_id is None) or (not has_model_id_key and model_name is None)
+
+        nozzle = _parse_first_float(meta_map.get("nozzle_diameters") or meta_map.get("nozzle_diameter"))
+        pred_s = _try_float(meta_map.get("prediction"))
+        weight_g = _try_float(meta_map.get("weight"))
+
+        fils: list[dict[str, Any]] = []
+        for f_el in plate_el.findall("filament"):
+            fils.append(
+                {
+                    "id": _clean_meta_str(f_el.attrib.get("id")),
+                    "type": _clean_meta_str(f_el.attrib.get("type")),
+                    "color": _clean_meta_str(f_el.attrib.get("color")),
+                    "used_g": _try_float(f_el.attrib.get("used_g")),
+                    "used_m": _try_float(f_el.attrib.get("used_m")),
+                    "tray_info_idx": _clean_meta_str(f_el.attrib.get("tray_info_idx")),
+                }
+            )
+
+        pm = _SlicePlateMeta(
+            index=plate_idx,
+            printer_model_id=model_id,
+            printer_model=model_name,
+            nozzle_diameter_mm=nozzle,
+            prediction_s=pred_s if (pred_s is not None and pred_s > 0) else None,
+            weight_g=weight_g if (weight_g is not None and weight_g >= 0) else None,
+            filaments=tuple(fils),
+            dropped_printer_model_id=dropped_id,
+        )
+        ordered.append(pm)
+        if plate_idx is not None:
+            by_index[plate_idx] = pm
+
+    return by_index, ordered
+
+
+def _parse_project_settings_json(raw_bytes: bytes) -> _ProjectMeta | None:
+    try:
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _ProjectMeta(
+        printer_model=_clean_meta_str(data.get("printer_model") if isinstance(data.get("printer_model"), str) else None),
+        printer_settings_id=_clean_meta_str(
+            data.get("printer_settings_id") if isinstance(data.get("printer_settings_id"), str) else None
+        ),
+        nozzle_diameter_mm=_parse_first_float(data.get("nozzle_diameter")),
+        filament_types=_parse_str_list(data.get("filament_type")),
+        curr_bed_type=_clean_meta_str(
+            data.get("curr_bed_type") if isinstance(data.get("curr_bed_type"), str) else None
+        ),
+    )
+
+
+def _aggregate_filaments(plates: list[GcodeAnalysis]) -> tuple[dict[str, Any], ...]:
+    merged: dict[tuple[Any, ...], dict[str, Any]] = {}
+    order: list[tuple[Any, ...]] = []
+    for pl in plates:
+        for f in pl.filaments:
+            key = (f.get("id"), f.get("type"), f.get("color"), f.get("tray_info_idx"))
+            if key not in merged:
+                merged[key] = dict(f)
+                order.append(key)
+            else:
+                cur = merged[key]
+                for field_name in ("used_g", "used_m"):
+                    v_add = f.get(field_name)
+                    if v_add is not None:
+                        cur[field_name] = round((cur.get(field_name) or 0.0) + v_add, 3)
+    return tuple(merged[k] for k in order)
 
 
 def _parse_duration_s(raw: str) -> float | None:
@@ -135,7 +454,10 @@ def _read_gcode_text(path: Path) -> str:
     if path.name.lower().endswith(".gcode.3mf"):
         try:
             with zipfile.ZipFile(path, "r") as zf:
-                gcode_members = sorted(n for n in zf.namelist() if n.lower().endswith(".gcode"))
+                gcode_members = sorted(
+                    (n for n in zf.namelist() if n.lower().endswith(".gcode")),
+                    key=_plate_sort_key,
+                )
                 if not gcode_members:
                     raise ValueError(f"{path.name}: no .gcode entry inside .gcode.3mf archive")
                 return zf.read(gcode_members[0]).decode("utf-8", errors="replace")
@@ -275,12 +597,24 @@ def _interpolate_arc(
     return [(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]) for k in range(len(pts) - 1)]
 
 
-def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalysis:
-    """Parse .gcode or .gcode.3mf with full G0/G1/G2/G3 arc support and header metadata extraction."""
-    p = Path(path)
-    text = _read_gcode_text(p)
+def _parse_gcode_text(
+    text: str,
+    *,
+    source: str,
+    plate_label: str | None = None,
+    plate_meta: _SlicePlateMeta | None = None,
+    project_meta: _ProjectMeta | None = None,
+    max_segments: int = 250_000,
+) -> GcodeAnalysis:
+    """Parse one plate's G-code text with full G0/G1/G2/G3 arc support and metadata extraction."""
+    total_filament_g: float | None = None
+    header_filament_weights: list[float] = []
+    header_filament_types: list[str] = []
+    header_printer_model: str | None = None
+    header_printer_model_id: str | None = None
+    header_printer_settings_id: str | None = None
+    header_nozzle_mm: float | None = None
 
-    filament_g: float | None = None
     print_time_s: float | None = None
     nozzle_temp: float | None = None
     bed_temp: float | None = None
@@ -325,14 +659,40 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
         if not line:
             continue
         if line.startswith(";"):
-            m_g = _FILAMENT_G_RE.search(line)
-            if m_g and filament_g is None:
-                filament_g = float(m_g.group(1))
+            m_tg = _TOTAL_FILAMENT_G_RE.search(line)
+            if m_tg and total_filament_g is None:
+                total_filament_g = _try_float(m_tg.group(1))
+            elif not header_filament_weights:
+                m_ug = _FILAMENT_USED_G_RE.search(line)
+                if m_ug:
+                    vals = [v for part in re.split(r"[,;\s]+", m_ug.group(1).strip()) if (v := _try_float(part)) is not None]
+                    if vals:
+                        header_filament_weights = vals
             m_t = _TIME_RE.search(line)
             if m_t and print_time_s is None:
                 parsed_t = _parse_duration_s(m_t.group(1))
                 if parsed_t is not None:
                     print_time_s = parsed_t
+            if header_printer_model is None:
+                m_pm = _PRINTER_MODEL_RE.match(line)
+                if m_pm:
+                    header_printer_model = _clean_meta_str(m_pm.group(1))
+            if header_printer_model_id is None:
+                m_pmid = _PRINTER_MODEL_ID_RE.match(line)
+                if m_pmid:
+                    header_printer_model_id = _clean_meta_str(m_pmid.group(1))
+            if header_printer_settings_id is None:
+                m_psid = _PRINTER_SETTINGS_ID_RE.match(line)
+                if m_psid:
+                    header_printer_settings_id = _clean_meta_str(m_psid.group(1))
+            if header_nozzle_mm is None:
+                m_nz = _NOZZLE_DIAM_RE.match(line)
+                if m_nz:
+                    header_nozzle_mm = _parse_first_float(m_nz.group(1))
+            if not header_filament_types:
+                m_ft = _FILAMENT_TYPE_RE.match(line)
+                if m_ft:
+                    header_filament_types = list(_parse_str_list(m_ft.group(1)))
             if _SPIRAL_VASE_RE.match(line):
                 spiral_vase = True
             m_obj = _PRINTING_OBJ_RE.match(line)
@@ -561,9 +921,83 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
         if diffs:
             layer_h = float(np.median(diffs))
 
-    # Estimate filament mass from accumulated positive extrusion if header omitted it (~2.4053 mm^3/mm for 1.75 mm filament)
+    # Resolve filament mass: header total > header per-slot sum > slice_info weight > slice_info filament sum > extrusion est.
+    filament_g: float | None = total_filament_g
+    if filament_g is None and header_filament_weights:
+        filament_g = round(sum(header_filament_weights), 2)
+    if filament_g is None and plate_meta is not None:
+        if plate_meta.weight_g is not None:
+            filament_g = round(plate_meta.weight_g, 2)
+        elif plate_meta.filaments:
+            fil_weights = [f["used_g"] for f in plate_meta.filaments if f.get("used_g") is not None]
+            if fil_weights:
+                filament_g = round(sum(fil_weights), 2)
     if filament_g is None and total_e > 0:
         filament_g = round((total_e * 2.4053 / 1000.0) * 1.24, 2)
+
+    if print_time_s is None and plate_meta is not None and plate_meta.prediction_s is not None:
+        print_time_s = plate_meta.prediction_s
+
+    # Resolve structured slicer/AMS metadata
+    eff_printer_model_id = (plate_meta.printer_model_id if plate_meta else None) or header_printer_model_id
+    eff_printer_model = (
+        (plate_meta.printer_model if plate_meta else None)
+        or header_printer_model
+        or (project_meta.printer_model if project_meta else None)
+    )
+    eff_printer_settings_id = header_printer_settings_id or (project_meta.printer_settings_id if project_meta else None)
+    eff_nozzle_mm = (
+        (plate_meta.nozzle_diameter_mm if plate_meta else None)
+        or header_nozzle_mm
+        or (project_meta.nozzle_diameter_mm if project_meta else None)
+    )
+    eff_bed_type = project_meta.curr_bed_type if project_meta else None
+
+    filaments: list[dict[str, Any]] = []
+    used_filament_count = 0
+    if plate_meta is not None and plate_meta.filaments:
+        filaments = [dict(f) for f in plate_meta.filaments]
+        used_filament_count = sum(1 for f in filaments if _is_filament_used(f))
+    elif header_filament_weights:
+        used_indices = [idx for idx, w in enumerate(header_filament_weights) if w > 0.0]
+        used_filament_count = len(used_indices)
+        for idx in used_indices:
+            ftype: str | None = None
+            if idx < len(header_filament_types):
+                ftype = header_filament_types[idx]
+            elif len(header_filament_types) == 1:
+                ftype = header_filament_types[0]
+            filaments.append(
+                {
+                    "id": str(idx + 1),
+                    "type": ftype,
+                    "color": None,
+                    "used_g": round(header_filament_weights[idx], 2),
+                    "used_m": None,
+                    "tray_info_idx": None,
+                }
+            )
+    elif header_filament_types:
+        used_filament_count = len(header_filament_types)
+        for idx, ftype in enumerate(header_filament_types):
+            filaments.append(
+                {
+                    "id": str(idx + 1),
+                    "type": ftype,
+                    "color": None,
+                    "used_g": None,
+                    "used_m": None,
+                    "tray_info_idx": None,
+                }
+            )
+
+    declared_types: list[str] = [
+        str(f["type"]) for f in filaments if _is_filament_used(f) and f.get("type")
+    ]
+    if not declared_types and header_filament_types:
+        declared_types = list(header_filament_types)
+    if not declared_types and project_meta is not None and project_meta.filament_types:
+        declared_types = list(project_meta.filament_types)
 
     # Minimum layer time across upper layers (skip very top cap and first 2 layers)
     min_lt: float | None = None
@@ -580,7 +1014,7 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
     object_names = tuple(named_objects if named_objects else m624_objects)
 
     return GcodeAnalysis(
-        source=p.name,
+        source=source,
         filament_g=filament_g,
         print_time_s=print_time_s,
         layer_count=len(uniq_layers),
@@ -606,6 +1040,163 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
         max_non_planar_dz_mm=round(max_non_planar_dz, 3),
         max_non_planar_angle_deg=round(max_non_planar_angle, 1),
         first_non_planar_loc=first_non_planar_loc,
+        printer_model=eff_printer_model,
+        printer_model_id=eff_printer_model_id,
+        printer_settings_id=eff_printer_settings_id,
+        nozzle_diameter_mm=eff_nozzle_mm,
+        bed_type=eff_bed_type,
+        filaments=tuple(filaments),
+        declared_filament_types=tuple(declared_types),
+        used_filament_count=used_filament_count,
+        slice_info_present=plate_meta is not None,
+        dropped_printer_model_id=bool(plate_meta.dropped_printer_model_id) if plate_meta is not None else False,
+        plate_label=plate_label,
+        plate_count=1,
+    )
+
+
+def parse_gcode_plates(path: str | Path, *, max_segments: int = 250_000) -> list[GcodeAnalysis]:
+    """Parse every plate in a .gcode.3mf archive (sorted numerically) or a single plain .gcode file."""
+    p = Path(path)
+    if not p.name.lower().endswith(".gcode.3mf"):
+        text = p.read_text(encoding="utf-8", errors="replace")
+        return [_parse_gcode_text(text, source=p.name, max_segments=max_segments)]
+
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            names = zf.namelist()
+            gcode_members = sorted((n for n in names if n.lower().endswith(".gcode")), key=_plate_sort_key)
+            if not gcode_members:
+                raise ValueError(f"{p.name}: no .gcode entry inside .gcode.3mf archive")
+
+            lower_map = {n.lower(): n for n in names}
+            slice_by_idx: dict[int, _SlicePlateMeta] = {}
+            slice_ordered: list[_SlicePlateMeta] = []
+            slice_name = lower_map.get("metadata/slice_info.config")
+            if slice_name is not None:
+                slice_by_idx, slice_ordered = _parse_slice_info_xml(zf.read(slice_name))
+
+            proj_meta: _ProjectMeta | None = None
+            proj_name = lower_map.get("metadata/project_settings.config")
+            if proj_name is not None:
+                proj_meta = _parse_project_settings_json(zf.read(proj_name))
+
+            plates: list[GcodeAnalysis] = []
+            for pos, member in enumerate(gcode_members):
+                plate_label = Path(member).stem
+                p_idx = _plate_index_from_name(member)
+                p_meta: _SlicePlateMeta | None = None
+                if p_idx is not None and p_idx in slice_by_idx:
+                    p_meta = slice_by_idx[p_idx]
+                elif pos < len(slice_ordered):
+                    p_meta = slice_ordered[pos]
+                elif len(slice_ordered) == 1:
+                    p_meta = slice_ordered[0]
+
+                text = zf.read(member).decode("utf-8", errors="replace")
+                plates.append(
+                    _parse_gcode_text(
+                        text,
+                        source=p.name,
+                        plate_label=plate_label,
+                        plate_meta=p_meta,
+                        project_meta=proj_meta,
+                        max_segments=max_segments,
+                    )
+                )
+            return plates
+    except zipfile.BadZipFile as e:
+        raise ValueError(f"{p.name}: invalid .gcode.3mf archive: {e}") from e
+
+
+def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalysis:
+    """Parse .gcode or .gcode.3mf (including multi-plate archives) with full G0/G1/G2/G3 arc support."""
+    p = Path(path)
+    plates = parse_gcode_plates(p, max_segments=max_segments)
+    if len(plates) == 1:
+        return plates[0]
+
+    fil_vals = [pl.filament_g for pl in plates if pl.filament_g is not None]
+    time_vals = [pl.print_time_s for pl in plates if pl.print_time_s is not None]
+    nozzle_temps = [pl.nozzle_temp_c for pl in plates if pl.nozzle_temp_c is not None]
+    bed_temps = [pl.bed_temp_c for pl in plates if pl.bed_temp_c is not None]
+    min_lts = [pl.min_layer_time_s for pl in plates if pl.min_layer_time_s is not None]
+    non_empty = [pl for pl in plates if pl.layer_count > 0 or pl.segments]
+    if non_empty:
+        bbox_min = (
+            round(min(pl.bbox_min[0] for pl in non_empty), 2),
+            round(min(pl.bbox_min[1] for pl in non_empty), 2),
+            round(min(pl.bbox_min[2] for pl in non_empty), 2),
+        )
+        bbox_max = (
+            round(max(pl.bbox_max[0] for pl in non_empty), 2),
+            round(max(pl.bbox_max[1] for pl in non_empty), 2),
+            round(max(pl.bbox_max[2] for pl in non_empty), 2),
+        )
+        render_segs = next((pl.segments for pl in non_empty if pl.segments), [])
+    else:
+        bbox_min = (0.0, 0.0, 0.0)
+        bbox_max = (0.0, 0.0, 0.0)
+        render_segs = []
+
+    all_objects: list[str] = []
+    seen_objs: set[str] = set()
+    for pl in plates:
+        for name in pl.object_names:
+            if name not in seen_objs:
+                seen_objs.add(name)
+                all_objects.append(name)
+
+    all_contact_zs = sorted({z for pl in plates for z in pl.support_contact_zs})
+    agg_filaments = _aggregate_filaments(plates)
+    agg_types: list[str] = []
+    seen_types: set[str] = set()
+    for pl in plates:
+        for t in pl.declared_filament_types:
+            if t not in seen_types:
+                seen_types.add(t)
+                agg_types.append(t)
+
+    return GcodeAnalysis(
+        source=p.name,
+        filament_g=round(sum(fil_vals), 2) if fil_vals else None,
+        print_time_s=round(sum(time_vals), 1) if time_vals else None,
+        layer_count=sum(pl.layer_count for pl in plates),
+        layer_height_mm=next((pl.layer_height_mm for pl in plates if pl.layer_height_mm is not None), None),
+        nozzle_temp_c=max(nozzle_temps) if nozzle_temps else None,
+        bed_temp_c=max(bed_temps) if bed_temps else None,
+        tool_changes=sum(pl.tool_changes for pl in plates),
+        has_start_gcode=all(pl.has_start_gcode for pl in plates),
+        has_end_gcode=all(pl.has_end_gcode for pl in plates),
+        bbox_min=bbox_min,
+        bbox_max=bbox_max,
+        model_length_mm=round(sum(pl.model_length_mm for pl in plates), 1),
+        support_length_mm=round(sum(pl.support_length_mm for pl in plates), 1),
+        support_contact_zs=tuple(all_contact_zs),
+        min_layer_time_s=min(min_lts) if min_lts else None,
+        arc_moves=sum(pl.arc_moves for pl in plates),
+        linear_moves=sum(pl.linear_moves for pl in plates),
+        segments=render_segs,
+        object_names=tuple(all_objects),
+        has_model_markers=any(pl.has_model_markers for pl in plates),
+        spiral_vase=all(pl.spiral_vase for pl in plates),
+        non_planar_moves=sum(pl.non_planar_moves for pl in plates),
+        max_non_planar_dz_mm=max(pl.max_non_planar_dz_mm for pl in plates),
+        max_non_planar_angle_deg=max(pl.max_non_planar_angle_deg for pl in plates),
+        first_non_planar_loc=next((pl.first_non_planar_loc for pl in plates if pl.first_non_planar_loc is not None), None),
+        printer_model=next((pl.printer_model for pl in plates if pl.printer_model is not None), None),
+        printer_model_id=next((pl.printer_model_id for pl in plates if pl.printer_model_id is not None), None),
+        printer_settings_id=next((pl.printer_settings_id for pl in plates if pl.printer_settings_id is not None), None),
+        nozzle_diameter_mm=next((pl.nozzle_diameter_mm for pl in plates if pl.nozzle_diameter_mm is not None), None),
+        bed_type=next((pl.bed_type for pl in plates if pl.bed_type is not None), None),
+        filaments=agg_filaments,
+        declared_filament_types=tuple(agg_types),
+        used_filament_count=sum(1 for f in agg_filaments if _is_filament_used(f)),
+        slice_info_present=any(pl.slice_info_present for pl in plates),
+        dropped_printer_model_id=any(pl.dropped_printer_model_id for pl in plates),
+        plate_label=None,
+        plate_count=len(plates),
+        plates=tuple(plates),
     )
 
 
@@ -853,10 +1444,16 @@ def _check_layer_connectivity(
     return floating
 
 
-def check_gcode(path: str | Path, profile: PrintProfile, *, max_mass_g: float | None = None) -> tuple[list[Finding], GcodeAnalysis]:
-    """Run G001-G007 readback checks on a sliced .gcode or .gcode.3mf file."""
-    analysis = parse_gcode(path)
-    src = analysis.source
+def _check_single_plate(
+    analysis: GcodeAnalysis,
+    profile: PrintProfile,
+    *,
+    part_tag: str,
+    multicolor: bool | None = None,
+    explicit_printer: bool = False,
+) -> list[Finding]:
+    """Run G001-G009 readback checks on a single parsed plate."""
+    src = part_tag
     findings: list[Finding] = []
 
     # G001: Valid non-empty toolpath within printer build volume (including Z >= -0.5 mm and bed exclusion zones)
@@ -944,24 +1541,39 @@ def check_gcode(path: str | Path, profile: PrintProfile, *, max_mass_g: float | 
     else:
         findings.append(Finding("G003", True, "0 floating toolpath islands", src, 0.0, 0.0, tier=2))
 
-    # G004: Enclosed-chamber heat-creep advisory (e.g. PLA/Silk+ with bed >= softening_c on enclosed P1S/X1C)
+    # G004: Enclosed-chamber heat-creep advisory (active chamber cooling exempts door-open warning)
     if profile.printer.enclosed and analysis.bed_temp_c is not None:
-        heat_creep = analysis.bed_temp_c >= profile.material.softening_c
-        findings.append(
-            Finding(
-                "G004",
-                not heat_creep,
-                f"bed {analysis.bed_temp_c:.0f} C >= {profile.material.name} softening {profile.material.softening_c:.0f} C "
-                f"in enclosed {profile.printer.name} — print with door open or top glass off"
-                if heat_creep
-                else f"bed {analysis.bed_temp_c:.0f} C safe for {profile.material.name}",
-                src,
-                analysis.bed_temp_c,
-                profile.material.softening_c,
-                severity="warning",
-                tier=3,
+        if profile.printer.active_chamber_cooling:
+            findings.append(
+                Finding(
+                    "G004",
+                    True,
+                    f"bed {analysis.bed_temp_c:.0f} C in enclosed {profile.printer.name} "
+                    f"(active chamber cooling prevents {profile.material.name} heat creep)",
+                    src,
+                    analysis.bed_temp_c,
+                    profile.material.softening_c,
+                    severity="warning",
+                    tier=3,
+                )
             )
-        )
+        else:
+            heat_creep = analysis.bed_temp_c >= profile.material.softening_c
+            findings.append(
+                Finding(
+                    "G004",
+                    not heat_creep,
+                    f"bed {analysis.bed_temp_c:.0f} C >= {profile.material.name} softening {profile.material.softening_c:.0f} C "
+                    f"in enclosed {profile.printer.name} — print with door open or top glass off"
+                    if heat_creep
+                    else f"bed {analysis.bed_temp_c:.0f} C safe for {profile.material.name}",
+                    src,
+                    analysis.bed_temp_c,
+                    profile.material.softening_c,
+                    severity="warning",
+                    tier=3,
+                )
+            )
 
     # G005: Minimum layer time cooling advisory
     if analysis.min_layer_time_s is not None:
@@ -980,20 +1592,41 @@ def check_gcode(path: str | Path, profile: PrintProfile, *, max_mass_g: float | 
             )
         )
 
-    # G006: Unexpected tool changes (single-filament print check)
+    # G006: AMS-aware filament/tool change check
     if analysis.tool_changes > 0:
-        findings.append(
-            Finding(
-                "G006",
-                False,
-                f"{analysis.tool_changes} filament/tool change(s) detected in G-code",
-                src,
-                float(analysis.tool_changes),
-                0.0,
-                severity="warning",
-                tier=2,
+        is_multicolor = multicolor if multicolor is not None else (analysis.used_filament_count > 1)
+        if is_multicolor:
+            if analysis.used_filament_count > 1:
+                g006_msg = (
+                    f"{analysis.tool_changes} AMS filament change(s) across "
+                    f"{analysis.used_filament_count} declared filaments"
+                )
+            else:
+                g006_msg = f"{analysis.tool_changes} AMS filament change(s) (multicolor enabled)"
+            findings.append(
+                Finding(
+                    "G006",
+                    True,
+                    g006_msg,
+                    src,
+                    float(analysis.tool_changes),
+                    severity="warning",
+                    tier=2,
+                )
             )
-        )
+        else:
+            findings.append(
+                Finding(
+                    "G006",
+                    False,
+                    f"{analysis.tool_changes} filament/tool change(s) detected in G-code",
+                    src,
+                    float(analysis.tool_changes),
+                    0.0,
+                    severity="warning",
+                    tier=2,
+                )
+            )
 
     # G007: Non-planar simultaneous XYZ extrusion warning (exempts spiral vase mode)
     if analysis.non_planar_moves > 0 and not analysis.spiral_vase:
@@ -1013,14 +1646,192 @@ def check_gcode(path: str | Path, profile: PrintProfile, *, max_mass_g: float | 
             )
         )
 
-    # Optional mass budget against real sliced filament weight
+    # G008: Slicer/profile drift checks (printer model, dropped printer_model_id, nozzle, material family)
+    has_drift_meta = any(
+        (
+            analysis.printer_model,
+            analysis.printer_model_id,
+            analysis.printer_settings_id,
+            analysis.nozzle_diameter_mm is not None,
+            analysis.declared_filament_types,
+            analysis.slice_info_present,
+        )
+    )
+    if has_drift_meta:
+        g008_issues = 0
+        active_printer = profile.printer.name.lower()
+        detected_printer = _normalize_printer_model(
+            analysis.printer_model_id,
+            analysis.printer_model,
+            analysis.printer_settings_id,
+        )
+        if detected_printer is not None and detected_printer != active_printer and active_printer != "generic":
+            id_norm = _normalize_printer_model(analysis.printer_model_id, None, None)
+            if id_norm == detected_printer and analysis.printer_model_id:
+                name_norm = _normalize_printer_model(None, analysis.printer_model, None)
+                raw_label = analysis.printer_model if name_norm == detected_printer else analysis.printer_model_id
+            else:
+                raw_label = analysis.printer_model or analysis.printer_model_id or analysis.printer_settings_id
+            sev = "error" if explicit_printer else "warning"
+            findings.append(
+                Finding(
+                    "G008",
+                    False,
+                    f"sliced for printer '{raw_label}' ({detected_printer}) but checking against '{profile.printer.name}'",
+                    src,
+                    severity=sev,
+                    tier=2,
+                )
+            )
+            g008_issues += 1
+
+        if analysis.slice_info_present and analysis.dropped_printer_model_id:
+            findings.append(
+                Finding(
+                    "G008",
+                    False,
+                    "slice_info.config has empty/missing printer_model_id (dropped target printer model ID)",
+                    src,
+                    severity="warning",
+                    tier=2,
+                )
+            )
+            g008_issues += 1
+
+        if analysis.nozzle_diameter_mm is not None and abs(analysis.nozzle_diameter_mm - profile.nozzle_mm) > 0.05:
+            findings.append(
+                Finding(
+                    "G008",
+                    False,
+                    f"sliced nozzle diameter {analysis.nozzle_diameter_mm:g} mm differs from active profile "
+                    f"{profile.nozzle_mm:g} mm nozzle",
+                    src,
+                    round(analysis.nozzle_diameter_mm, 2),
+                    round(profile.nozzle_mm, 2),
+                    severity="error",
+                    tier=2,
+                )
+            )
+            g008_issues += 1
+
+        if analysis.declared_filament_types:
+            profile_fam = _material_family(profile.material.name)
+            detected_fams = {
+                fam for raw_t in analysis.declared_filament_types if (fam := _material_family(raw_t)) is not None
+            }
+            if profile_fam is not None and detected_fams and profile_fam not in detected_fams:
+                raw_types = ", ".join(dict.fromkeys(analysis.declared_filament_types))
+                findings.append(
+                    Finding(
+                        "G008",
+                        False,
+                        f"sliced filament type(s) [{raw_types}] conflict with active material profile "
+                        f"'{profile.material.name}'",
+                        src,
+                        severity="warning",
+                        tier=2,
+                    )
+                )
+                g008_issues += 1
+
+        if g008_issues == 0:
+            findings.append(
+                Finding(
+                    "G008",
+                    True,
+                    "slicer metadata matches active printer/nozzle/material profile",
+                    src,
+                    severity="warning",
+                    tier=2,
+                )
+            )
+
+    # G009: Side/aux-fan proximity advisory (e.g. X <= 18 mm on P1S/X1C/P2S)
+    if profile.aux_fan_zones_mm:
+        aux_count = 0
+        aux_zone_hit: tuple[float, float, float, float] | None = None
+        aux_loc: tuple[float, float, float] | None = None
+        for seg in analysis.segments:
+            if seg.feature != "model" or seg.z <= 0.05:
+                continue
+            if analysis.has_model_markers and not seg.in_model_block:
+                continue
+            for zone in profile.aux_fan_zones_mm:
+                if _segment_intersects_box(seg.x0, seg.y0, seg.x1, seg.y1, *zone):
+                    aux_count += 1
+                    if aux_zone_hit is None:
+                        aux_zone_hit = zone
+                        aux_loc = (
+                            round(0.5 * (seg.x0 + seg.x1), 1),
+                            round(0.5 * (seg.y0 + seg.y1), 1),
+                            round(seg.z, 2),
+                        )
+                    break
+        model_height_mm = max(analysis.extents_mm[2], analysis.bbox_max[2])
+        if aux_count > 0 and aux_zone_hit is not None and (model_height_mm >= 10.0 or aux_count >= 10):
+            findings.append(
+                Finding(
+                    "G009",
+                    False,
+                    f"{aux_count} model segment(s) sit in left-side auxiliary cooling fan zone "
+                    f"{[round(v, 1) for v in aux_zone_hit]} on {profile.printer.name} "
+                    f"(height {model_height_mm:.1f} mm) — risking warping/uneven cooling; "
+                    f"reposition away from the aux fan or reduce aux fan speed",
+                    src,
+                    float(aux_count),
+                    0.0,
+                    severity="warning",
+                    tier=3,
+                    location=aux_loc,
+                )
+            )
+
+    return findings
+
+
+def check_gcode(
+    path: str | Path,
+    profile: PrintProfile,
+    *,
+    max_mass_g: float | None = None,
+    multicolor: bool | None = None,
+    explicit_printer: bool = False,
+) -> tuple[list[Finding], GcodeAnalysis]:
+    """Run G001-G009 readback checks on a sliced .gcode or .gcode.3mf file (every plate)."""
+    analysis = parse_gcode(path)
+    findings: list[Finding] = []
+
+    if len(analysis.plates) > 1:
+        for idx, pl in enumerate(analysis.plates, start=1):
+            label = pl.plate_label or f"plate_{idx}"
+            findings.extend(
+                _check_single_plate(
+                    pl,
+                    profile,
+                    part_tag=f"{analysis.source}:{label}",
+                    multicolor=multicolor,
+                    explicit_printer=explicit_printer,
+                )
+            )
+    else:
+        findings.extend(
+            _check_single_plate(
+                analysis,
+                profile,
+                part_tag=analysis.source,
+                multicolor=multicolor,
+                explicit_printer=explicit_printer,
+            )
+        )
+
+    # Optional mass budget against real sliced filament weight (total across all plates)
     if max_mass_g is not None and analysis.filament_g is not None:
         findings.append(
             Finding(
                 "S002",
                 analysis.filament_g <= max_mass_g,
                 f"{analysis.filament_g:.1f} g sliced filament",
-                src,
+                analysis.source,
                 round(analysis.filament_g, 1),
                 max_mass_g,
                 tier=2,
