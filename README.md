@@ -7,10 +7,18 @@ Rules live in code with explicit epistemic tiers — not brittle prose checklist
 ## Install
 
 ```sh
+# Install a tagged release directly from GitHub:
+pip install git+https://github.com/saphid/printlint@v0.2.0
+
+# Or editable local install from a checkout:
 pip install -e .
-# or with dev tests:
+# with dev tests:
 pip install -e ".[dev]"
 ```
+
+### Releases
+
+Publishing a tagged GitHub Release triggers [`.github/workflows/publish.yml`](.github/workflows/publish.yml), which builds the sdist and wheel, verifies metadata with `twine check`, smoke-tests the built wheel in a fresh venv, and publishes to PyPI via OIDC Trusted Publishing once registered on `pypi.org` (manual `workflow_dispatch` runs default to a safe build + verification dry-run).
 
 ## Quick Start
 

@@ -3,14 +3,14 @@ name = "printlint"
 version = "0.2.0"
 description = "Universal executable linter for 3D-printable STLs, 3MFs, CAD submissions, and sliced G-code."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 keywords = ["3d-printing", "cad", "stl", "3mf", "gcode", "dfm", "linter", "llm"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Manufacturing",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -32,11 +32,16 @@ dependencies = [
 cad = ["build123d"]
 dev = ["pytest>=8"]
 
+[project.urls]
+Homepage = "https://github.com/saphid/printlint"
+Repository = "https://github.com/saphid/printlint"
+Issues = "https://github.com/saphid/printlint/issues"
+
 [project.scripts]
 printlint = "printlint.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
