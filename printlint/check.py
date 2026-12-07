@@ -7,7 +7,13 @@ from pathlib import Path
 from typing import Any
 
 from .gcode import check_gcode, parse_gcode
-from .geometry import analyze_overhangs, find_floating_islands, min_footprint_rect, trimesh_to_manifold
+from .geometry import (
+    analyze_overhangs,
+    count_degenerate_faces,
+    find_floating_islands,
+    min_footprint_rect,
+    trimesh_to_manifold,
+)
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
 from .rules import Context, Finding, estimate_mass_g, load_meshes, run_rules
@@ -123,6 +129,7 @@ def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
                 "bed_contact_mm2": round(contact, 1),
                 "bed_contact_ratio": round(contact / max(fp_area, 1e-6), 3),
                 "triangles": int(len(m.faces)),
+                "degenerate_faces": count_degenerate_faces(m),
                 "watertight": bool(m.is_watertight),
                 "manifold": man_ok,
             }

@@ -28,13 +28,6 @@ def _cmd_rules(as_json: bool) -> int:
             "scope": "rebuild",
             "description": "CAD source (model.py / rebuild_cmd) reproduces every mesh within 1% volume and 0.5 mm extents (--rebuild)",
         },
-        {
-            "id": "G001-G006",
-            "tier": 2,
-            "tier_label": TIER_LABELS[2],
-            "scope": "gcode",
-            "description": "G-code/.gcode.3mf readback: bounds, G2/G3 arc connectivity, start/end sequences, enclosed heat-creep, min layer time",
-        },
     ]
     if as_json:
         print(json.dumps({"rules": rules, "probes": probes, "extra": extra}, indent=2))

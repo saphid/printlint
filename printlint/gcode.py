@@ -33,6 +33,7 @@ class ToolpathSegment:
     x1: float
     y1: float
     feature: str  # "model" | "support" | "brim"
+    in_model_block: bool = True
 
 
 @dataclass
@@ -56,6 +57,17 @@ class GcodeAnalysis:
     arc_moves: int
     linear_moves: int
     segments: list[ToolpathSegment]
+    object_names: tuple[str, ...] = ()
+    has_model_markers: bool = False
+    spiral_vase: bool = False
+    non_planar_moves: int = 0
+    max_non_planar_dz_mm: float = 0.0
+    max_non_planar_angle_deg: float = 0.0
+    first_non_planar_loc: tuple[float, float, float] | None = None
+
+    @property
+    def multi_object(self) -> bool:
+        return len(self.object_names) > 1
 
     @property
     def extents_mm(self) -> tuple[float, float, float]:
@@ -85,6 +97,9 @@ class GcodeAnalysis:
             "arc_moves": self.arc_moves,
             "linear_moves": self.linear_moves,
             "min_layer_time_s": round(self.min_layer_time_s, 1) if self.min_layer_time_s is not None else None,
+            "object_names": list(self.object_names),
+            "multi_object": self.multi_object,
+            "non_planar_moves": self.non_planar_moves,
         }
 
 
@@ -95,6 +110,9 @@ _FILAMENT_G_RE = re.compile(
 _TIME_RE = re.compile(
     r"(?:estimated printing time[^:=]*|model printing time|total estimated time)\s*[:=]\s*(.+)", re.IGNORECASE
 )
+_SPIRAL_VASE_RE = re.compile(r"^;\s*spiral_vase\s*[:=]\s*(1|true)\b", re.IGNORECASE)
+_PRINTING_OBJ_RE = re.compile(r"^;\s*printing\s+object\s+(.+)$", re.IGNORECASE)
+_EXCLUDE_OBJ_NAME_RE = re.compile(r"\bNAME=([^\s]+)", re.IGNORECASE)
 
 
 def _parse_duration_s(raw: str) -> float | None:
@@ -126,9 +144,47 @@ def _classify_feature(type_label: str) -> str:
     low = type_label.lower()
     if "support" in low:
         return "support"
-    if "skirt" in low or "brim" in low or "prime" in low:
+    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low:
         return "brim"
     return "model"
+
+
+def _segment_intersects_box(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    bx0: float,
+    by0: float,
+    bx1: float,
+    by1: float,
+) -> bool:
+    """Exact Liang-Barsky 2D segment vs axis-aligned box intersection test."""
+    dx = x1 - x0
+    dy = y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, x0 - bx0),
+        (dx, bx1 - x0),
+        (-dy, y0 - by0),
+        (dy, by1 - y0),
+    ):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            t = q / p
+            if p < 0.0:
+                if t > t1:
+                    return False
+                if t > t0:
+                    t0 = t
+            else:
+                if t < t0:
+                    return False
+                if t < t1:
+                    t1 = t
+    return t0 <= t1
 
 
 def _interpolate_arc(
@@ -202,6 +258,17 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
     tool_changes = 0
     has_start = False
     has_end = False
+    spiral_vase = False
+    in_start_block = False
+    saw_model_marker = False
+    named_objects: list[str] = []
+    named_objects_seen: set[str] = set()
+    m624_objects: list[str] = []
+    m624_objects_seen: set[str] = set()
+    non_planar_moves = 0
+    max_non_planar_dz = 0.0
+    max_non_planar_angle = 0.0
+    first_non_planar_loc: tuple[float, float, float] | None = None
 
     abs_xyz = True
     abs_e = False
@@ -236,16 +303,40 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
                 parsed_t = _parse_duration_s(m_t.group(1))
                 if parsed_t is not None:
                     print_time_s = parsed_t
+            if _SPIRAL_VASE_RE.match(line):
+                spiral_vase = True
+            m_obj = _PRINTING_OBJ_RE.match(line)
+            if m_obj:
+                obj_label = m_obj.group(1).strip()
+                if obj_label and obj_label not in named_objects_seen:
+                    named_objects_seen.add(obj_label)
+                    named_objects.append(obj_label)
+                in_start_block = False
+                saw_model_marker = True
+                continue
             up = line.upper()
             if up.startswith(";TYPE:") or up.startswith("; FEATURE:"):
                 label = line.split(":", 1)[1].strip()
                 feature = _classify_feature(label)
-                if "support interface" in label.lower() and z > 0:
+                low_lbl = label.lower()
+                if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
+                    in_start_block = False
+                    saw_model_marker = True
+                if "support interface" in low_lbl and z > 0:
                     support_interface_zs.add(round(z, 2))
-            elif "START_GCODE" in up or "MACHINE_START" in up or "EXECUTABLE_BLOCK_START" in up:
+            elif up.startswith(";Z:") or up.startswith("; LAYER_CHANGE") or up.startswith(";LAYER_CHANGE") or up.startswith("; CHANGE_LAYER") or up.startswith(";CHANGE_LAYER"):
+                in_start_block = False
+                saw_model_marker = True
+            elif "EXECUTABLE_BLOCK_START" in up:
                 has_start = True
+                in_start_block = False
+                saw_model_marker = True
+            elif "START_GCODE" in up or "MACHINE_START" in up:
+                has_start = True
+                in_start_block = True
             elif "END_GCODE" in up or "MACHINE_END" in up or "EXECUTABLE_BLOCK_END" in up:
                 has_end = True
+                in_start_block = True
             continue
 
         code_part = line.split(";", 1)[0].strip()
@@ -276,7 +367,42 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
             if "E" in params:
                 e = params["E"]
             continue
-        if cmd in ("G28", "G29"):
+        if cmd in ("EXCLUDE_OBJECT_DEFINE", "EXCLUDE_OBJECT_START", "EXCLUDE_OBJECT_END"):
+            m_name = _EXCLUDE_OBJ_NAME_RE.search(code_part)
+            if m_name:
+                obj_name = m_name.group(1).strip()
+                if obj_name and obj_name not in named_objects_seen:
+                    named_objects_seen.add(obj_name)
+                    named_objects.append(obj_name)
+            if cmd == "EXCLUDE_OBJECT_START":
+                in_start_block = False
+                saw_model_marker = True
+            continue
+        if cmd == "M624":
+            payload = code_part[4:].strip()
+            if payload and payload not in m624_objects_seen:
+                m624_objects_seen.add(payload)
+                m624_objects.append(payload)
+            in_start_block = False
+            saw_model_marker = True
+            continue
+        if cmd == "M625":
+            continue
+        if cmd == "G28":
+            has_start = True
+            tokens = [tok.upper() for tok in code_part.split()[1:]]
+            axes = {tok[0] for tok in tokens if tok and tok[0] in ("X", "Y", "Z")}
+            if not axes:
+                x = y = z = 0.0
+            else:
+                if "X" in axes:
+                    x = 0.0
+                if "Y" in axes:
+                    y = 0.0
+                if "Z" in axes:
+                    z = 0.0
+            continue
+        if cmd == "G29":
             has_start = True
             continue
         if cmd in ("M104", "M109"):
@@ -326,31 +452,49 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
                 total_e += de
 
         if extruding:
+            dz = nz - z
             if nz < 0.0:
                 # Record negative-Z bed-crash extrusion bounds so G001 flags it
                 min_z = min(min_z, nz)
                 max_z = max(max_z, nz)
+            if cmd in ("G2", "G3"):
+                segs = _interpolate_arc(
+                    x,
+                    y,
+                    nx,
+                    ny,
+                    params.get("I"),
+                    params.get("J"),
+                    clockwise=(cmd == "G2"),
+                    r_val=params.get("R"),
+                )
+                xy_dist = sum(math.hypot(sx1 - sx0, sy1 - sy0) for sx0, sy0, sx1, sy1 in segs)
+            else:
+                segs = [(x, y, nx, ny)]
+                xy_dist = math.hypot(nx - x, ny - y)
+
+            if abs(dz) > 1e-4 and xy_dist > 1e-3 and (nz > 0.0 or z > 0.0):
+                non_planar_moves += 1
+                abs_dz = abs(dz)
+                if abs_dz > max_non_planar_dz:
+                    max_non_planar_dz = abs_dz
+                ang_deg = math.degrees(math.atan2(abs_dz, xy_dist))
+                if ang_deg > max_non_planar_angle:
+                    max_non_planar_angle = ang_deg
+                if first_non_planar_loc is None:
+                    first_non_planar_loc = (round(nx, 1), round(ny, 1), round(nz, 2))
+
             if nz > 0.0 or nz < -0.5:
                 if cmd in ("G2", "G3"):
                     arc_moves += 1
-                    segs = _interpolate_arc(
-                        x,
-                        y,
-                        nx,
-                        ny,
-                        params.get("I"),
-                        params.get("J"),
-                        clockwise=(cmd == "G2"),
-                        r_val=params.get("R"),
-                    )
                 else:
                     linear_moves += 1
-                    segs = [(x, y, nx, ny)]
 
                 rz = round(nz, 2)
                 if not layer_zs or abs(layer_zs[-1] - rz) > 0.02:
                     layer_zs.append(rz)
 
+                seg_in_model = (not in_start_block) and saw_model_marker
                 for sx0, sy0, sx1, sy1 in segs:
                     seg_len = math.hypot(sx1 - sx0, sy1 - sy0)
                     if seg_len < 1e-5:
@@ -369,7 +513,7 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
                     layer_times[rz] = layer_times.get(rz, 0.0) + seg_len / max(feed_mm_min / 60.0, 1.0)
                     seg_seen += 1
                     if seg_seen % seg_stride == 0:
-                        segments.append(ToolpathSegment(rz, sx0, sy0, sx1, sy1, feature))
+                        segments.append(ToolpathSegment(rz, sx0, sy0, sx1, sy1, feature, in_model_block=seg_in_model))
                         if len(segments) >= max_segments:
                             # Thin uniformly across all layers so upper layers are never dropped
                             segments = segments[::2]
@@ -400,6 +544,7 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
 
     # First tool select (T0) is normal initialization; count only changes > 1
     actual_changes = max(0, tool_changes - 1) if tool_changes > 0 else 0
+    object_names = tuple(named_objects if named_objects else m624_objects)
 
     return GcodeAnalysis(
         source=p.name,
@@ -421,6 +566,13 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
         arc_moves=arc_moves,
         linear_moves=linear_moves,
         segments=segments,
+        object_names=object_names,
+        has_model_markers=saw_model_marker,
+        spiral_vase=spiral_vase,
+        non_planar_moves=non_planar_moves,
+        max_non_planar_dz_mm=round(max_non_planar_dz, 3),
+        max_non_planar_angle_deg=round(max_non_planar_angle, 1),
+        first_non_planar_loc=first_non_planar_loc,
     )
 
 
@@ -481,12 +633,12 @@ def _check_layer_connectivity(
 
 
 def check_gcode(path: str | Path, profile: PrintProfile, *, max_mass_g: float | None = None) -> tuple[list[Finding], GcodeAnalysis]:
-    """Run G001-G006 readback checks on a sliced .gcode or .gcode.3mf file."""
+    """Run G001-G007 readback checks on a sliced .gcode or .gcode.3mf file."""
     analysis = parse_gcode(path)
     src = analysis.source
     findings: list[Finding] = []
 
-    # G001: Valid non-empty toolpath within printer build volume (including Z >= -0.5 mm bed-crash check)
+    # G001: Valid non-empty toolpath within printer build volume (including Z >= -0.5 mm and bed exclusion zones)
     ex = analysis.extents_mm
     bx, by, bz = profile.bed_mm
     has_ext = analysis.layer_count > 0 and (analysis.model_length_mm + analysis.support_length_mm) > 0
@@ -499,15 +651,43 @@ def check_gcode(path: str | Path, profile: PrintProfile, *, max_mass_g: float | 
         and analysis.bbox_max[1] <= by + 1.0
         and analysis.bbox_max[2] <= bz + 1.0
     )
+    excl_count = 0
+    excl_zone_hit: tuple[float, float, float, float] | None = None
+    excl_loc: tuple[float, float, float] | None = None
+    if profile.exclusion_zones_mm:
+        for seg in analysis.segments:
+            if seg.feature == "brim" or seg.z <= 0.05:
+                continue
+            if analysis.has_model_markers and not seg.in_model_block:
+                continue
+            for zone in profile.exclusion_zones_mm:
+                if _segment_intersects_box(seg.x0, seg.y0, seg.x1, seg.y1, *zone):
+                    excl_count += 1
+                    if excl_zone_hit is None:
+                        excl_zone_hit = zone
+                        excl_loc = (
+                            round(0.5 * (seg.x0 + seg.x1), 1),
+                            round(0.5 * (seg.y0 + seg.y1), 1),
+                            round(seg.z, 2),
+                        )
+                    break
+    if excl_count > 0:
+        in_bounds = False
     z_crash = " [negative-Z bed crash]" if analysis.bbox_min[2] < -0.5 else ""
+    excl_note = (
+        f" [exclusion zone {[round(v, 1) for v in excl_zone_hit]} violated by {excl_count} segment(s)]"
+        if excl_zone_hit is not None
+        else ""
+    )
     findings.append(
         Finding(
             "G001",
             in_bounds,
-            f"{analysis.layer_count} layers, extents {list(ex)} vs bed {[bx, by, bz]}{z_crash} "
+            f"{analysis.layer_count} layers, extents {list(ex)} vs bed {[bx, by, bz]}{z_crash}{excl_note} "
             f"({analysis.arc_moves} arcs, {analysis.linear_moves} linear moves)",
             src,
             tier=1,
+            location=excl_loc,
         )
     )
 
@@ -591,6 +771,24 @@ def check_gcode(path: str | Path, profile: PrintProfile, *, max_mass_g: float | 
                 0.0,
                 severity="warning",
                 tier=2,
+            )
+        )
+
+    # G007: Non-planar simultaneous XYZ extrusion warning (exempts spiral vase mode)
+    if analysis.non_planar_moves > 0 and not analysis.spiral_vase:
+        findings.append(
+            Finding(
+                "G007",
+                False,
+                f"{analysis.non_planar_moves} non-planar simultaneous XYZ extrusion move(s) "
+                f"(max |dZ|={analysis.max_non_planar_dz_mm:.2f} mm, max climb {analysis.max_non_planar_angle_deg:.1f} deg) "
+                f"— explicitly verify nozzle/fan-shroud clearance",
+                src,
+                float(analysis.non_planar_moves),
+                0.0,
+                severity="warning",
+                tier=2,
+                location=analysis.first_non_planar_loc,
             )
         )
 

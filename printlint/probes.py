@@ -320,9 +320,34 @@ def top_rest(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Itera
     yield Finding("top_rest", ok, f"rest {long_:.0f} x {short:.0f} mm, {flat:.0%} flat", name, round(flat, 3), mx, tier=1)
 
 
+def _fit_circle_2d(u: np.ndarray, w: np.ndarray) -> tuple[float, float, float] | None:
+    """Algebraic least-squares 2D circle fit returning (cu, cw, radius), or None if collinear/ill-conditioned."""
+    if len(u) < 3:
+        return None
+    u0, w0 = float(u.mean()), float(w.mean())
+    uc = u - u0
+    wc = w - w0
+    a_mat = np.column_stack([2.0 * uc, 2.0 * wc, np.ones_like(uc)])
+    b_vec = uc * uc + wc * wc
+    try:
+        sol, _, rank, s = np.linalg.lstsq(a_mat, b_vec, rcond=None)
+    except np.linalg.LinAlgError:
+        return None
+    if rank < 3 or len(s) < 3 or s[-1] / max(float(s[0]), 1e-12) < 1e-6:
+        return None
+    cu, cw, c0 = float(sol[0]), float(sol[1]), float(sol[2])
+    r2 = c0 + cu * cu + cw * cw
+    if r2 <= 0.0 or not math.isfinite(r2):
+        return None
+    radius = math.sqrt(r2)
+    if radius <= 1e-6 or radius > 1e6:
+        return None
+    return (cu + u0, cw + w0, radius)
+
+
 @probe("curved_face")
 def curved_face(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Curved mating face: measures cylindrical sagitta/radius on a face (e.g. R3500 curved door)."""
+    """Curved mating face: measures cylindrical sagitta/radius and optional max_residual_mm chordal deviation."""
     face = str(pr.params.get("face", "-z")).lower()
     axis_map = {"x": 0, "y": 1, "z": 2}
     if len(face) != 2 or face[0] not in ("+", "-") or face[1] not in axis_map:
@@ -341,22 +366,49 @@ def curved_face(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> It
         yield Finding("curved_face", False, f"no faces found on {face} side", name, tier=1)
         return
 
-    pts = mesh.triangles_center[sel]
-    u = pts[:, bend_ax]
-    w = pts[:, n_ax]
-    span = float(u.max() - u.min())
+    tris = np.asarray(mesh.triangles[sel], dtype=np.float64)
+    tri_uw = tris[:, :, [bend_ax, n_ax]]
+    verts_uw = tri_uw.reshape(-1, 2)
+    centers_uw = tri_uw.mean(axis=1)
+    span = float(verts_uw[:, 0].max() - verts_uw[:, 0].min())
     if span < 5.0:
         yield Finding("curved_face", False, f"curved face span too narrow ({span:.1f} mm)", name, tier=1)
         return
 
-    # Fit parabola w = a*u^2 + b*u + c -> radius R ≈ 1 / (2*|a|), sagitta ≈ |a|*(span/2)^2
-    if len(np.unique(np.round(u, 3))) < 3:
-        a = 0.0
+    # Deduplicate (u, w) profile vertices so uneven extrusion tessellation does not bias the circle fit
+    uniq_uw = np.unique(np.round(verts_uw, 4), axis=0)
+    fit = _fit_circle_2d(uniq_uw[:, 0], uniq_uw[:, 1])
+
+    # Evaluate deviation across raw vertices, edge midpoints (chordal flat spots), and triangle centers
+    m01 = 0.5 * (tri_uw[:, 0] + tri_uw[:, 1])
+    m12 = 0.5 * (tri_uw[:, 1] + tri_uw[:, 2])
+    m20 = 0.5 * (tri_uw[:, 2] + tri_uw[:, 0])
+    eval_uw = np.vstack([verts_uw, m01, m12, m20, centers_uw])
+
+    if fit is not None:
+        cu, cw, radius = fit
+        half_span = 0.5 * span
+        if half_span <= radius:
+            sagitta = radius - math.sqrt(max(0.0, radius * radius - half_span * half_span))
+        else:
+            sagitta = float(verts_uw[:, 1].max() - verts_uw[:, 1].min())
+        radial_err = np.abs(np.hypot(eval_uw[:, 0] - cu, eval_uw[:, 1] - cw) - radius)
+        max_residual = float(np.max(radial_err))
     else:
-        u_c = u - float(u.mean())
-        a = float(np.polyfit(u_c, w, 2)[0])
-    sagitta = abs(a) * (span * 0.5) ** 2
-    radius = (1.0 / (2.0 * abs(a))) if abs(a) > 1e-9 else float("inf")
+        u = centers_uw[:, 0]
+        w = centers_uw[:, 1]
+        if len(np.unique(np.round(u, 3))) < 3:
+            a = 0.0
+            u_mean = float(verts_uw[:, 0].mean())
+            coeffs = np.polyfit(verts_uw[:, 0] - u_mean, verts_uw[:, 1], 1) if len(np.unique(np.round(verts_uw[:, 0], 4))) >= 2 else np.array([0.0, float(verts_uw[:, 1].mean())])
+            max_residual = float(np.max(np.abs(eval_uw[:, 1] - np.polyval(coeffs, eval_uw[:, 0] - u_mean))))
+        else:
+            u_mean = float(u.mean())
+            coeffs = np.polyfit(u - u_mean, w, 2)
+            a = float(coeffs[0])
+            max_residual = float(np.max(np.abs(eval_uw[:, 1] - np.polyval(coeffs, eval_uw[:, 0] - u_mean))))
+        sagitta = abs(a) * (span * 0.5) ** 2
+        radius = (1.0 / (2.0 * abs(a))) if abs(a) > 1e-9 else float("inf")
 
     ok = True
     checks_msg = [f"span {span:.1f} mm, sagitta {sagitta:.2f} mm, R≈{radius:.0f} mm"]
@@ -374,7 +426,18 @@ def curved_face(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> It
         ok = ok and (target_r * (1.0 - tol_frac) <= radius <= target_r * (1.0 + tol_frac))
         checks_msg.append(f"target R={target_r:g}±{tol_frac:.0%}")
 
-    yield Finding("curved_face", ok, "; ".join(checks_msg), name, round(sagitta, 3), tier=1)
+    max_res_param = pr.params.get("max_residual_mm")
+    res_failed = False
+    if max_res_param is not None:
+        hi_res = float(max_res_param)
+        res_ok = max_residual <= hi_res
+        res_failed = not res_ok
+        ok = ok and res_ok
+        checks_msg.append(f"max_residual {max_residual:.4f} mm (limit {hi_res:g} mm)")
+
+    val = round(max_residual, 4) if res_failed else round(sagitta, 3)
+    lim = float(max_res_param) if res_failed and max_res_param is not None else None
+    yield Finding("curved_face", ok, "; ".join(checks_msg), name, val, lim, tier=1)
 
 
 @probe("cavity")

@@ -20,6 +20,7 @@ class PrinterProfile:
     enclosed: bool = False
     nozzle_mm: float = 0.4
     layer_height_mm: float = 0.2
+    exclusion_zones_mm: tuple[tuple[float, float, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -36,8 +37,8 @@ class MaterialProfile:
 
 
 PRINTER_PROFILES: dict[str, PrinterProfile] = {
-    "p1s": PrinterProfile("p1s", (256.0, 256.0, 256.0), enclosed=True),
-    "x1c": PrinterProfile("x1c", (256.0, 256.0, 256.0), enclosed=True),
+    "p1s": PrinterProfile("p1s", (256.0, 256.0, 256.0), enclosed=True, exclusion_zones_mm=((0.0, 0.0, 18.0, 28.0),)),
+    "x1c": PrinterProfile("x1c", (256.0, 256.0, 256.0), enclosed=True, exclusion_zones_mm=((0.0, 0.0, 18.0, 28.0),)),
     "a1": PrinterProfile("a1", (256.0, 256.0, 256.0), enclosed=False),
     "a1mini": PrinterProfile("a1mini", (180.0, 180.0, 180.0), enclosed=False),
     "mk4": PrinterProfile("mk4", (250.0, 210.0, 220.0), enclosed=False),
@@ -204,12 +205,17 @@ class PrintProfile:
         """First 2 layers (at least 0.4 mm) sit on the bed / elephant-foot chamfer zone."""
         return max(0.4, 2.0 * self.layer_height_mm)
 
+    @property
+    def exclusion_zones_mm(self) -> tuple[tuple[float, float, float, float], ...]:
+        return self.printer.exclusion_zones_mm
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "printer": self.printer.name,
             "material": self.material.name,
             "bed_mm": list(self.bed_mm),
             "bed_margin_mm": self.bed_margin_mm,
+            "exclusion_zones_mm": [list(z) for z in self.exclusion_zones_mm],
             "enclosed": self.printer.enclosed,
             "nozzle_mm": self.nozzle_mm,
             "layer_height_mm": self.layer_height_mm,
@@ -234,6 +240,19 @@ def parse_bed_spec(spec: str) -> tuple[float, float, float]:
     if any(v <= 0 for v in vals):
         raise ValueError(f"bed dimensions must be positive, got {vals}")
     return vals  # type: ignore[return-value]
+
+
+def _parse_exclusion_zones(raw: Any) -> tuple[tuple[float, float, float, float], ...]:
+    """Parse [[x_min, y_min, x_max, y_max], ...] bed exclusion zones."""
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"exclusion_zones_mm must be a list of [x0, y0, x1, y1] boxes, got {type(raw).__name__}")
+    zones: list[tuple[float, float, float, float]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            raise ValueError(f"each exclusion zone must be [x_min, y_min, x_max, y_max], got {item!r}")
+        x0, y0, x1, y1 = (float(v) for v in item)
+        zones.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
+    return tuple(zones)
 
 
 def load_profile_file(path: str | Path) -> dict[str, Any]:
@@ -277,6 +296,11 @@ def resolve_profile(
             enclosed=bool(p_sec.get("enclosed", p_prof.enclosed)),
             nozzle_mm=float(p_sec.get("nozzle_mm", p_prof.nozzle_mm)),
             layer_height_mm=float(p_sec.get("layer_height_mm", p_prof.layer_height_mm)),
+            exclusion_zones_mm=(
+                _parse_exclusion_zones(p_sec["exclusion_zones_mm"])
+                if "exclusion_zones_mm" in p_sec
+                else p_prof.exclusion_zones_mm
+            ),
         )
 
     m_name = str(material if material is not None else m_sec.get("base", "petg")).lower()

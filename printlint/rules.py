@@ -20,7 +20,9 @@ import trimesh
 from .geometry import (
     analyze_overhangs,
     analyze_wall_thickness,
+    count_degenerate_faces,
     find_floating_islands,
+    find_tilted_base_face,
     fits_rect_any_yaw,
     load_mesh_strict,
     min_footprint_rect,
@@ -167,6 +169,11 @@ def watertight(ctx: Context) -> Iterator[Finding]:
         wind = bool(m.is_winding_consistent)
         pos = bool(m.volume > 0)
         _, man_ok, man_msg = trimesh_to_manifold(m)
+        n_deg = count_degenerate_faces(m)
+        deg_note = (
+            f"{n_deg} degenerate zero-area triangle{'s' if n_deg != 1 else ''} "
+            f"(check coplanar boolean cuts or chamfer overlaps)"
+        )
         ok = wt and wind and pos and man_ok
         if ok:
             msg = "watertight manifold"
@@ -180,8 +187,21 @@ def watertight(ctx: Context) -> Iterator[Finding]:
                 reasons.append(f"non-positive volume ({m.volume:.2f})")
             if not man_ok:
                 reasons.append(man_msg)
+            if n_deg > 0:
+                reasons.append(deg_note)
             msg = "; ".join(reasons)
         yield Finding("P001", ok, msg, f, tier=1)
+        if ok and n_deg > 0:
+            yield Finding(
+                "P001",
+                False,
+                deg_note,
+                f,
+                float(n_deg),
+                0.0,
+                severity="warning",
+                tier=1,
+            )
 
 
 @rule("P002", tier=1, severity="error", scope="universal")
@@ -215,10 +235,18 @@ def seated(ctx: Context) -> Iterator[Finding]:
         height = float(m.extents[2])
         min_req = 50.0 if fp_area >= 100.0 else max(4.0, 0.4 * fp_area)
         ok = abs(zmin) <= BED_TOL_MM and contact >= min_req
+        msg = f"z_min={zmin:.3f} mm, bed contact {contact:.0f} mm^2"
+        if not ok:
+            tilted = find_tilted_base_face(m, contact)
+            if tilted is not None:
+                msg += (
+                    f"; nearby planar face tilted {tilted.tilt_deg:.1f}° off Z=0 "
+                    f"({tilted.area_mm2:.1f} mm²) — rotating onto that face improves bed contact"
+                )
         yield Finding(
             "P003",
             ok,
-            f"z_min={zmin:.3f} mm, bed contact {contact:.0f} mm^2",
+            msg,
             f,
             round(contact, 1),
             round(min_req, 1),
@@ -229,10 +257,19 @@ def seated(ctx: Context) -> Iterator[Finding]:
             contact_ratio = contact / max(fp_area, 1e-6)
             slenderness = height / max(fp_short, 1e-6)
             if contact_ratio < 0.12 or slenderness > 6.0:
+                warn_msg = (
+                    f"slender bed footprint (height/width={slenderness:.1f}, contact={contact_ratio:.0%}) — use a brim"
+                )
+                tilted = find_tilted_base_face(m, contact)
+                if tilted is not None:
+                    warn_msg += (
+                        f"; nearby planar face tilted {tilted.tilt_deg:.1f}° off Z=0 "
+                        f"({tilted.area_mm2:.1f} mm²) — rotating onto that face improves bed contact"
+                    )
                 yield Finding(
                     "P003",
                     False,
-                    f"slender bed footprint (height/width={slenderness:.1f}, contact={contact_ratio:.0%}) — use a brim",
+                    warn_msg,
                     f,
                     round(slenderness, 1),
                     6.0,
@@ -613,6 +650,66 @@ def stable(ctx: Context) -> Iterator[Finding]:
                 severity="warning",
                 tier=3,
             )
+
+
+# --- G-code readback rules (registered in RULE_CATALOG / RULE_META) --------
+
+_GCODE_RULES: tuple[RuleMeta, ...] = (
+    RuleMeta(
+        "G001",
+        tier=1,
+        severity="error",
+        scope="gcode",
+        doc="Sliced toolpath is non-empty, stays within printer bed bounds (Z >= -0.5 mm), and avoids bed exclusion zones.",
+    ),
+    RuleMeta(
+        "G002",
+        tier=2,
+        severity="error",
+        scope="gcode",
+        doc="Real printer start and end G-code sequences are present.",
+    ),
+    RuleMeta(
+        "G003",
+        tier=2,
+        severity="error",
+        scope="gcode",
+        doc="Layer-by-layer support and extrusion connectivity (no floating toolpath islands).",
+    ),
+    RuleMeta(
+        "G004",
+        tier=3,
+        severity="warning",
+        scope="gcode",
+        doc="Enclosed-chamber heat-creep advisory when bed temp >= material softening temperature.",
+    ),
+    RuleMeta(
+        "G005",
+        tier=3,
+        severity="warning",
+        scope="gcode",
+        doc="Minimum layer time cooling advisory (>= 6 s on upper layers).",
+    ),
+    RuleMeta(
+        "G006",
+        tier=2,
+        severity="warning",
+        scope="gcode",
+        doc="Unexpected filament/tool changes detected in single-filament G-code.",
+    ),
+    RuleMeta(
+        "G007",
+        tier=2,
+        severity="warning",
+        scope="gcode",
+        doc="Simultaneous XYZ non-planar extrusion moves detected (exempts spiral vase); verify nozzle/fan-shroud clearance.",
+    ),
+)
+
+for _gm in _GCODE_RULES:
+    RULE_META[_gm.rule_id] = _gm
+
+RULE_CATALOG: dict[str, RuleMeta] = RULE_META
 
 
 def run_rules(ctx: Context, only: set[str] | None = None) -> list[Finding]:

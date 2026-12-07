@@ -44,6 +44,14 @@ def load_mesh_strict(path: Path) -> trimesh.Trimesh:
     return mesh
 
 
+def count_degenerate_faces(mesh: trimesh.Trimesh, area_tol: float = 1e-9) -> int:
+    """Count triangles with non-finite or near-zero area (<= area_tol mm^2)."""
+    if len(mesh.faces) == 0:
+        return 0
+    areas = np.asarray(mesh.area_faces, dtype=np.float64)
+    return int(np.sum((~np.isfinite(areas)) | (areas <= area_tol)))
+
+
 def trimesh_to_manifold(mesh: trimesh.Trimesh) -> tuple[m3d.Manifold | None, bool, str]:
     """Convert a Trimesh to a manifold3d.Manifold and verify topological 2-manifoldness (plus multi-shell overlap)."""
     if len(mesh.vertices) == 0 or len(mesh.faces) == 0:
@@ -140,6 +148,127 @@ def min_footprint_rect(mesh: trimesh.Trimesh) -> tuple[float, float, float]:
     except Exception:
         pass
     return dx * dy, min(dx, dy), max(dx, dy)
+
+
+@dataclass(frozen=True)
+class TiltedBaseFace:
+    tilt_deg: float
+    area_mm2: float
+    normal: tuple[float, float, float]
+
+
+def find_tilted_base_face(
+    mesh: trimesh.Trimesh,
+    current_contact_mm2: float,
+    min_deg: float = 1.0,
+    max_deg: float = 15.0,
+    *,
+    normal_tol_deg: float = 1.5,
+    plane_tol_mm: float = 0.25,
+) -> TiltedBaseFace | None:
+    """Find the largest near-bottom coplanar downward face tilted [min_deg, max_deg] off -Z.
+
+    Clusters candidate triangles by both normal direction and plane offset so disconnected
+    parallel faces at different heights are never merged, and requires the cluster to reach
+    the lower portion of the part (lowest 5 mm or bottom 25% of part height) and have area
+    >= max(10.0, 3.0 * current_contact_mm2).
+    """
+    if len(mesh.faces) == 0:
+        return None
+    normals = np.asarray(mesh.face_normals, dtype=np.float64)
+    areas = np.asarray(mesh.area_faces, dtype=np.float64)
+    valid = np.isfinite(areas) & (areas > 1e-9) & np.all(np.isfinite(normals), axis=1)
+    if not np.any(valid):
+        return None
+
+    cos_max = math.cos(math.radians(max_deg))
+    cos_min = math.cos(math.radians(min_deg))
+    neg_nz = -normals[:, 2]
+    cand = np.where(valid & (neg_nz >= cos_max - 1e-6) & (neg_nz <= cos_min + 1e-6))[0]
+    if len(cand) == 0:
+        return None
+
+    zmin = float(mesh.bounds[0][2])
+    height = float(mesh.bounds[1][2] - zmin)
+    bottom_z_limit = zmin + max(5.0, 0.25 * height)
+    origin = np.asarray(mesh.bounds[0], dtype=np.float64)
+
+    c_norm = normals[cand]
+    c_area = areas[cand]
+    c_ctr = np.asarray(mesh.triangles_center[cand], dtype=np.float64)
+    c_zmin = np.asarray(mesh.triangles[cand, :, 2], dtype=np.float64).min(axis=1)
+    c_d = np.einsum("ij,ij->i", c_norm, c_ctr - origin)
+
+    # Step 1: fast quantized pre-aggregation by (normal, local plane offset)
+    q_n = np.round(c_norm / 0.015).astype(np.int64)
+    q_d = np.round(c_d / max(plane_tol_mm, 1e-3)).astype(np.int64)
+    bins: dict[tuple[int, int, int, int], list[int]] = {}
+    for idx in range(len(cand)):
+        key = (int(q_n[idx, 0]), int(q_n[idx, 1]), int(q_n[idx, 2]), int(q_d[idx]))
+        bins.setdefault(key, []).append(idx)
+
+    # Summarize each bin: [area, weighted_normal_sum, weighted_ctr_sum, min_z]
+    raw_clusters: list[list] = []
+    for idxs in bins.values():
+        arr = np.asarray(idxs, dtype=np.int64)
+        a_sum = float(c_area[arr].sum())
+        n_sum = (c_norm[arr] * c_area[arr, None]).sum(axis=0)
+        p_sum = (c_ctr[arr] * c_area[arr, None]).sum(axis=0)
+        z_lo = float(c_zmin[arr].min())
+        raw_clusters.append([a_sum, n_sum, p_sum, z_lo])
+
+    # Sort descending by area and merge bins straddling quantization boundaries
+    raw_clusters.sort(key=lambda item: item[0], reverse=True)
+    cos_ntol = math.cos(math.radians(normal_tol_deg))
+    merged: list[list] = []
+    for item in raw_clusters:
+        a_b, n_b, p_b, z_b = item
+        nb_len = float(np.linalg.norm(n_b))
+        if nb_len <= 1e-12:
+            continue
+        nb_u = n_b / nb_len
+        pb_mean = p_b / a_b
+
+        matched = None
+        for cl in merged:
+            na_u = cl[1] / float(np.linalg.norm(cl[1]))
+            if float(np.dot(na_u, nb_u)) < cos_ntol:
+                continue
+            pa_mean = cl[2] / cl[0]
+            # Symmetric perpendicular distance between cluster planes
+            if (
+                abs(float(np.dot(na_u, pb_mean - pa_mean))) <= plane_tol_mm
+                and abs(float(np.dot(nb_u, pa_mean - pb_mean))) <= plane_tol_mm
+            ):
+                matched = cl
+                break
+        if matched is not None:
+            matched[0] += a_b
+            matched[1] = matched[1] + n_b
+            matched[2] = matched[2] + p_b
+            matched[3] = min(matched[3], z_b)
+        else:
+            merged.append([a_b, n_b.copy(), p_b.copy(), z_b])
+
+    min_area = max(10.0, 3.0 * float(current_contact_mm2))
+    best: TiltedBaseFace | None = None
+    for a_tot, n_sum, _, z_lo in merged:
+        if a_tot < min_area or z_lo > bottom_z_limit:
+            continue
+        n_len = float(np.linalg.norm(n_sum))
+        if n_len <= 1e-12:
+            continue
+        nu = n_sum / n_len
+        tilt = math.degrees(math.acos(max(-1.0, min(1.0, float(-nu[2])))))
+        if not (min_deg <= tilt <= max_deg):
+            continue
+        if best is None or a_tot > best.area_mm2:
+            best = TiltedBaseFace(
+                tilt_deg=round(tilt, 2),
+                area_mm2=round(a_tot, 1),
+                normal=(round(float(nu[0]), 4), round(float(nu[1]), 4), round(float(nu[2]), 4)),
+            )
+    return best
 
 
 def _extract_polygons(geom: shapely.Geometry | None) -> list[Polygon]:
