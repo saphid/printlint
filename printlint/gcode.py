@@ -450,20 +450,27 @@ def _parse_duration_s(raw: str) -> float | None:
     return total if matched else None
 
 
-def _read_gcode_text(path: Path) -> str:
-    if path.name.lower().endswith(".gcode.3mf"):
-        try:
-            with zipfile.ZipFile(path, "r") as zf:
-                gcode_members = sorted(
-                    (n for n in zf.namelist() if n.lower().endswith(".gcode")),
-                    key=_plate_sort_key,
-                )
-                if not gcode_members:
-                    raise ValueError(f"{path.name}: no .gcode entry inside .gcode.3mf archive")
-                return zf.read(gcode_members[0]).decode("utf-8", errors="replace")
-        except zipfile.BadZipFile as e:
-            raise ValueError(f"{path.name}: invalid .gcode.3mf archive: {e}") from e
-    return path.read_text(encoding="utf-8", errors="replace")
+MAX_GCODE_META_BYTES = 16 * 1024 * 1024  # 16 MiB cap for XML/JSON metadata inside .gcode.3mf
+MAX_GCODE_TOTAL_BYTES = 128 * 1024 * 1024  # 128 MiB total decompressed G-code cap
+
+
+def _read_zip_member_limited(
+    zf: zipfile.ZipFile,
+    member_name: str,
+    budget: int,
+    archive_name: str,
+    cap_bytes: int,
+    label: str,
+) -> bytes:
+    """Read a ZIP member enforcing both ZipInfo.file_size and actual decompressed byte caps."""
+    info = zf.getinfo(member_name)
+    if info.file_size > budget:
+        raise ValueError(f"{archive_name}: {label} exceeds {cap_bytes // (1024 * 1024)} MiB cap")
+    with zf.open(info, "r") as fh:
+        data = fh.read(budget + 1)
+    if len(data) > budget:
+        raise ValueError(f"{archive_name}: {label} exceeds {cap_bytes // (1024 * 1024)} MiB cap")
+    return data
 
 
 def _classify_feature(type_label: str) -> str:
@@ -978,7 +985,7 @@ def _parse_gcode_text(
                 }
             )
     elif header_filament_types:
-        used_filament_count = len(header_filament_types)
+        # Types-only headers list configured AMS/extruder slots, not necessarily used filaments.
         for idx, ftype in enumerate(header_filament_types):
             filaments.append(
                 {
@@ -1059,6 +1066,9 @@ def parse_gcode_plates(path: str | Path, *, max_segments: int = 250_000) -> list
     """Parse every plate in a .gcode.3mf archive (sorted numerically) or a single plain .gcode file."""
     p = Path(path)
     if not p.name.lower().endswith(".gcode.3mf"):
+        st = p.stat()
+        if st.st_size > MAX_GCODE_TOTAL_BYTES:
+            raise ValueError(f"{p.name}: G-code file exceeds {MAX_GCODE_TOTAL_BYTES // (1024 * 1024)} MiB cap")
         text = p.read_text(encoding="utf-8", errors="replace")
         return [_parse_gcode_text(text, source=p.name, max_segments=max_segments)]
 
@@ -1074,13 +1084,20 @@ def parse_gcode_plates(path: str | Path, *, max_segments: int = 250_000) -> list
             slice_ordered: list[_SlicePlateMeta] = []
             slice_name = lower_map.get("metadata/slice_info.config")
             if slice_name is not None:
-                slice_by_idx, slice_ordered = _parse_slice_info_xml(zf.read(slice_name))
+                raw_slice = _read_zip_member_limited(
+                    zf, slice_name, MAX_GCODE_META_BYTES, p.name, MAX_GCODE_META_BYTES, "slice_info.config"
+                )
+                slice_by_idx, slice_ordered = _parse_slice_info_xml(raw_slice)
 
             proj_meta: _ProjectMeta | None = None
             proj_name = lower_map.get("metadata/project_settings.config")
             if proj_name is not None:
-                proj_meta = _parse_project_settings_json(zf.read(proj_name))
+                raw_proj = _read_zip_member_limited(
+                    zf, proj_name, MAX_GCODE_META_BYTES, p.name, MAX_GCODE_META_BYTES, "project_settings.config"
+                )
+                proj_meta = _parse_project_settings_json(raw_proj)
 
+            gcode_budget = MAX_GCODE_TOTAL_BYTES
             plates: list[GcodeAnalysis] = []
             for pos, member in enumerate(gcode_members):
                 plate_label = Path(member).stem
@@ -1093,7 +1110,11 @@ def parse_gcode_plates(path: str | Path, *, max_segments: int = 250_000) -> list
                 elif len(slice_ordered) == 1:
                     p_meta = slice_ordered[0]
 
-                text = zf.read(member).decode("utf-8", errors="replace")
+                raw_gcode = _read_zip_member_limited(
+                    zf, member, gcode_budget, p.name, MAX_GCODE_TOTAL_BYTES, f"decompressed G-code ({plate_label})"
+                )
+                gcode_budget -= len(raw_gcode)
+                text = raw_gcode.decode("utf-8", errors="replace")
                 plates.append(
                     _parse_gcode_text(
                         text,
@@ -1451,6 +1472,7 @@ def _check_single_plate(
     part_tag: str,
     multicolor: bool | None = None,
     explicit_printer: bool = False,
+    explicit_nozzle: bool = False,
 ) -> list[Finding]:
     """Run G001-G009 readback checks on a single parsed plate."""
     src = part_tag
@@ -1699,6 +1721,7 @@ def _check_single_plate(
             g008_issues += 1
 
         if analysis.nozzle_diameter_mm is not None and abs(analysis.nozzle_diameter_mm - profile.nozzle_mm) > 0.05:
+            nz_sev = "error" if explicit_nozzle else "warning"
             findings.append(
                 Finding(
                     "G008",
@@ -1708,7 +1731,7 @@ def _check_single_plate(
                     src,
                     round(analysis.nozzle_diameter_mm, 2),
                     round(profile.nozzle_mm, 2),
-                    severity="error",
+                    severity=nz_sev,
                     tier=2,
                 )
             )
@@ -1796,6 +1819,7 @@ def check_gcode(
     max_mass_g: float | None = None,
     multicolor: bool | None = None,
     explicit_printer: bool = False,
+    explicit_nozzle: bool = False,
 ) -> tuple[list[Finding], GcodeAnalysis]:
     """Run G001-G009 readback checks on a sliced .gcode or .gcode.3mf file (every plate)."""
     analysis = parse_gcode(path)
@@ -1811,6 +1835,7 @@ def check_gcode(
                     part_tag=f"{analysis.source}:{label}",
                     multicolor=multicolor,
                     explicit_printer=explicit_printer,
+                    explicit_nozzle=explicit_nozzle,
                 )
             )
     else:
@@ -1821,6 +1846,7 @@ def check_gcode(
                 part_tag=analysis.source,
                 multicolor=multicolor,
                 explicit_printer=explicit_printer,
+                explicit_nozzle=explicit_nozzle,
             )
         )
 

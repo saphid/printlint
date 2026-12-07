@@ -15,7 +15,7 @@ import trimesh
 from PIL import Image, ImageDraw
 
 from .gcode import parse_gcode
-from .geometry import load_mesh_objects_strict, load_mesh_strict
+from .geometry import load_mesh_objects_strict
 from .spec import Instance, is_gcode_path, load_submission
 
 PALETTE: list[tuple[float, float, float]] = [
@@ -251,44 +251,6 @@ def _rasterize_panel(
     return img
 
 
-def _layout_plate(parts: list[tuple[str, trimesh.Trimesh]], gap_mm: float = 14.0) -> list[tuple[str, trimesh.Trimesh]]:
-    raw = []
-    for name, mesh in parts:
-        m = mesh.copy()
-        bb = m.bounds
-        dims = bb[1] - bb[0]
-        raw.append((name, m, float(dims[0]), float(dims[1]), bb))
-
-    if len(raw) == 1:
-        name, m, _, _, bb = raw[0]
-        m.apply_translation([-0.5 * float(bb[0][0] + bb[1][0]), -0.5 * float(bb[0][1] + bb[1][1]), -float(bb[0][2])])
-        return [(name, m)]
-
-    cols = max(1, int(math.ceil(math.sqrt(len(raw)))))
-    placed: list[tuple[str, trimesh.Trimesh]] = []
-    y_cursor = 0.0
-    idx = 0
-    while idx < len(raw):
-        row = raw[idx : idx + cols]
-        row_h = max(r[3] for r in row)
-        x_cursor = 0.0
-        for name, m, dx, dy, bb in row:
-            m.apply_translation(
-                [x_cursor - float(bb[0][0]), y_cursor - float(bb[0][1]) + 0.5 * (row_h - dy), -float(bb[0][2])]
-            )
-            placed.append((name, m))
-            x_cursor += dx + gap_mm
-        y_cursor += row_h + gap_mm
-        idx += cols
-
-    all_b = np.vstack([m.bounds for _, m in placed])
-    cx = 0.5 * float(all_b[:, 0].min() + all_b[:, 0].max())
-    cy = 0.5 * float(all_b[:, 1].min() + all_b[:, 1].max())
-    for _, m in placed:
-        m.apply_translation([-cx, -cy, 0.0])
-    return placed
-
-
 def _layout_plate_groups(
     part_groups: list[tuple[str, list[tuple[str, trimesh.Trimesh]]]],
     gap_mm: float = 14.0,
@@ -424,6 +386,8 @@ def _render_gcode(gcode_path: Path, out: Path, *, blind: bool = False) -> Path:
     ex = analysis.extents_mm
     wt = f"{analysis.filament_g:.1f} g" if analysis.filament_g is not None else "? g"
     title = "Blind G-code Toolpath" if blind else gcode_path.name
+    if analysis.plate_count > 1:
+        title = f"{title} (plate 1/{analysis.plate_count})"
     draw.text(
         (pad, 14),
         f"{title}  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {analysis.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support",

@@ -46,7 +46,6 @@ TOOLS: list[dict[str, Any]] = [
                 "mode": {
                     "type": "string",
                     "enum": ["cad", "advisory"],
-                    "default": "cad",
                     "description": "Check mode: 'cad' (strict default) or 'advisory' (downgrade P005/P006/P007 to warnings)",
                 },
                 "advisory": {"type": "boolean", "default": False, "description": "Shorthand for mode='advisory'"},

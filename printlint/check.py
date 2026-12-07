@@ -8,16 +8,14 @@ from typing import Any
 
 from .gcode import check_gcode, parse_gcode
 from .geometry import (
-    aabb_distance,
     analyze_overhangs,
     count_degenerate_faces,
     find_floating_islands,
     min_footprint_rect,
-    trimesh_to_manifold,
 )
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
-from .rules import Context, Finding, _eval_targets, estimate_mass_g, load_scene_meshes, run_rules
+from .rules import Context, Finding, estimate_mass_g, eval_targets, load_scene_meshes, run_rules, scene_manifold_status
 from .slicer import find_slicer, slice_stl
 from .spec import MODES, Brief, SpecError, is_gcode_path, load_brief, load_submission
 
@@ -119,29 +117,7 @@ def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
         fp_area, _, _ = min_footprint_rect(m)
         objs = ctx.scene_objects.get(f)
         obj_names = [name for name, _ in objs] if objs else [Path(f).stem]
-        if objs and len(objs) > 1:
-            wt_ok = all(bool(om.is_watertight) for _, om in objs)
-            man_ok = True
-            mans_list = []
-            for _, om in objs:
-                man_i, ok_i, _ = trimesh_to_manifold(om)
-                if not ok_i or man_i is None:
-                    man_ok = False
-                else:
-                    mans_list.append((om, man_i))
-            if man_ok:
-                for idx_a in range(len(mans_list)):
-                    for idx_b in range(idx_a + 1, len(mans_list)):
-                        if aabb_distance(mans_list[idx_a][0], mans_list[idx_b][0]) <= 1e-5:
-                            ix = mans_list[idx_a][1] ^ mans_list[idx_b][1]
-                            if not ix.is_empty() and float(ix.volume()) > 0.1:
-                                man_ok = False
-                                break
-                    if not man_ok:
-                        break
-        else:
-            wt_ok = bool(m.is_watertight)
-            _, man_ok, _ = trimesh_to_manifold(m)
+        wt_ok, man_ok = scene_manifold_status(ctx, f)
         parts_meta.append(
             {
                 "file": f,
@@ -222,6 +198,7 @@ def check(
                 max_mass_g=(brief.mass_limit_g if brief is not None else None),
                 multicolor=multicolor,
                 explicit_printer=(printer is not None),
+                explicit_nozzle=(nozzle_mm is not None),
             )
         except Exception as e:
             return Report([Finding("G000", False, str(e), target.name, tier=1)])
@@ -335,7 +312,7 @@ def inspect_target(
             unsup_tot = 0.0
             bridge_tot = 0.0
             isl_tot = 0
-            for _, tm in _eval_targets(ctx, f_key):
+            for _, tm in eval_targets(ctx, f_key):
                 oh = analyze_overhangs(
                     tm,
                     overhang_deg=prof.max_overhang_deg,

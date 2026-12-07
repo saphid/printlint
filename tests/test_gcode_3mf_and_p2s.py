@@ -594,3 +594,49 @@ def test_inspect_target_exposes_structured_ams_and_multiplate_metadata(tmp_path,
     parsed = parse_gcode(archive)
     assert parsed.plate_count == 2
     assert parsed.printer_model_id == "N7"
+
+
+def test_gcode_review_regressions_nozzle_implicit_ams_types_only_and_zip_cap(tmp_path, monkeypatch):
+    """Regression tests for R3 (zip cap), R4 (implicit nozzle warning), and R5 (types-only AMS slots)."""
+    import pytest
+    import printlint.gcode as gcode_mod
+
+    # R4: Plain .gcode with ; nozzle_diameter = 0.6 and NO explicit nozzle flag warns (exit 0) instead of failing
+    gc_06 = tmp_path / "plain_06.gcode"
+    gc_06.write_text(
+        _make_box_gcode(layers=5, bed_temp=45, header_comments=["; nozzle_diameter = 0.6"]),
+        encoding="utf-8",
+    )
+    rep_implicit = check(gc_06)
+    assert rep_implicit.passed is True
+    g008_w = next(w for w in rep_implicit.warnings if w.rule == "G008" and not w.ok)
+    assert "0.6" in g008_w.message
+    # Explicit nozzle_mm=0.4 still fails as hard error
+    rep_explicit = check(gc_06, nozzle_mm=0.4)
+    assert rep_explicit.passed is False
+    assert rep_explicit.by_check["G008"] is False
+
+    # R5: Types-only header listing 4 configured AMS slots without per-filament weights still warns G006 on stray T1
+    gc_slots = tmp_path / "four_slots_stray_t1.gcode"
+    gc_slots.write_text(
+        _make_box_gcode(
+            layers=5,
+            bed_temp=45,
+            tool_cmds=["T0", "T1"],
+            header_comments=["; filament_type = PLA;PLA;PLA;PLA"],
+        ),
+        encoding="utf-8",
+    )
+    rep_slots = check(gc_slots, printer="p2s", material="pla")
+    g006 = next(f for f in rep_slots.findings if f.rule == "G006")
+    assert g006.ok is False
+
+    # R3: Oversized decompressed .gcode.3mf member raises ValueError cleanly via cap
+    big_3mf = _write_3mf(
+        tmp_path / "capped.gcode.3mf",
+        {"Metadata/plate_1.gcode": _make_box_gcode(layers=5, bed_temp=55)},
+    )
+    monkeypatch.setattr(gcode_mod, "MAX_GCODE_TOTAL_BYTES", 64)
+    with pytest.raises(ValueError, match="cap"):
+        parse_gcode(big_3mf)
+    monkeypatch.undo()

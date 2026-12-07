@@ -287,11 +287,6 @@ def _parse_zones(raw: Any, field_name: str = "exclusion_zones_mm") -> tuple[tupl
     return tuple(zones)
 
 
-def _parse_exclusion_zones(raw: Any) -> tuple[tuple[float, float, float, float], ...]:
-    """Parse [[x_min, y_min, x_max, y_max], ...] bed exclusion zones."""
-    return _parse_zones(raw, "exclusion_zones_mm")
-
-
 def load_profile_file(path: str | Path) -> dict[str, Any]:
     """Load custom printer/material/process overrides from a TOML profile file."""
     p = Path(path)
@@ -334,7 +329,7 @@ def resolve_profile(
             nozzle_mm=float(p_sec.get("nozzle_mm", p_prof.nozzle_mm)),
             layer_height_mm=float(p_sec.get("layer_height_mm", p_prof.layer_height_mm)),
             exclusion_zones_mm=(
-                _parse_exclusion_zones(p_sec["exclusion_zones_mm"])
+                _parse_zones(p_sec["exclusion_zones_mm"], "exclusion_zones_mm")
                 if "exclusion_zones_mm" in p_sec
                 else p_prof.exclusion_zones_mm
             ),

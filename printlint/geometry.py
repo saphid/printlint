@@ -19,7 +19,9 @@ from shapely.ops import unary_union
 
 MAX_MESH_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
 MAX_MESH_FACES = 500_000  # 500k triangle safety cap
-MAX_3MF_XML_BYTES = 256 * 1024 * 1024  # 256 MiB decompressed XML safety cap
+MAX_3MF_XML_BYTES = 64 * 1024 * 1024  # 64 MiB decompressed XML safety cap
+MAX_3MF_COMPONENT_DEPTH = 32  # guard against deeply nested component trees
+MAX_3MF_COMPONENT_VISITS = 10_000  # guard against empty-node exponential fan-out
 
 _3MF_UNIT_SCALE_MM: dict[str, float] = {
     "micron": 0.001,
@@ -64,6 +66,17 @@ def _attrib_path(attrib: dict[str, str]) -> str | None:
     return None
 
 
+def _read_zip_limited(zf: zipfile.ZipFile, info: zipfile.ZipInfo, budget: int, archive_name: str, cap_bytes: int) -> bytes:
+    """Read a ZIP member enforcing both header and actual decompressed byte caps."""
+    if info.file_size > budget:
+        raise ValueError(f"{archive_name}: decompressed 3MF XML exceeds {cap_bytes // (1024 * 1024)} MiB cap")
+    with zf.open(info, "r") as fh:
+        data = fh.read(budget + 1)
+    if len(data) > budget:
+        raise ValueError(f"{archive_name}: decompressed 3MF XML exceeds {cap_bytes // (1024 * 1024)} MiB cap")
+    return data
+
+
 def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
     """Parse a 3MF archive (Core + Production Extension) into named, transformed Trimesh objects using stdlib XML."""
     try:
@@ -91,16 +104,17 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
             info = entries.get(model_key)
             if info is None:
                 raise ValueError(f"{path.name}: missing referenced 3MF model '{model_key}'")
-            if info.file_size > uncompressed_budget:
-                raise ValueError(f"{path.name}: decompressed 3MF XML exceeds {MAX_3MF_XML_BYTES // (1024 * 1024)} MiB cap")
-            uncompressed_budget -= info.file_size
+            raw_xml = _read_zip_limited(zf, info, uncompressed_budget, path.name, MAX_3MF_XML_BYTES)
+            uncompressed_budget -= len(raw_xml)
             try:
-                root_el = ET.fromstring(zf.read(info))
+                root_el = ET.fromstring(raw_xml)
             except ET.ParseError as e:
                 raise ValueError(f"{path.name}: malformed 3MF XML in {info.filename}: {e}") from e
 
             unit = str(root_el.attrib.get("unit", "millimeter")).strip().lower()
-            unit_scale = _3MF_UNIT_SCALE_MM.get(unit, 1.0)
+            if unit not in _3MF_UNIT_SCALE_MM:
+                raise ValueError(f"{path.name}: unsupported 3MF unit {unit!r} in {info.filename}")
+            unit_scale = _3MF_UNIT_SCALE_MM[unit]
             objs: dict[str, dict[str, object]] = {}
             build_items: list[tuple[str, str, np.ndarray, str | None]] = []
 
@@ -122,20 +136,37 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
                             if stag == "mesh":
                                 v_coords: list[float] = []
                                 f_idx: list[int] = []
-                                for mchild in sub:
-                                    mtag = _local_tag(mchild.tag)
-                                    if mtag == "vertices":
-                                        for v in mchild:
-                                            if _local_tag(v.tag) == "vertex":
-                                                v_coords.append(float(v.attrib["x"]))
-                                                v_coords.append(float(v.attrib["y"]))
-                                                v_coords.append(float(v.attrib["z"]))
-                                    elif mtag == "triangles":
-                                        for t in mchild:
-                                            if _local_tag(t.tag) == "triangle":
-                                                f_idx.append(int(t.attrib["v1"]))
-                                                f_idx.append(int(t.attrib["v2"]))
-                                                f_idx.append(int(t.attrib["v3"]))
+                                try:
+                                    for mchild in sub:
+                                        mtag = _local_tag(mchild.tag)
+                                        if mtag == "vertices":
+                                            for v in mchild:
+                                                if _local_tag(v.tag) == "vertex":
+                                                    v_coords.append(float(v.attrib["x"]))
+                                                    v_coords.append(float(v.attrib["y"]))
+                                                    v_coords.append(float(v.attrib["z"]))
+                                        elif mtag == "triangles":
+                                            tri_count = 0
+                                            for t in mchild:
+                                                if _local_tag(t.tag) == "triangle":
+                                                    tri_count += 1
+                                                    if tri_count > MAX_MESH_FACES:
+                                                        raise ValueError(
+                                                            f"{path.name} exceeds {MAX_MESH_FACES} face cap"
+                                                        )
+                                                    f_idx.append(int(t.attrib["v1"]))
+                                                    f_idx.append(int(t.attrib["v2"]))
+                                                    f_idx.append(int(t.attrib["v3"]))
+                                except KeyError as e:
+                                    raise ValueError(
+                                        f"{path.name}: malformed mesh data in object {oid}: missing attribute {e}"
+                                    ) from e
+                                except ValueError as e:
+                                    if "face cap" in str(e):
+                                        raise
+                                    raise ValueError(
+                                        f"{path.name}: malformed mesh data in object {oid}: {e}"
+                                    ) from e
                                 if v_coords and f_idx:
                                     verts = np.asarray(v_coords, dtype=np.float64).reshape((-1, 3))
                                     faces = np.asarray(f_idx, dtype=np.int64).reshape((-1, 3))
@@ -183,6 +214,8 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
 
         out: list[tuple[str, trimesh.Trimesh]] = []
         used_names: dict[str, int] = {}
+        emitted_faces = 0
+        visit_count = 0
 
         def emit_object(
             mkey: str,
@@ -191,7 +224,14 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
             parent_label: str | None,
             is_root_item: bool,
             visiting: set[tuple[str, str]],
+            depth: int = 0,
         ) -> None:
+            nonlocal emitted_faces, visit_count
+            if depth > MAX_3MF_COMPONENT_DEPTH:
+                raise ValueError(f"{path.name}: 3MF component nesting exceeds {MAX_3MF_COMPONENT_DEPTH} levels")
+            visit_count += 1
+            if visit_count > MAX_3MF_COMPONENT_VISITS:
+                raise ValueError(f"{path.name}: 3MF component expansion exceeds {MAX_3MF_COMPONENT_VISITS} nodes")
             node_key = (mkey, oid)
             if node_key in visiting:
                 return
@@ -206,6 +246,9 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
                 comps: list[tuple[str, str, np.ndarray]] = odef["components"]  # type: ignore[assignment]
                 if mesh_data is not None:
                     verts, faces = mesh_data  # type: ignore[misc]
+                    emitted_faces += len(faces)
+                    if emitted_faces > MAX_MESH_FACES:
+                        raise ValueError(f"{path.name} exceeds {MAX_MESH_FACES} face cap ({emitted_faces} faces)")
                     v_arr = verts.copy()
                     if abs(m_scale - root_scale) > 1e-12:
                         v_arr *= m_scale / root_scale
@@ -221,12 +264,12 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
                     out.append((_unique_obj_name(raw_label, used_names), tm))
                 next_parent = own_name or parent_label
                 for cpath, cid, ctf in comps:
-                    emit_object(cpath, cid, acc_tf @ ctf, next_parent, False, visiting)
+                    emit_object(cpath, cid, acc_tf @ ctf, next_parent, False, visiting, depth + 1)
             finally:
                 visiting.remove(node_key)
 
         for ipath, oid, itf, partnum in build_items:
-            emit_object(ipath, oid, itf, partnum, True, set())
+            emit_object(ipath, oid, itf, partnum, True, set(), 0)
 
         return out
 

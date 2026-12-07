@@ -257,16 +257,24 @@ def test_disjoint_multipart_plate_3mf_lints_each_part_and_plate_bed_fit(tmp_path
     assert "plate.3mf::left_bracket" in parts_seen
     assert "plate.3mf::right_bracket" in parts_seen
 
-    # Whole plate P002 fails when parts individually fit an a1mini bed (180x180) but sit 210 mm apart
+    # Whole-plate combined P002 emits a Tier-3 warning (not hard error) when parts individually fit
+    # an a1mini bed (180x180) but sit 210 mm apart (common in multi-plate project 3MFs)
     far_right = _box(30.0, 20.0, 10.0, tx=210.0, ty=0.0, tz=0.0)
     p_wide = write_3mf(tmp_path / "wide_plate.3mf", [("left_bracket", left), ("right_bracket", far_right)])
     rep_wide = check(p_wide, printer="a1mini")
-    assert rep_wide.passed is False
-    assert rep_wide.by_check["P002"] is False
-    p002_by_part = {f.part: f.ok for f in rep_wide.findings if f.rule == "P002"}
-    assert p002_by_part["wide_plate.3mf::left_bracket"] is True
-    assert p002_by_part["wide_plate.3mf::right_bracket"] is True
-    assert p002_by_part["wide_plate.3mf"] is False
+    assert rep_wide.passed is True
+    assert rep_wide.passed_strict is False
+    p002_by_part = {f.part: (f.ok, f.severity) for f in rep_wide.findings if f.rule == "P002"}
+    assert p002_by_part["wide_plate.3mf::left_bracket"] == (True, "error")
+    assert p002_by_part["wide_plate.3mf::right_bracket"] == (True, "error")
+    assert p002_by_part["wide_plate.3mf"] == (False, "warning")
+
+    # An individual part exceeding the bed (even diagonally: 260 > 180*sqrt(2) ≈ 254.5) still fails P002 as a hard error
+    huge_right = _box(260.0, 20.0, 10.0, tx=160.0, ty=0.0, tz=0.0)
+    p_huge = write_3mf(tmp_path / "huge_part.3mf", [("left_bracket", left), ("huge_right", huge_right)])
+    rep_huge = check(p_huge, printer="a1mini")
+    assert rep_huge.passed is False
+    assert rep_huge.by_check["P002"] is False
 
 
 def test_floating_object_in_3mf_fails_p004_and_p003(tmp_path):
@@ -509,3 +517,61 @@ def test_3mf_edge_cases_units_face_cap_internal_floating_and_scene_compat(tmp_pa
     scene_objs = load_mesh_objects_strict(dummy_obj)
     assert [n for n, _ in scene_objs] == ["node_a", "node_b"]
     assert pytest.approx(scene_objs[1][1].centroid[0], abs=1e-4) == 25.0
+
+
+def test_3mf_security_and_validation_guards(tmp_path):
+    """Regression tests for component fan-out bomb (R1), malformed attributes (R6), and unknown units (R12)."""
+    import time
+
+    # 1. Exponential component fan-out bomb (6 levels x 10 refs = 1,000,000 cubes) fails fast via face cap
+    cube = _box(10.0, 10.0, 10.0)
+    verts_xml = "".join(f'<vertex x="{v[0]}" y="{v[1]}" z="{v[2]}"/>' for v in cube.vertices)
+    tris_xml = "".join(f'<triangle v1="{f[0]}" v2="{f[1]}" v3="{f[2]}"/>' for f in cube.faces)
+    obj_blocks = [f'<object id="1" type="model"><mesh><vertices>{verts_xml}</vertices><triangles>{tris_xml}</triangles></mesh></object>']
+    for lvl in range(2, 8):
+        comps = "".join(f'<component objectid="{lvl - 1}"/>' for _ in range(10))
+        obj_blocks.append(f'<object id="{lvl}" type="model"><components>{comps}</components></object>')
+    bomb_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        f'<resources>{"".join(obj_blocks)}</resources>'
+        '<build><item objectid="7"/></build>'
+        "</model>"
+    )
+    bomb_path = tmp_path / "fanout_bomb.3mf"
+    with zipfile.ZipFile(bomb_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("3D/3dmodel.model", bomb_xml)
+
+    t0 = time.monotonic()
+    with pytest.raises(ValueError, match="face cap|exceeds"):
+        load_mesh_objects_strict(bomb_path)
+    assert time.monotonic() - t0 < 2.0
+
+    # 2. Missing vertex attribute raises ValueError (not KeyError) naming the object id
+    bad_attr_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        '<resources><object id="42" type="model"><mesh>'
+        '<vertices><vertex x="0" y="0"/></vertices>'
+        '<triangles><triangle v1="0" v2="0" v3="0"/></triangles>'
+        '</mesh></object></resources>'
+        '<build><item objectid="42"/></build></model>'
+    )
+    bad_attr_path = tmp_path / "missing_z.3mf"
+    with zipfile.ZipFile(bad_attr_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("3D/3dmodel.model", bad_attr_xml)
+    with pytest.raises(ValueError, match="object 42"):
+        load_mesh_objects_strict(bad_attr_path)
+
+    # 3. Unknown 3MF unit raises ValueError instead of silently treating as millimeter
+    bad_unit_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<model unit="furlong" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        f'<resources><object id="1" type="model"><mesh><vertices>{verts_xml}</vertices><triangles>{tris_xml}</triangles></mesh></object></resources>'
+        '<build><item objectid="1"/></build></model>'
+    )
+    bad_unit_path = tmp_path / "bad_unit.3mf"
+    with zipfile.ZipFile(bad_unit_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("3D/3dmodel.model", bad_unit_xml)
+    with pytest.raises(ValueError, match="unsupported 3MF unit"):
+        load_mesh_objects_strict(bad_unit_path)

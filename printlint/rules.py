@@ -190,10 +190,52 @@ def _scene_groups(ctx: Context, f: str) -> list[SceneGroup]:
     return groups
 
 
-def _eval_targets(ctx: Context, f: str) -> list[tuple[str, trimesh.Trimesh]]:
+def eval_targets(ctx: Context, f: str) -> list[tuple[str, trimesh.Trimesh]]:
     if _is_multi_object_file(ctx, f):
         return [(g.label, g.composite) for g in _scene_groups(ctx, f)]
     return [(f, ctx.meshes[f])]
+
+
+_eval_targets = eval_targets
+
+
+def _find_object_overlaps(
+    valid_mans: list[tuple[str, trimesh.Trimesh, object]],
+) -> list[tuple[str, str, float]]:
+    """Return pairwise inter-object overlaps (> 0.1 mm^3) for valid manifold objects."""
+    overlaps: list[tuple[str, str, float]] = []
+    for i in range(len(valid_mans)):
+        name_i, om_i, man_i = valid_mans[i]
+        for j in range(i + 1, len(valid_mans)):
+            name_j, om_j, man_j = valid_mans[j]
+            if aabb_distance(om_i, om_j) > 1e-5:
+                continue
+            ix = man_i ^ man_j  # type: ignore[operator]
+            ix_vol = 0.0 if ix.is_empty() else max(0.0, float(ix.volume()))
+            if ix_vol > 0.1:
+                overlaps.append((name_i, name_j, ix_vol))
+    return overlaps
+
+
+def scene_manifold_status(ctx: Context, f: str) -> tuple[bool, bool]:
+    """Return (watertight_ok, manifold_ok) consistent with P001 for single- or multi-object files."""
+    if _is_multi_object_file(ctx, f):
+        objs = ctx.scene_objects[f]
+        wt_ok = all(bool(om.is_watertight) for _, om in objs)
+        valid_mans: list[tuple[str, trimesh.Trimesh, object]] = []
+        man_ok = True
+        for obj_name, om in objs:
+            man_i, ok_i, _ = trimesh_to_manifold(om)
+            if not ok_i or man_i is None:
+                man_ok = False
+            else:
+                valid_mans.append((obj_name, om, man_i))
+        if man_ok and _find_object_overlaps(valid_mans):
+            man_ok = False
+        return wt_ok, man_ok
+    m = ctx.meshes[f]
+    _, man_ok, _ = trimesh_to_manifold(m)
+    return bool(m.is_watertight), man_ok
 
 
 def estimate_mass_g(mesh: trimesh.Trimesh, density: float, wall_mm: float = 1.6, infill: float = 0.2) -> float:
@@ -295,24 +337,16 @@ def watertight(ctx: Context) -> Iterator[Finding]:
                 if man_ok and man is not None:
                     valid_mans.append((obj_name, om, man))
             # Check pairwise inter-object intersection (> 0.1 mm^3) to catch overlapping multicolor objects
-            for i in range(len(valid_mans)):
-                name_i, om_i, man_i = valid_mans[i]
-                for j in range(i + 1, len(valid_mans)):
-                    name_j, om_j, man_j = valid_mans[j]
-                    if aabb_distance(om_i, om_j) > 1e-5:
-                        continue
-                    ix = man_i ^ man_j  # type: ignore[operator]
-                    ix_vol = 0.0 if ix.is_empty() else max(0.0, float(ix.volume()))
-                    if ix_vol > 0.1:
-                        yield Finding(
-                            "P001",
-                            False,
-                            f"overlapping objects: {name_i} x {name_j} ({ix_vol:.2f} mm^3)",
-                            f,
-                            round(ix_vol, 3),
-                            0.1,
-                            tier=1,
-                        )
+            for name_i, name_j, ix_vol in _find_object_overlaps(valid_mans):
+                yield Finding(
+                    "P001",
+                    False,
+                    f"overlapping objects: {name_i} x {name_j} ({ix_vol:.2f} mm^3)",
+                    f,
+                    round(ix_vol, 3),
+                    0.1,
+                    tier=1,
+                )
         else:
             obj_findings, _, _ = _check_one_watertight(f, m)
             yield from obj_findings
@@ -324,9 +358,7 @@ def fits_bed(ctx: Context) -> Iterator[Finding]:
     prof = ctx.profile
     ux, uy, uz = prof.usable_bed_mm
     for f, m in ctx.meshes.items():
-        targets = _eval_targets(ctx, f)
-        if _is_multi_object_file(ctx, f) and len(targets) > 1:
-            targets = [*targets, (f, m)]
+        targets = eval_targets(ctx, f)
         for label, tm in targets:
             ex = tm.extents
             xy_ok, yaw = fits_rect_any_yaw(tm, ux, uy)
@@ -339,6 +371,21 @@ def fits_bed(ctx: Context) -> Iterator[Finding]:
                 f"extents {ex.round(1).tolist()} vs bed {[round(ux, 1), round(uy, 1), round(uz, 1)]}{yaw_note}",
                 label,
                 tier=1,
+            )
+        if _is_multi_object_file(ctx, f) and len(targets) > 1:
+            ex = m.extents
+            xy_ok, yaw = fits_rect_any_yaw(m, ux, uy)
+            z_ok = float(ex[2]) <= uz + 1e-6
+            ok = xy_ok and z_ok
+            yaw_note = f" (fits at {yaw:.0f} deg yaw)" if (ok and yaw > 0.5) else ""
+            extra = "" if ok else " — arrange on one plate or split across multiple plates"
+            yield Finding(
+                "P002",
+                ok,
+                f"combined multi-object extents {ex.round(1).tolist()} vs bed {[round(ux, 1), round(uy, 1), round(uz, 1)]}{yaw_note}{extra}",
+                f,
+                severity="warning",
+                tier=3,
             )
 
 
