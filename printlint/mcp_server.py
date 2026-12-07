@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .check import check, inspect_target
-from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .probes import PROBES
+from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .render import render
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
@@ -230,6 +230,7 @@ def serve_stdio(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
         line = raw.strip()
         if not line:
             continue
+        resp: dict[str, Any] | None
         try:
             msg = json.loads(line)
         except json.JSONDecodeError as e:

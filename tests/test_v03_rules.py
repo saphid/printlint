@@ -385,7 +385,7 @@ def _arc_topped_prism(radius: float, half_span: float, depth_y: float, base_h: f
     zs = base_h + (radius * np.cos(thetas) - radius * math.cos(half_ang))
     # 2D profile in XZ (counter-clockwise): bottom-left -> bottom-right -> top arc right-to-left
     pts_2d = [(float(xs[0]), 0.0), (float(xs[-1]), 0.0)]
-    for x, z in zip(xs[::-1], zs[::-1]):
+    for x, z in zip(xs[::-1], zs[::-1], strict=True):
         pts_2d.append((float(x), float(z)))
     from shapely.geometry import Polygon
 

@@ -31,7 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 cad = ["build123d"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.9", "mypy>=1.14"]
 
 [project.urls]
 Homepage = "https://github.com/saphid/printlint"
@@ -45,8 +45,22 @@ printlint = "printlint.cli:main"
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["printlint"]
+[tool.setuptools.packages.find]
+include = ["printlint*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 140
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+ignore = ["UP037"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true

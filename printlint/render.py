@@ -161,7 +161,7 @@ def _rasterize_panel(
         # Subtle height/depth cue along camera forward axis so recessed pockets, counterbores, and
         # tray walls remain clearly distinguishable even on flat coplanar surfaces in Top Plan (+Z).
         tri_fwd = pz[F].mean(axis=1)
-        f_lo, f_hi = float(tri_fwd.min()), float(tri_fwd.max())
+        f_lo, f_hi = float(np.min(tri_fwd)), float(np.max(tri_fwd))
         depth_cue = (
             0.84 + 0.16 * np.clip((tri_fwd - f_lo) / (f_hi - f_lo), 0.0, 1.0)
             if (f_hi - f_lo) > 1e-3

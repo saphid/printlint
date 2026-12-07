@@ -990,7 +990,7 @@ def _parse_gcode_text(
     uniq_layers = sorted(set(layer_zs))
     layer_h: float | None = None
     if len(uniq_layers) >= 3:
-        diffs = [round(b - a, 3) for a, b in zip(uniq_layers[1:], uniq_layers[2:]) if 0.03 <= b - a <= 1.0]
+        diffs = [round(b - a, 3) for a, b in zip(uniq_layers[1:], uniq_layers[2:], strict=False) if 0.03 <= b - a <= 1.0]
         if diffs:
             layer_h = float(np.median(diffs))
 
@@ -1532,7 +1532,7 @@ def _check_layer_connectivity(
                 cand_pts = curr[unanchored_infill_far]
                 inside = shapely.intersects_xy(prev_fp, cand_pts[:, 0], cand_pts[:, 1])
                 unsupported_infill = [
-                    pt_idx for pt_idx, ok in zip(unanchored_infill_far, inside) if not ok
+                    pt_idx for pt_idx, ok in zip(unanchored_infill_far, inside, strict=True) if not ok
                 ]
             else:
                 unsupported_infill = unanchored_infill_far

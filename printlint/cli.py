@@ -84,10 +84,10 @@ def _cmd_profiles(as_json: bool) -> int:
             enc = "open"
         print(f"  {k:<12} {v.bed_mm[0]:g}x{v.bed_mm[1]:g}x{v.bed_mm[2]:g} mm  ({enc}, default {v.nozzle_mm:g} mm nozzle)")
     print("\nMaterials:")
-    for k, v in MATERIAL_PROFILES.items():
+    for mk, mv in MATERIAL_PROFILES.items():
         print(
-            f"  {k:<10} {v.density_g_cm3:.2f} g/cm^3  overhang<={v.max_overhang_deg:g} deg  "
-            f"bridge<={v.max_bridge_mm:g} mm  clearance>={v.min_clearance_mm:.2f} mm  soften={v.softening_c:g} C"
+            f"  {mk:<10} {mv.density_g_cm3:.2f} g/cm^3  overhang<={mv.max_overhang_deg:g} deg  "
+            f"bridge<={mv.max_bridge_mm:g} mm  clearance>={mv.min_clearance_mm:.2f} mm  soften={mv.softening_c:g} C"
         )
     return 0
 

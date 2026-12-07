@@ -599,6 +599,7 @@ def test_inspect_target_exposes_structured_ams_and_multiplate_metadata(tmp_path,
 def test_gcode_review_regressions_nozzle_implicit_ams_types_only_and_zip_cap(tmp_path, monkeypatch):
     """Regression tests for R3 (zip cap), R4 (implicit nozzle warning), and R5 (types-only AMS slots)."""
     import pytest
+
     import printlint.gcode as gcode_mod
 
     # R4: Plain .gcode with ; nozzle_diameter = 0.6 and NO explicit nozzle flag warns (exit 0) instead of failing
@@ -677,7 +678,9 @@ def test_gcode_review_regressions_nozzle_implicit_ams_types_only_and_zip_cap(tmp
 def test_gcode_round3_nits_line_cap_cr_endings_render_empty_plate1_and_slicer_fallback(tmp_path, monkeypatch):
     """Regression tests for Round 3 nits: MAX_GCODE_LINES, CR-only .gcode.3mf, empty-plate-1 render, slice_stl fallback."""
     import subprocess
+
     import pytest
+
     import printlint.gcode as gcode_mod
     import printlint.slicer as slicer_mod
     from printlint.profiles import resolve_profile

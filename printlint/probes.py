@@ -7,8 +7,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Callable, Iterator
 
 import numpy as np
 import shapely
@@ -57,7 +57,7 @@ def _slab_heights(mesh: trimesh.Trimesh, axis: int, n_unif: int = 12) -> list[fl
         for c in coords:
             if not dedup or c - dedup[-1] > 0.3:
                 dedup.append(float(c))
-        for a, b in zip(dedup, dedup[1:]):
+        for a, b in zip(dedup, dedup[1:], strict=False):
             if b - a >= 1.2:
                 hs.add(round(a + (b - a) * 0.33, 3))
                 hs.add(round(a + (b - a) * 0.67, 3))
@@ -79,7 +79,7 @@ def _holes_along_axis(mesh: trimesh.Trimesh, axis: int) -> list[tuple[float, flo
 
     # Track hole candidates per (u, v) cluster: [u, v, min_d, h_list]
     found: list[list] = []
-    for h, sec in zip(heights, sections):
+    for h, sec in zip(heights, sections, strict=True):
         if sec is None:
             continue
         for poly in sec.polygons_full:
@@ -105,7 +105,7 @@ def _holes_along_axis(mesh: trimesh.Trimesh, axis: int) -> list[tuple[float, flo
         # Must not be blocked by solid at any other slice along the axis (true line-of-sight through hole)
         pt = Point(u, v)
         blocked = False
-        for h, sec in zip(heights, sections):
+        for _h, sec in zip(heights, sections, strict=True):
             if sec is None:
                 continue
             for poly in sec.polygons_full:
@@ -194,9 +194,9 @@ def _match_rect_quad(
                     k = find_near(p0[0] + ox, p0[1] + oy, {i, j})
                     if k is None:
                         continue
-                    l = find_near(pts[j, 0] + ox, pts[j, 1] + oy, {i, j, k})
-                    if l is not None:
-                        return [holes[i], holes[j], holes[k], holes[l]]
+                    m_idx = find_near(pts[j, 0] + ox, pts[j, 1] + oy, {i, j, k})
+                    if m_idx is not None:
+                        return [holes[i], holes[j], holes[k], holes[m_idx]]
     return None
 
 
@@ -279,7 +279,7 @@ def dims(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[
     if "min_dims_mm" in pr.params or "max_dims_mm" in pr.params:
         hi = sorted(float(v) for v in pr.params.get("max_dims_mm", [float("inf")] * 3))
         lo = sorted(float(v) for v in pr.params.get("min_dims_mm", [0.0] * 3))
-        ok_sorted = all(l - 0.05 <= e <= h + 0.05 for e, l, h in zip(ex, lo, hi))
+        ok_sorted = all(lo_v - 0.05 <= e <= hi_v + 0.05 for e, lo_v, hi_v in zip(ex, lo, hi, strict=True))
         ok = ok and ok_sorted
         notes.append(f"extents {[round(e, 1) for e in ex]} vs min {lo} max {hi}")
 
@@ -686,7 +686,8 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         if not ok_m or man is None:
             yield Finding("sweep_clearance", False, f"cannot check sweep against non-manifold {idx_str}:{fname}: {msg_m}", name, tier=1)
             return
-        obs_mans.append((inst_role, man, tuple(float(v) for v in man.bounding_box())))
+        bb_raw = [float(v) for v in man.bounding_box()]
+        obs_mans.append((inst_role, man, (bb_raw[0], bb_raw[1], bb_raw[2], bb_raw[3], bb_raw[4], bb_raw[5])))
 
     dx, dy, dz = trans_vec
     rx_d, ry_d, rz_d = rot_vec
@@ -729,7 +730,7 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
                 )
                 vol = 0.0
                 if aabb_overlap:
-                    ix = moving_t ^ obs_man  # type: ignore[operator]
+                    ix = moving_t ^ obs_man
                     if not ix.is_empty():
                         vol = max(0.0, float(ix.volume()))
                         if vol > worst_overlap:
@@ -821,8 +822,8 @@ def run_probes(ctx: Context) -> list[Finding]:
             out.append(Finding(pr.type, False, f"unknown probe type '{pr.type}'", tier=1))
             continue
         part = ctx.sub.part_for_role(pr.role)
-        mesh = ctx.meshes.get(part.file) if part else None
-        if mesh is None:
+        mesh = ctx.meshes.get(part.file) if part is not None else None
+        if part is None or mesh is None:
             out.append(Finding(pr.type, False, f"no part with role '{pr.role}'", tier=1))
             continue
         out.extend(fn(ctx, pr, mesh, part.file))

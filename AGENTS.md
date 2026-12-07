@@ -1,12 +1,35 @@
-Make the 3D-printable design described in the brief (request, budgets, required probes).
+# printlint Contributor & Coding Agent Guide
 
-Deliver:
-- Printable mesh file(s) (`.stl` or `.3mf`), seated flat on Z = 0 in print orientation
-- Parametric source (`model.py`, `model.scad`, or `rebuild_cmd`) that regenerates them
-- `submission.json` (`parts[{file, quantity, role, bodies}]`, `fasteners[{spec, quantity, kind}]`, `assembly_instances[{file, translate_mm, rotate_deg}]`)
+> Looking for the CAD-design agent prompt template? See [`docs/cad-agent-prompt.md`](docs/cad-agent-prompt.md).
 
-Commands:
-- `printlint check . --brief BRIEF.toml --rebuild` (done when exit code is 0)
-- `printlint inspect . --json` (exact extents, volume, mass, bed contact, overhangs)
-- `printlint render . -o preview.png` (8-view Z-buffered contact sheet with cutaways & exploded assembly)
-- `printlint rules` (every enforced rule and its epistemic tier)
+## Verification Gate (run before every commit)
+
+```sh
+ruff check printlint tests
+mypy printlint
+pytest -v
+```
+
+Every commit must keep all three green. CI runs these plus CLI smoke checks across Python 3.11–3.14.
+
+## Architecture Map
+
+- `printlint/spec.py` — Typed `Brief`, `Part`, `Fastener`, `Instance`, `Submission` dataclasses and strict manifest/brief validation.
+- `printlint/profiles.py` — Built-in printer (`p2s`, `p1s`, `x1c`, `a1`, `a1mini`, `mk4`, `ender3`, `voron24_350`, `generic`) & material profiles and custom TOML resolution.
+- `printlint/geometry/` (or `geometry.py`) — Exact mesh loading, stdlib Core + Production Extension 3MF parser, `manifold3d` topological checks, yaw-invariant bed fit, overhangs/bridges, floating islands, thin-wall ray-casting, slender features, and print-orientation suggestions.
+- `printlint/gcode/` (or `gcode.py`) — Multi-plate `.gcode.3mf` & `.gcode` parser (full G2/G3 arcs, Bambu metadata/AMS manifest), layer connectivity, and `G001–G009` readback checks.
+- `printlint/rules.py` — Tiered mesh/assembly/stability rules (`M001–M003`, `P001–P008`, `S001–S003`, `A001–A002`, `C001`) and the canonical `RULE_CATALOG` (`RULE_META`).
+- `printlint/probes.py` — Typed dimensional probes (`hole_pattern`, `dims`, `top_rest`, `curved_face`, `cavity`, `clearance`, `sweep_clearance`) and `M002` clean rebuild check.
+- `printlint/check.py` — Top-level `check()`, `inspect_target()`, and `Report` scoring/serialization.
+- `printlint/render.py` — Pure-NumPy + Pillow Z-buffered 8-view mesh & 4-view G-code contact-sheet renderer.
+- `printlint/cli.py` & `printlint/mcp_server.py` — CLI entrypoints and zero-dependency JSON-RPC 2.0 MCP stdio server.
+- `printlint/slicer.py` — Optional headless PrusaSlicer / OrcaSlicer / Bambu Studio backend adapter.
+- `printlint/judge.py` — Blinded judging packet builder and calibration checks.
+
+## Non-Negotiable Invariants
+
+1. **Zero new runtime dependencies:** Keep XML/JSON/ZIP/MCP parsing strictly stdlib (no `lxml`, no web frameworks).
+2. **Hard safety caps on untrusted inputs:** Enforce compressed & decompressed byte caps, XML element caps, 3MF component depth/visit caps, mesh face caps (`MAX_MESH_FACES`), and G-code line/total-byte caps before allocating large structures. Never let malformed input crash with `KeyError`/`IndexError`/`ZeroDivisionError` — raise `ValueError` or `SpecError`.
+3. **Rule catalog parity:** Every rule ID emitted in `Finding(...)` (except `*000` error sentinels and `M002`) must be registered in `RULE_CATALOG` (`printlint/rules.py`) and documented in `README.md`. Enforced by `tests/test_factory_invariants.py`.
+4. **Backward compatibility:** Preserve existing CLI flags, JSON metric keys, `printlint/__init__.py` exports, explicit `submission.json` `bodies` semantics, and single-plate `.gcode` behavior.
+5. **Security:** Never instruct users to fetch and execute unpinned remote prompts from `main`.

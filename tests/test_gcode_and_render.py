@@ -6,14 +6,13 @@ import json
 import shutil
 import subprocess
 import zipfile
-from pathlib import Path
 
 import numpy as np
 import pytest
 import trimesh
 from PIL import Image
 
-from printlint import Brief, check, check_gcode, parse_gcode
+from printlint import Brief, check, check_gcode
 from printlint.cli import main as cli_main
 from printlint.judge import build_packet, calibration, combined, parse_score
 from printlint.profiles import resolve_profile
@@ -239,6 +238,7 @@ def test_R1_R4_R16_leading_decimal_r_arcs_infill_switch_and_neg_z(tmp_path):
 
 def test_mcp_stdio_server(tmp_path):
     import io
+
     from printlint.mcp_server import serve_stdio
 
     stl = tmp_path / "box.stl"
@@ -355,7 +355,7 @@ def test_gcode_G003_still_catches_midair_floating_island_at_z10(tmp_path):
 
     # Even if mislabeled purely as Bridge infill, an unanchored island outside the prior footprint still fails G003
     infill_only_lines = [
-        ";TYPE:Bridge infill" if l == ";TYPE:Overhang perimeter" else l for l in lines
+        ";TYPE:Bridge infill" if ln == ";TYPE:Overhang perimeter" else ln for ln in lines
     ]
     gc_infill_flt = tmp_path / "floating_z10_infill_only.gcode"
     gc_infill_flt.write_text("\n".join(infill_only_lines) + "\n", encoding="utf-8")

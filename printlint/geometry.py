@@ -173,7 +173,7 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
                                 if v_coords and f_idx:
                                     verts = np.asarray(v_coords, dtype=np.float64).reshape((-1, 3))
                                     faces = np.asarray(f_idx, dtype=np.int64).reshape((-1, 3))
-                                    if faces.min() < 0 or faces.max() >= len(verts):
+                                    if int(np.min(faces)) < 0 or int(np.max(faces)) >= len(verts):
                                         raise ValueError(f"{path.name}: out-of-range triangle vertex index in object {oid}")
                                     mesh_data = (verts, faces)
                             elif stag == "components":
@@ -247,8 +247,8 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
                 own_name = odef["name"] if isinstance(odef["name"], str) and odef["name"].strip() else None
                 mesh_data = odef["mesh"]
                 comps: list[tuple[str, str, np.ndarray]] = odef["components"]  # type: ignore[assignment]
-                if mesh_data is not None:
-                    verts, faces = mesh_data  # type: ignore[misc]
+                if isinstance(mesh_data, tuple):
+                    verts, faces = mesh_data
                     emitted_faces += len(faces)
                     if emitted_faces > MAX_MESH_FACES:
                         raise ValueError(f"{path.name} exceeds {MAX_MESH_FACES} face cap ({emitted_faces} faces)")
@@ -339,7 +339,9 @@ def load_mesh_strict(path: Path) -> trimesh.Trimesh:
     objects = load_mesh_objects_strict(path)
     if len(objects) == 1:
         return objects[0][1]
-    return trimesh.util.concatenate([m for _, m in objects])
+    combined = trimesh.util.concatenate([m for _, m in objects])
+    assert isinstance(combined, trimesh.Trimesh)
+    return combined
 
 
 def count_degenerate_faces(mesh: trimesh.Trimesh, area_tol: float = 1e-9) -> int:
@@ -923,7 +925,7 @@ def analyze_slender_features(
             if not dedup_z or float(fz) - dedup_z[-1] > 0.3:
                 dedup_z.append(float(fz))
         slabs = sorted(
-            ((zb - za, 0.5 * (za + zb)) for za, zb in zip(dedup_z, dedup_z[1:]) if zb - za >= 0.8),
+            ((zb - za, 0.5 * (za + zb)) for za, zb in zip(dedup_z, dedup_z[1:], strict=False) if zb - za >= 0.8),
             key=lambda item: item[0],
         )
         for slab_h, z_mid in slabs:
@@ -1187,12 +1189,16 @@ def analyze_slender_features(
     # never skews width/ratio or creates spurious duplicates along a tall tab.
     clusters: list[list[dict[str, object]]] = []
     for cand in raw_cants:
-        cx, cy, _ = cand["location"]  # type: ignore[misc]
+        cand_loc = cand["location"]
+        assert isinstance(cand_loc, tuple)
+        cx, cy = float(cand_loc[0]), float(cand_loc[1])
         xy_merge = max(6.0, 0.5 * float(cand["length_mm"]))  # type: ignore[arg-type]
         placed = False
         for cl in clusters:
             ref = cl[0]
-            rx, ry, _ = ref["location"]  # type: ignore[misc]
+            ref_loc = ref["location"]
+            assert isinstance(ref_loc, tuple)
+            rx, ry = float(ref_loc[0]), float(ref_loc[1])
             if math.hypot(cx - rx, cy - ry) < xy_merge:
                 cl.append(cand)
                 placed = True
@@ -1365,7 +1371,9 @@ def union_meshes(meshes: list[trimesh.Trimesh]) -> trimesh.Trimesh:
     for m in meshes:
         man, ok, _ = trimesh_to_manifold(m)
         if not ok or man is None:
-            return trimesh.util.concatenate(meshes)
+            cat = trimesh.util.concatenate(meshes)
+            assert isinstance(cat, trimesh.Trimesh)
+            return cat
         mans.append(man)
     try:
         combined = mans[0]
@@ -1377,7 +1385,9 @@ def union_meshes(meshes: list[trimesh.Trimesh]) -> trimesh.Trimesh:
                 return tm
     except Exception:
         pass
-    return trimesh.util.concatenate(meshes)
+    cat_fb = trimesh.util.concatenate(meshes)
+    assert isinstance(cat_fb, trimesh.Trimesh)
+    return cat_fb
 
 
 def group_touching_objects(

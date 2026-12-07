@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterator
 
 import numpy as np
 import trimesh
@@ -149,7 +149,12 @@ def load_scene_meshes(
         try:
             objs = load_mesh_objects_strict(path)
             scene_objects[p.file] = objs
-            meshes[p.file] = objs[0][1] if len(objs) == 1 else trimesh.util.concatenate([m for _, m in objs])
+            if len(objs) == 1:
+                meshes[p.file] = objs[0][1]
+            else:
+                cat = trimesh.util.concatenate([m for _, m in objs])
+                assert isinstance(cat, trimesh.Trimesh)
+                meshes[p.file] = cat
         except Exception as e:
             errors[p.file] = str(e)
     return meshes, scene_objects, errors
@@ -895,21 +900,22 @@ def stable(ctx: Context) -> Iterator[Finding]:
     placed = placed_instances(ctx)
     if len(placed) >= 2:
         combined_mesh = trimesh.util.concatenate([m for _, m in placed])
+        assert isinstance(combined_mesh, trimesh.Trimesh)
         targets.append((None, _orient_for_use(combined_mesh, ctx.brief.use_rotate_deg)))
     else:
-        for f, m in ctx.meshes.items():
-            targets.append((f, _orient_for_use(m, ctx.brief.use_rotate_deg)))
+        for fname, m in ctx.meshes.items():
+            targets.append((fname, _orient_for_use(m, ctx.brief.use_rotate_deg)))
 
     margin_lim = ctx.brief.min_com_margin_mm
-    for f, m in targets:
+    for target_name, m in targets:
         zmin = float(m.bounds[0][2])
         base = m.vertices[m.vertices[:, 2] < zmin + 0.25][:, :2]
         if len(base) < 3:
-            yield Finding("C001", False, "no footprint", f, tier=1)
+            yield Finding("C001", False, "no footprint", target_name, tier=1)
             continue
         hull = MultiPoint([tuple(p) for p in base]).convex_hull
         if hull.geom_type != "Polygon":
-            yield Finding("C001", False, "degenerate footprint", f, tier=1)
+            yield Finding("C001", False, "degenerate footprint", target_name, tier=1)
             continue
         com3 = np.asarray(m.center_mass, dtype=np.float64)
         xy = com3[:2]
@@ -928,7 +934,7 @@ def stable(ctx: Context) -> Iterator[Finding]:
             "C001",
             ok,
             f"CoM {margin:.1f} mm inside footprint edge (tip angle {tip_deg:.1f} deg)",
-            f,
+            target_name,
             round(margin, 2),
             margin_lim,
             tier=1,
@@ -938,7 +944,7 @@ def stable(ctx: Context) -> Iterator[Finding]:
                 "C001",
                 False,
                 f"low static tip-over angle {tip_deg:.1f} deg (recommended >= {ctx.brief.min_tip_angle_deg:.0f} deg)",
-                f,
+                target_name,
                 round(tip_deg, 1),
                 ctx.brief.min_tip_angle_deg,
                 severity="warning",
