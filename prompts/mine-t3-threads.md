@@ -31,9 +31,8 @@ Do **not** push code, open a GitHub issue, or open a PR until I review and appro
 Use T3 Code's thread and environment tools (discover exact tool names via `tool_search` if needed; typically `t3_environment_links`, `t3_project_list`, `t3_thread_search`, `t3_thread_list`, and `t3_thread_read`):
 
 1. Check `t3_environment_links` to see if I have other reachable machines with T3 Code threads. Include reachable environments unless I tell you to stay on this machine only.
-2. Search for candidate threads with `t3_thread_search` using several focused queries, such as:
-   - `stl`, `3mf`, `gcode`, `3d print`, `slicer`, `overhang`, `cadquery`, `build123d`, `openscad`, `bambu`, `prusa`, `orca`, `filament`, `heat-set`, `tolerance`, `manifold`
-3. Because `t3_thread_search` is not exhaustive, also scan recent thread titles with `t3_thread_list(allProjects=true)` (paging through recent history) and check `t3_project_list` for CAD/hardware/3D-print projects.
+2. List projects via `t3_project_list` and scan thread titles across **all** projects with `t3_thread_list(allProjects=true, includeSubagents=false, limit=100)` (paging through history with `cursor`).
+3. Also run `t3_thread_search` with focused queries (`stl`, `3mf`, `gcode`, `3d print`, `slicer`, `overhang`, `cadquery`, `build123d`, `openscad`, `bambu`, `prusa`, `orca`, `filament`, `heat-set`, `tolerance`, `manifold`). **Important:** on the local environment where this thread runs, `t3_thread_search` defaults to the *current project* unless you pass `projectId` from `t3_project_list` — so pass `projectId` explicitly for other local projects (on remote linked environments it searches all projects automatically).
 4. Build a deduplicated shortlist of threads that genuinely involve designing, repairing, slicing, rendering, or printing 3D models. Skip unrelated software/personal threads without reading them.
 
 ---
@@ -123,7 +122,7 @@ Present a clean **Sanitized Findings Report** ready to copy/paste into a GitHub 
 
 After presenting the report (and any optional clearly-separated local-only thread reference list for my own review), ask me which next step I want:
 
-1. **Refine / trim the report** (drop any item or adjust redaction) before I send it to the maintainer or file a GitHub Issue on `saphid/printlint`.
+1. **Refine / trim the report** (drop any item or adjust redaction) before I send it to the maintainer or file it via the [3D-Print Lesson issue template](https://github.com/saphid/printlint/issues/new?template=print-lesson.md) on `saphid/printlint`.
 2. **Implement the selected items as a Pull Request** on a clean branch of `saphid/printlint` (implementing code/profile/probe/doc updates + minimal synthetic regression tests in `tests/`, running `pytest`, and double-checking `git diff` for zero personal data before pushing or opening a PR).
 3. **Save the sanitized report locally** as a Markdown file (e.g., `printlint-lessons-report.md`) so I can edit and share it myself.
 ````
