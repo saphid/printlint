@@ -112,6 +112,10 @@ If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer
 
 `printlint.judge` builds anonymized packets (`build_packet`) with blind 8-view Z-buffered renders (never leaking part filenames) and gates judge reliability on known good/bad/overbuilt controls (`calibration`). See [`docs/benchmarks.md`](docs/benchmarks.md) for the pre-registered ablation results showing **100% vs 16.7% lint pass rate**, **+0.63 median combined score**, and **13% faster build times** when LLM agents use `printlint`.
 
+## Contributing Lessons from T3 Code Threads
+
+If you design or slice 3D prints with agents in **T3 Code**, you can mine your existing threads for real failure modes, false positives, slicer/G-code gotchas, and renderer blind spots using [`prompts/mine-t3-threads.md`](prompts/mine-t3-threads.md). The prompt scans your 3D-printing threads, gap-checks findings against `printlint`'s current rules, scrubs private details, and produces either a sanitized report for review/issues or a clean PR with synthetic regression tests.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
