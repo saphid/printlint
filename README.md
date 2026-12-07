@@ -7,8 +7,8 @@ Rules live in code with explicit epistemic tiers — not brittle prose checklist
 ## Install
 
 ```sh
-# Install a tagged release directly from GitHub:
-pip install git+https://github.com/saphid/printlint@v0.2.0
+# Install directly from GitHub (or pin a tag like @v0.2.0):
+pip install git+https://github.com/saphid/printlint
 
 # Or editable local install from a checkout:
 pip install -e .
@@ -71,10 +71,11 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `P005` | T2 | profile | Unsupported overhangs & cantilevers past profile angle (true two-sided bridges `<= max_bridge_mm` exempt; downgraded to warning with `--supports`) |
 | `P006` | T2 | profile | Corner-filtered opposing-wall thickness meets `min_wall_mm`, reporting exact `[x, y, z]` of thinnest region |
 | `P007` | T1 | universal | Zero mid-air local Z-minima (layer-by-layer slice connectivity proof; warning with `--supports`) |
+| `P008` | T3 | universal | Advisory for narrow Z-loaded necks (`< 15 mm²`) and slender cantilevered clips/fingers prone to flexing or layer delamination |
 | `S001` | T1 | brief | Printed piece count `<= max_pieces` |
 | `S002` | T2 | brief | Printed mass (real slicer mass with `--slicer`, else shell+infill model) `<= max_mass_g` |
 | `S003` | T1 | brief | Fastener count `<= max_fasteners` (counts primary screws/bolts/pins by default; `fastener_mode = "all"` counts nuts/washers/inserts too) |
-| `A001` | T1 | universal | Assembled `assembly_instances` overlap `<= 1 mm^3` pairwise and match declared part counts |
+| `A001` | T1 | universal | Assembled `assembly_instances` overlap `<= 1 mm^3` pairwise and match declared part counts (static pose; use `sweep_clearance` for trajectories) |
 | `A002` | T3 | universal | Assembled instances are physically engaged (`surface gap <= 3 mm`) |
 | `C001` | T1/T3 | brief | Free-standing CoM inside footprint (supports `use_rotate_deg` and `load_point_mm`) + static tip-over angle check |
 | `G001–G007` | T1–T3 | gcode | Sliced `.gcode` / `.gcode.3mf` bounds & bed exclusion zones, start/end sequences, G2/G3 arc layer connectivity, multi-object markers, enclosed heat-creep, min layer time, unexpected tool changes, and non-planar XYZ extrusion advisory |
@@ -89,6 +90,7 @@ See [`examples/briefs/`](examples/briefs/) for full task briefs. Available `[[pr
 - `curved_face` — cylindrical curvature / sagitta verification on a specified face (`face`, `bend_axis`, `radius_mm`, `min_sagitta_mm`, optional `max_residual_mm`)
 - `cavity` — verifies an unobstructed internal pocket/bay of `min_size_mm = [lx, ly, lz]`
 - `clearance` — verifies minimum surface gap (`min_mm..max_mm`) between print-in-place bodies or two assembled roles
+- `sweep_clearance` — verifies zero collision (and optional `min_clearance_mm`) along a discrete translation/rotation insertion or removal trajectory against stationary roles (including liners/keepers)
 
 ### Custom Printer / Material Profiles
 

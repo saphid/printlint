@@ -20,7 +20,7 @@ from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "printlint", "version": "0.2.0"}
+SERVER_INFO = {"name": "printlint", "version": "0.3.0"}
 
 TOOLS: list[dict[str, Any]] = [
     {
