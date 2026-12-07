@@ -19,7 +19,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import shapely
 from scipy.spatial import cKDTree
+from shapely.geometry import Polygon
+from shapely.ops import unary_union
 
 from .profiles import PrintProfile
 from .rules import Finding
@@ -34,6 +37,7 @@ class ToolpathSegment:
     y1: float
     feature: str  # "model" | "support" | "brim"
     in_model_block: bool = True
+    role: str = "perimeter"  # "outer_wall" | "perimeter" | "infill" | "support" | "brim"
 
 
 @dataclass
@@ -147,6 +151,31 @@ def _classify_feature(type_label: str) -> str:
     if "skirt" in low or "brim" in low or "prime" in low or "purge" in low:
         return "brim"
     return "model"
+
+
+def _classify_role(type_label: str) -> str:
+    low = type_label.lower().strip()
+    if "support" in low:
+        return "support"
+    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low:
+        return "brim"
+    if "external perimeter" in low or "outer wall" in low or "wall-outer" in low:
+        return "outer_wall"
+    if "perimeter" in low or "wall" in low:
+        return "perimeter"
+    if (
+        "infill" in low
+        or "bridge" in low
+        or "gap fill" in low
+        or "top surface" in low
+        or "bottom surface" in low
+        or "ironing" in low
+        or "skin" in low
+        or "solid" in low
+        or low == "fill"
+    ):
+        return "infill"
+    return "perimeter"
 
 
 def _segment_intersects_box(
@@ -276,6 +305,7 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
     total_e = 0.0
     feed_mm_min = 1800.0
     feature = "model"
+    role = "perimeter"
 
     min_x = min_y = min_z = float("inf")
     max_x = max_y = max_z = float("-inf")
@@ -315,9 +345,10 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
                 saw_model_marker = True
                 continue
             up = line.upper()
-            if up.startswith(";TYPE:") or up.startswith("; FEATURE:"):
+            if up.startswith(";TYPE:") or up.startswith("; FEATURE:") or up.startswith(";FEATURE:"):
                 label = line.split(":", 1)[1].strip()
                 feature = _classify_feature(label)
+                role = _classify_role(label)
                 low_lbl = label.lower()
                 if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
                     in_start_block = False
@@ -513,7 +544,9 @@ def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalys
                     layer_times[rz] = layer_times.get(rz, 0.0) + seg_len / max(feed_mm_min / 60.0, 1.0)
                     seg_seen += 1
                     if seg_seen % seg_stride == 0:
-                        segments.append(ToolpathSegment(rz, sx0, sy0, sx1, sy1, feature, in_model_block=seg_in_model))
+                        segments.append(
+                            ToolpathSegment(rz, sx0, sy0, sx1, sy1, feature, in_model_block=seg_in_model, role=role)
+                        )
                         if len(segments) >= max_segments:
                             # Thin uniformly across all layers so upper layers are never dropped
                             segments = segments[::2]
@@ -588,22 +621,157 @@ def _sample_seg_points(seg: ToolpathSegment, step_mm: float = 1.2) -> list[tuple
     ]
 
 
+def _extract_closed_polys(segs: list[ToolpathSegment], gap_tol_mm: float = 1.2) -> list[Polygon]:
+    """Chain perimeter segments on a single layer into closed Shapely polygons."""
+    if not segs:
+        return []
+    chains: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    for s in segs:
+        if cur and math.hypot(s.x0 - cur[-1][0], s.y0 - cur[-1][1]) <= gap_tol_mm:
+            cur.append((s.x1, s.y1))
+        else:
+            if cur:
+                chains.append(cur)
+            cur = [(s.x0, s.y0), (s.x1, s.y1)]
+    if cur:
+        chains.append(cur)
+
+    closed: list[list[tuple[float, float]]] = []
+    open_chains: list[list[tuple[float, float]]] = []
+    for ch in chains:
+        if len(ch) >= 3 and math.hypot(ch[0][0] - ch[-1][0], ch[0][1] - ch[-1][1]) <= gap_tol_mm:
+            closed.append(ch)
+        else:
+            open_chains.append(ch)
+
+    # Greedily stitch any split open chains whose endpoints meet within gap_tol_mm
+    if 1 < len(open_chains) <= 256:
+        while len(open_chains) > 1:
+            a = open_chains[0]
+            best_idx = -1
+            best_dist = gap_tol_mm
+            best_mode = 0  # 0: a+b, 1: a+rev(b), 2: b+a, 3: rev(b)+a
+            for idx in range(1, len(open_chains)):
+                b = open_chains[idx]
+                cands = (
+                    (math.hypot(a[-1][0] - b[0][0], a[-1][1] - b[0][1]), 0),
+                    (math.hypot(a[-1][0] - b[-1][0], a[-1][1] - b[-1][1]), 1),
+                    (math.hypot(a[0][0] - b[-1][0], a[0][1] - b[-1][1]), 2),
+                    (math.hypot(a[0][0] - b[0][0], a[0][1] - b[0][1]), 3),
+                )
+                for d, mode in cands:
+                    if d <= best_dist:
+                        best_dist = d
+                        best_idx = idx
+                        best_mode = mode
+            if best_idx != -1:
+                b = open_chains.pop(best_idx)
+                if best_mode == 0:
+                    merged = a + b[1:]
+                elif best_mode == 1:
+                    merged = a + list(reversed(b))[1:]
+                elif best_mode == 2:
+                    merged = b + a[1:]
+                else:
+                    merged = list(reversed(b)) + a[1:]
+                if len(merged) >= 3 and math.hypot(merged[0][0] - merged[-1][0], merged[0][1] - merged[-1][1]) <= gap_tol_mm:
+                    closed.append(merged)
+                    open_chains.pop(0)
+                else:
+                    open_chains[0] = merged
+            else:
+                # No match for open_chains[0]; drop it so remaining open chains can still stitch
+                open_chains.pop(0)
+
+    polys: list[Polygon] = []
+    for ch in closed:
+        try:
+            poly = Polygon(ch)
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+        except Exception:
+            continue
+        if poly.is_empty:
+            continue
+        geoms = [poly] if isinstance(poly, Polygon) else list(getattr(poly, "geoms", ()))
+        for g in geoms:
+            if isinstance(g, Polygon) and g.area > 0.5:
+                polys.append(g)
+    return polys
+
+
+def _layer_footprint(segs: list[ToolpathSegment], gap_tol_mm: float = 1.2) -> shapely.Geometry | None:
+    """Reconstruct the enclosed XY solid footprint (with holes) from one layer's perimeter loops."""
+    outer_segs = [s for s in segs if s.role == "outer_wall"]
+    using_outer = bool(outer_segs)
+    wall_segs = outer_segs if using_outer else [s for s in segs if s.role == "perimeter"]
+    polys = _extract_closed_polys(wall_segs, gap_tol_mm=gap_tol_mm)
+    if not polys:
+        return None
+
+    polys.sort(key=lambda p: p.area, reverse=True)
+    footprint: shapely.Geometry | None = None
+    seen_walls: list[Polygon] = []
+    for p in polys:
+        # Skip duplicate loops so symmetric_difference cannot self-cancel
+        if any(
+            abs(p.area - w.area) <= 0.05 * max(p.area, w.area)
+            and p.symmetric_difference(w).area <= 0.05 * p.area
+            for w in seen_walls
+        ):
+            continue
+        if not using_outer:
+            # When only generic perimeter labels exist, skip concentric inner walls (~0.4-0.8 mm inset)
+            rep_pt = p.representative_point()
+            if any(w.contains(rep_pt) and w.exterior.buffer(0.9).covers(p.exterior) for w in seen_walls):
+                seen_walls.append(p)
+                continue
+        seen_walls.append(p)
+        try:
+            footprint = p if footprint is None else footprint.symmetric_difference(p)
+        except Exception:
+            continue
+    return footprint if footprint is not None and not footprint.is_empty else None
+
+
 def _check_layer_connectivity(
     analysis: GcodeAnalysis,
     *,
     z_window_mm: float = 0.45,
     xy_tol_mm: float = 1.6,
 ) -> list[tuple[float, float, float]]:
-    """Verify every support/model extrusion layer sits on the previous layer within `z_window_mm`."""
-    by_z: dict[float, list[tuple[float, float]]] = {}
+    """Verify every support/model extrusion layer sits on the previous layer within `z_window_mm`.
+
+    Internal infill and bridge infill segments spanning sparse infill cells are considered
+    supported when both endpoints anchor on the previous layer OR their points lie strictly
+    inside the enclosed perimeter footprint of the previous layer. Exterior walls, perimeters,
+    supports, and unanchored segments outside the previous footprint are never exempted.
+    """
+    step_mm = min(1.2, xy_tol_mm * 0.75)
+    by_z_segs: dict[float, list[ToolpathSegment]] = {}
+    by_z_pts: dict[float, list[tuple[float, float]]] = {}
+    by_z_seg_idx: dict[float, list[int]] = {}
     for seg in analysis.segments:
         if seg.feature == "brim" or seg.z <= 0.0:
             continue
-        by_z.setdefault(seg.z, []).extend(_sample_seg_points(seg, step_mm=min(1.2, xy_tol_mm * 0.75)))
+        segs_list = by_z_segs.setdefault(seg.z, [])
+        s_idx = len(segs_list)
+        segs_list.append(seg)
+        pts = _sample_seg_points(seg, step_mm=step_mm)
+        by_z_pts.setdefault(seg.z, []).extend(pts)
+        by_z_seg_idx.setdefault(seg.z, []).extend([s_idx] * len(pts))
 
-    zs = sorted(by_z)
+    zs = sorted(by_z_pts)
     if len(zs) < 2:
         return []
+
+    footprint_cache: dict[float, shapely.Geometry | None] = {}
+
+    def _get_footprint(layer_z: float) -> shapely.Geometry | None:
+        if layer_z not in footprint_cache:
+            footprint_cache[layer_z] = _layer_footprint(by_z_segs[layer_z])
+        return footprint_cache[layer_z]
 
     first_z = zs[0]
     floating: list[tuple[float, float, float]] = []
@@ -611,21 +779,74 @@ def _check_layer_connectivity(
         z = zs[i]
         if z <= first_z + 0.45:
             continue
+        prev_zs: list[float] = []
         prev_pts: list[tuple[float, float]] = []
         for j in range(i - 1, -1, -1):
             if z - zs[j] > z_window_mm:
                 break
-            prev_pts.extend(by_z[zs[j]])
+            prev_zs.append(zs[j])
+            prev_pts.extend(by_z_pts[zs[j]])
         if not prev_pts:
-            c = np.mean(by_z[z], axis=0)
+            c = np.mean(by_z_pts[z], axis=0)
             floating.append((round(float(c[0]), 1), round(float(c[1]), 1), round(z, 2)))
             continue
         tree = cKDTree(np.asarray(prev_pts, dtype=np.float64))
-        curr = np.asarray(by_z[z], dtype=np.float64)
+        curr = np.asarray(by_z_pts[z], dtype=np.float64)
         dists, _ = tree.query(curr, k=1)
         far = np.where(dists > xy_tol_mm)[0]
-        if len(far) >= 5 and (len(far) / len(curr) >= 0.20 or len(far) >= 20):
-            pt = curr[far[0]]
+        if not (len(far) >= 5 and (len(far) / len(curr) >= 0.20 or len(far) >= 20)):
+            continue
+
+        segs_z = by_z_segs[z]
+        seg_idx_z = by_z_seg_idx[z]
+
+        # Separate non-infill far points (always unsupported) from infill/bridge far points
+        infill_seg_ids: set[int] = set()
+        non_infill_far: list[int] = []
+        infill_far: list[int] = []
+        for pt_idx in far:
+            s_idx = seg_idx_z[int(pt_idx)]
+            if segs_z[s_idx].role == "infill":
+                infill_seg_ids.add(s_idx)
+                infill_far.append(int(pt_idx))
+            else:
+                non_infill_far.append(int(pt_idx))
+
+        # 1. Endpoint-anchored infill/bridge segments (both endpoints sit on prev_pts) are supported
+        anchored_infill_segs: set[int] = set()
+        if infill_seg_ids:
+            infill_list = sorted(infill_seg_ids)
+            end_pts = np.empty((len(infill_list) * 2, 2), dtype=np.float64)
+            for k, s_idx in enumerate(infill_list):
+                seg = segs_z[s_idx]
+                end_pts[2 * k] = (seg.x0, seg.y0)
+                end_pts[2 * k + 1] = (seg.x1, seg.y1)
+            end_dists, _ = tree.query(end_pts, k=1)
+            for k, s_idx in enumerate(infill_list):
+                if end_dists[2 * k] <= xy_tol_mm and end_dists[2 * k + 1] <= xy_tol_mm:
+                    anchored_infill_segs.add(s_idx)
+
+        unanchored_infill_far = [
+            pt_idx for pt_idx in infill_far if seg_idx_z[pt_idx] not in anchored_infill_segs
+        ]
+
+        # 2. Unanchored infill points strictly inside the previous layer's enclosed perimeter footprint are supported
+        unsupported_infill: list[int] = []
+        if unanchored_infill_far:
+            fps = [fp for pz in prev_zs if (fp := _get_footprint(pz)) is not None]
+            if fps:
+                prev_fp = fps[0] if len(fps) == 1 else unary_union(fps)
+                cand_pts = curr[unanchored_infill_far]
+                inside = shapely.intersects_xy(prev_fp, cand_pts[:, 0], cand_pts[:, 1])
+                unsupported_infill = [
+                    pt_idx for pt_idx, ok in zip(unanchored_infill_far, inside) if not ok
+                ]
+            else:
+                unsupported_infill = unanchored_infill_far
+
+        unsupported = sorted(non_infill_far + unsupported_infill)
+        if len(unsupported) >= 5 and (len(unsupported) / len(curr) >= 0.20 or len(unsupported) >= 20):
+            pt = curr[unsupported[0]]
             floating.append((round(float(pt[0]), 1), round(float(pt[1]), 1), round(z, 2)))
             if len(floating) >= 5:
                 break

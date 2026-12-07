@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 import trimesh
 from PIL import Image
 
@@ -266,3 +269,120 @@ def test_mcp_stdio_server(tmp_path):
     assert resps[6]["isError"] is False and json.loads(resps[6]["content"][0]["text"])["passed"] is True
     assert resps[7]["isError"] is False and out_png.exists()
     assert resps[8]["isError"] is False and json.loads(resps[8]["content"][0]["text"])["passed"] is False
+
+
+def _rect_loop(x0: float, y0: float, x1: float, y1: float, z: float) -> list[str]:
+    return [
+        f"G0 X{x0:.2f} Y{y0:.2f} Z{z:.2f} F6000",
+        f"G1 X{x1:.2f} Y{y0:.2f} E1.0 F1800",
+        f"G1 X{x1:.2f} Y{y1:.2f} E1.0 F1800",
+        f"G1 X{x0:.2f} Y{y1:.2f} E1.0 F1800",
+        f"G1 X{x0:.2f} Y{y0:.2f} E1.0 F1800",
+    ]
+
+
+def test_gcode_G003_allows_top_bridge_and_solid_infill_over_sparse_cells(tmp_path):
+    """Top bridge/solid infill spanning 10 mm sparse-infill cells inside a 30x30 perimeter must pass G003."""
+    lines = ["G90", "M83", "G28", "M140 S70", "M104 S240", "; EXECUTABLE_BLOCK_START"]
+    # 5 layers of 30x30 perimeter (100..130) with 10 mm sparse grid cells (lines at 110 and 120)
+    for layer in range(5):
+        z = round(0.2 + layer * 0.2, 2)
+        lines.append(f";Z:{z:.2f}")
+        lines.append(";TYPE:External perimeter")
+        lines.extend(_rect_loop(100.0, 100.0, 130.0, 130.0, z))
+        lines.append(";TYPE:Internal infill")
+        for pos in (110.0, 120.0):
+            lines.append(f"G0 X{pos:.2f} Y100.50 Z{z:.2f} F6000")
+            lines.append(f"G1 X{pos:.2f} Y129.50 E0.8 F1800")
+            lines.append(f"G0 X100.50 Y{pos:.2f} Z{z:.2f} F6000")
+            lines.append(f"G1 X129.50 Y{pos:.2f} E0.8 F1800")
+
+    # Layer 6 (Z=1.20): bridge infill spanning full width + segmented solid infill turning inside the 10 mm hollow cell
+    z_top = 1.20
+    lines.append(f";Z:{z_top:.2f}")
+    lines.append(";TYPE:External perimeter")
+    lines.extend(_rect_loop(100.0, 100.0, 130.0, 130.0, z_top))
+    lines.append(";TYPE:Bridge infill")
+    for k in range(29):
+        y = 100.8 + k * 1.0
+        lines.append(f"G0 X100.40 Y{y:.2f} Z{z_top:.2f} F6000")
+        lines.append(f"G1 X129.60 Y{y:.2f} E0.9 F1500")
+    lines.append(";TYPE:Top solid infill")
+    # Segmented lines whose endpoints sit inside the 10 mm hollow cell (110..120, 110..120)
+    for k in range(10):
+        y = 111.0 + k * 0.8
+        lines.append(f"G0 X112.00 Y{y:.2f} Z{z_top:.2f} F6000")
+        lines.append(f"G1 X118.00 Y{y:.2f} E0.3 F1500")
+    lines += ["M104 S0", "M140 S0", "M84"]
+
+    gc = tmp_path / "sparse_top_bridge.gcode"
+    gc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    findings, _ = check_gcode(gc, resolve_profile(printer="p1s", material="petg"))
+    by_id = {f.rule: f for f in findings if f.severity == "error"}
+    assert by_id["G001"].ok and by_id["G002"].ok and by_id["G003"].ok, [f.message for f in findings]
+
+
+def test_gcode_G003_still_catches_midair_floating_island_at_z10(tmp_path):
+    """A genuine mid-air floating island at Z=10 mm outside the prior footprint must still fail G003."""
+    lines = ["G90", "M83", "G28", "M140 S70", "M104 S240", "; EXECUTABLE_BLOCK_START"]
+    # Supported 30x30 cube from Z=0.20 to Z=9.80 in 0.20 mm layers
+    for i in range(49):
+        z = round(0.2 + i * 0.2, 2)
+        lines.append(f";Z:{z:.2f}")
+        lines.append(";TYPE:External perimeter")
+        lines.extend(_rect_loop(100.0, 100.0, 130.0, 130.0, z))
+
+    # At Z=10.00 mm, add a disconnected 10x10 floating island 50 mm away in mid-air
+    z_flt = 10.00
+    lines.append(f";Z:{z_flt:.2f}")
+    lines.append(";TYPE:External perimeter")
+    lines.extend(_rect_loop(100.0, 100.0, 130.0, 130.0, z_flt))
+    lines.append(";TYPE:Overhang perimeter")
+    lines.extend(_rect_loop(180.0, 180.0, 190.0, 190.0, z_flt))
+    lines.append(";TYPE:Bridge infill")
+    for k in range(10):
+        y = 180.5 + k * 0.9
+        lines.append(f"G0 X180.40 Y{y:.2f} Z{z_flt:.2f} F6000")
+        lines.append(f"G1 X189.60 Y{y:.2f} E0.3 F1500")
+    lines += ["M104 S0", "M140 S0", "M84"]
+
+    gc = tmp_path / "floating_z10.gcode"
+    gc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    findings, _ = check_gcode(gc, resolve_profile(printer="p1s", material="petg"))
+    g003 = next(f for f in findings if f.rule == "G003")
+    assert g003.ok is False
+    assert g003.location is not None and abs(g003.location[2] - 10.0) < 0.05
+
+    # Even if mislabeled purely as Bridge infill, an unanchored island outside the prior footprint still fails G003
+    infill_only_lines = [
+        ";TYPE:Bridge infill" if l == ";TYPE:Overhang perimeter" else l for l in lines
+    ]
+    gc_infill_flt = tmp_path / "floating_z10_infill_only.gcode"
+    gc_infill_flt.write_text("\n".join(infill_only_lines) + "\n", encoding="utf-8")
+    findings2, _ = check_gcode(gc_infill_flt, resolve_profile(printer="p1s", material="petg"))
+    g003_2 = next(f for f in findings2 if f.rule == "G003")
+    assert g003_2.ok is False
+
+
+@pytest.mark.skipif(shutil.which("prusa-slicer") is None, reason="prusa-slicer not installed")
+def test_gcode_prusaslicer_cube_passes_G001_G002_G003(tmp_path):
+    """Live PrusaSlicer 30x30x20 cube with sparse infill + top bridge skin must pass G001-G003 with zero errors."""
+    stl = tmp_path / "cube.stl"
+    gc = tmp_path / "cube.gcode"
+    box = trimesh.creation.box(extents=[30, 30, 20])
+    box.apply_translation([0, 0, 10])
+    box.export(stl)
+
+    subprocess.run(
+        ["prusa-slicer", "--export-gcode", "--center", "128,128", "-o", str(gc), str(stl)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    findings, _ = check_gcode(gc, resolve_profile(printer="p1s", material="petg"))
+    errors = [f for f in findings if f.severity == "error"]
+    by_id = {f.rule: f for f in errors}
+    assert by_id["G001"].ok, by_id["G001"].message
+    assert by_id["G002"].ok, by_id["G002"].message
+    assert by_id["G003"].ok, by_id["G003"].message
+    assert all(f.ok for f in errors), [f.message for f in errors if not f.ok]
