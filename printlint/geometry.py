@@ -775,62 +775,80 @@ def analyze_slender_features(
     # --- Check B: Slender horizontal cantilevers / snap fingers -------------
     raw_cants: list[dict[str, object]] = []
     prev_union: shapely.Geometry = Polygon()
+    # Precompute a wide-base support envelope (regions backed by thick >= 6 mm structural flanges
+    # on another slice, e.g. L-bezel walls welded along their full bottom edge to a wide front flange).
+    wide_flange_polys: list[shapely.Geometry] = []
+    for _, s_polys in slices:
+        for sp in s_polys:
+            w_eroded = sp.buffer(-3.0)
+            if not w_eroded.is_empty:
+                wide_flange_polys.append(w_eroded.buffer(3.0))
+    wide_flange_union: shapely.Geometry = unary_union(wide_flange_polys) if wide_flange_polys else Polygon()
 
     for idx, (z, polys) in enumerate(slices):
         for poly in polys:
             found_in_poly = False
-            # Path B1: open-ended thin protrusion anchored to a larger core in the same slice
-            for r_open, max_w in ((1.75, 3.5), (1.35, 2.7)):
-                eroded = poly.buffer(-r_open)
-                if eroded.is_empty:
-                    continue
+            # Path B1: open-ended thin protrusion anchored to a larger core in the same slice.
+            # Restrict to genuine flexible clip widths (0.8..2.6 mm) to avoid flagging chamfer/bevel
+            # opening slivers (< 0.8 mm) or thick structural enclosure/bezel walls (>= 2.8 mm).
+            r_open, max_w = 1.35, 2.65
+            eroded = poly.buffer(-r_open)
+            if not eroded.is_empty:
                 core = eroded.buffer(r_open)
-                if core.is_empty:
-                    continue
-                core_polys = _extract_polygons(core)
-                diff = poly.difference(core.buffer(1e-3))
-                for frag in _extract_polygons(diff):
-                    if len(frag.interiors) > 0:
-                        continue
-                    _, long_s = _poly_mrr_dims(frag)
-                    if long_s < 12.0:
-                        continue
-                    eff_w = float(frag.area) / max(long_s, 1e-6)
-                    if eff_w >= max_w:
-                        continue
-                    frag_buf = frag.buffer(0.35)
-                    contact = frag_buf.intersection(core)
-                    if contact.is_empty:
-                        continue
-                    # Merge sub-0.5 mm root speckles while keeping two-ended dividers distinct
-                    c_polys = _extract_polygons(contact.buffer(0.25))
-                    if len(c_polys) != 1:
-                        continue
-                    # Reject tiny corner-junction disks (e.g. uniform 3.2 mm L-bracket corner)
-                    anchor_area = sum(float(cp.area) for cp in core_polys if cp.intersects(frag_buf))
-                    if anchor_area < max(20.0, float(frag.area)):
-                        continue
-                    reach = _max_boundary_dist(frag, contact)
-                    ratio = reach / max(eff_w, 1e-6)
-                    if reach >= 12.0 and ratio >= max_cantilever_ratio:
-                        c = frag.representative_point()
-                        raw_cants.append(
-                            {
-                                "kind": "cantilever",
-                                "length_mm": round(reach, 2),
-                                "width_mm": round(eff_w, 2),
-                                "ratio": round(ratio, 2),
-                                "location": (round(float(c.x), 1), round(float(c.y), 1), round(z, 1)),
-                            }
-                        )
-                        found_in_poly = True
-                if found_in_poly:
-                    break
+                if not core.is_empty:
+                    core_polys = _extract_polygons(core)
+                    diff = poly.difference(core.buffer(1e-3))
+                    for frag in _extract_polygons(diff):
+                        if len(frag.interiors) > 0:
+                            continue
+                        _, long_s = _poly_mrr_dims(frag)
+                        if long_s < 12.0:
+                            continue
+                        eff_w = float(frag.area) / max(long_s, 1e-6)
+                        if eff_w < 0.8 or eff_w >= max_w:
+                            continue
+                        frag_buf = frag.buffer(0.35)
+                        contact = frag_buf.intersection(core)
+                        if contact.is_empty:
+                            continue
+                        # Merge sub-0.5 mm root speckles while keeping two-ended dividers distinct
+                        c_polys = _extract_polygons(contact.buffer(0.25))
+                        if len(c_polys) != 1:
+                            continue
+                        # Reject chamfer/bevel skin slivers that hug the side of `core` rather than
+                        # projecting outward from a narrow root.
+                        _, contact_long = _poly_mrr_dims(c_polys[0])
+                        if contact_long > max(4.5, 2.5 * eff_w):
+                            continue
+                        # Reject tiny corner-junction disks (e.g. uniform L-bracket corner)
+                        anchor_area = sum(float(cp.area) for cp in core_polys if cp.intersects(frag_buf))
+                        if anchor_area < max(20.0, float(frag.area)):
+                            continue
+                        # Reject flanged vertical frame/bezel walls welded along their length to a wide flange
+                        if not wide_flange_union.is_empty:
+                            backed = float(frag.intersection(wide_flange_union).area) / max(float(frag.area), 1e-6)
+                            if backed > 0.65:
+                                continue
+                        # Measure true perpendicular reach away from `core` (not chord along a bevel skin)
+                        reach = _max_boundary_dist(frag, core)
+                        ratio = reach / max(eff_w, 1e-6)
+                        if reach >= 12.0 and ratio >= max_cantilever_ratio:
+                            c = frag.representative_point()
+                            raw_cants.append(
+                                {
+                                    "kind": "cantilever",
+                                    "length_mm": round(reach, 2),
+                                    "width_mm": round(eff_w, 2),
+                                    "ratio": round(ratio, 2),
+                                    "location": (round(float(c.x), 1), round(float(c.y), 1), round(z, 1)),
+                                }
+                            )
+                            found_in_poly = True
 
             # Path B2: isolated thin strip overhanging previous slice on one end (diving-board clip)
             if not found_in_poly and idx > 0 and z > zmin + 0.5 and len(poly.interiors) == 0 and not prev_union.is_empty:
                 _, long_s = _poly_mrr_dims(poly)
-                if long_s >= 12.0 and (float(poly.area) / max(long_s, 1e-6)) < 3.5:
+                if long_s >= 12.0 and 0.8 <= (float(poly.area) / max(long_s, 1e-6)) < 2.65:
                     overhang = poly.difference(prev_union.buffer(0.1))
                     for frag in _extract_polygons(overhang):
                         if len(frag.interiors) > 0:
@@ -839,14 +857,18 @@ def analyze_slender_features(
                         if fl < 12.0:
                             continue
                         eff_w = float(frag.area) / max(fl, 1e-6)
-                        if eff_w >= 3.5:
+                        if eff_w < 0.8 or eff_w >= 2.65:
                             continue
                         contact = frag.buffer(0.35).intersection(prev_union)
                         if contact.is_empty:
                             continue
-                        if len(_extract_polygons(contact.buffer(0.25))) != 1:
+                        c_polys = _extract_polygons(contact.buffer(0.25))
+                        if len(c_polys) != 1:
                             continue
-                        reach = _max_boundary_dist(frag, contact)
+                        _, contact_long = _poly_mrr_dims(c_polys[0])
+                        if contact_long > max(4.5, 2.5 * eff_w):
+                            continue
+                        reach = _max_boundary_dist(frag, prev_union)
                         ratio = reach / max(eff_w, 1e-6)
                         if reach >= 12.0 and ratio >= max_cantilever_ratio:
                             c = frag.representative_point()
@@ -862,20 +884,34 @@ def analyze_slender_features(
 
         prev_union = unary_union(polys) if polys else Polygon()
 
-    # Deduplicate vertically stacked detections of the same cantilevered clip (keep worst ratio)
-    raw_cants.sort(key=lambda item: float(item["ratio"]), reverse=True)  # type: ignore[arg-type]
-    cantilevers: list[dict[str, object]] = []
-    z_merge = max(4.0, 2.5 * eff_step)
+    # Group vertically stacked detections of the same cantilevered clip (same XY footprint)
+    # and report each clip's representative median slice so a single bottom-chamfer grazing slice
+    # never skews width/ratio or creates spurious duplicates along a tall tab.
+    clusters: list[list[dict[str, object]]] = []
     for cand in raw_cants:
-        cx, cy, cz = cand["location"]  # type: ignore[misc]
+        cx, cy, _ = cand["location"]  # type: ignore[misc]
         xy_merge = max(6.0, 0.5 * float(cand["length_mm"]))  # type: ignore[arg-type]
-        if any(
-            math.hypot(cx - d["location"][0], cy - d["location"][1]) < xy_merge  # type: ignore[index]
-            and abs(cz - d["location"][2]) < z_merge  # type: ignore[index]
-            for d in cantilevers
-        ):
-            continue
-        cantilevers.append(cand)
+        placed = False
+        for cl in clusters:
+            ref = cl[0]
+            rx, ry, _ = ref["location"]  # type: ignore[misc]
+            if math.hypot(cx - rx, cy - ry) < xy_merge:
+                cl.append(cand)
+                placed = True
+                break
+        if not placed:
+            clusters.append([cand])
+
+    cantilevers: list[dict[str, object]] = []
+    for cl in clusters:
+        # Ignore isolated single-slice bottom/top chamfer grazing slivers within 0.35 mm of Z bounds
+        if len(cl) == 1:
+            cz = float(cl[0]["location"][2])  # type: ignore[index]
+            if cz < zmin + 0.35 or cz > zmax - 0.35:
+                continue
+        cl_sorted = sorted(cl, key=lambda item: float(item["ratio"]))  # type: ignore[arg-type]
+        cantilevers.append(cl_sorted[len(cl_sorted) // 2])
+    cantilevers.sort(key=lambda item: float(item["ratio"]), reverse=True)  # type: ignore[arg-type]
 
     return {
         "necks": necks,

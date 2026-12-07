@@ -124,7 +124,7 @@ If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer
 
 ## Contributing Lessons from T3 Code Threads
 
-If you design or slice 3D prints with agents in **T3 Code**, you can mine your existing threads for real failure modes, false positives, slicer/G-code gotchas, and renderer blind spots using [`prompts/mine-t3-threads.md`](prompts/mine-t3-threads.md). The prompt scans your 3D-printing threads, gap-checks findings against `printlint`'s current rules, scrubs private details, and produces either a sanitized report for review/issues or a clean PR with synthetic regression tests.
+If you design or slice 3D prints with agents in **T3 Code**, you can run [`prompts/mine-t3-threads.md`](prompts/mine-t3-threads.md) against your existing threads (no clone required — just paste into T3 Code: `Fetch https://raw.githubusercontent.com/saphid/printlint/main/prompts/mine-t3-threads.md and follow the prompt inside it.`). It checks whether `printlint` would have caught your past print failures, gap-checks new lessons against `v0.3`, scrubs private details, and outputs a sanitized report you can share or open as an issue/PR.
 
 ## License
 

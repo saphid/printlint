@@ -370,3 +370,47 @@ def test_sweep_clearance_passes_on_shallow_tilt_and_vertical_lift_and_respects_k
     )
     rep_clear = check(sub_keep, _brief(max_pieces=3, probes=(pr_no_keeper,)))
     assert rep_clear.by_check["sweep_clearance"] is True
+
+    # 5. Python API accepts a brief file Path directly without requiring caller to pre-load Brief
+    rep_from_path = check(sub_keep, brief=b_toml)
+    assert rep_from_path.by_check["sweep_clearance"] is False
+
+
+def test_P008_no_false_positive_on_flanged_bezel_wall_or_chamfered_edge(tmp_path):
+    """Regressions from real-world audit: L-bezel walls (3.2 mm thick on a wide front flange)
+    and chamfered outer edges must not trigger P008 cantilevered-clip warnings."""
+    def _bx(dx: float, dy: float, dz: float, center: tuple[float, float, float]) -> trimesh.Trimesh:
+        m = trimesh.creation.box(extents=[dx, dy, dz])
+        m.apply_translation(center)
+        return m
+
+    # 1. L-shaped monitor surround quarter: 18 mm wide front bezel flange at Z=0..3 + 3.2 mm wall Z=0..26
+    bezel = _seat(
+        trimesh.boolean.union(
+            [
+                _bx(120.0, 18.0, 3.0, (60.0, 9.0, 1.5)),
+                _bx(18.0, 90.0, 3.0, (9.0, 45.0, 1.5)),
+                _bx(120.0, 3.2, 26.0, (60.0, 1.6, 13.0)),
+                _bx(3.2, 90.0, 26.0, (1.6, 45.0, 13.0)),
+                _bx(24.0, 24.0, 26.0, (12.0, 12.0, 13.0)),
+            ],
+            engine="manifold",
+        )
+    )
+
+    # 2. Thick plate with bottom edge step/bevel
+    beveled = _seat(
+        trimesh.boolean.union(
+            [
+                _bx(78.0, 58.0, 1.0, (0.0, 0.0, 0.5)),
+                _bx(80.0, 60.0, 10.0, (0.0, 0.0, 6.0)),
+            ],
+            engine="manifold",
+        )
+    )
+
+    for name, mesh in (("flanged_bezel", bezel), ("beveled_plate", beveled)):
+        sub = _write_sub(tmp_path / name, {f"{name}.stl": mesh})
+        rep = check(sub, _brief(max_pieces=1))
+        p008_warns = [f for f in rep.findings if f.rule == "P008" and not f.ok]
+        assert not p008_warns, f"{name} false-positived P008: {p008_warns}"

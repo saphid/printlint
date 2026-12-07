@@ -18,7 +18,7 @@ from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
 from .rules import Context, Finding, estimate_mass_g, load_meshes, run_rules
 from .slicer import find_slicer, slice_stl
-from .spec import Brief, SpecError, is_gcode_path, load_submission
+from .spec import Brief, SpecError, is_gcode_path, load_brief, load_submission
 
 
 @dataclass
@@ -147,7 +147,7 @@ def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
 
 def check(
     root: str | Path,
-    brief: Brief | None = None,
+    brief: Brief | str | Path | None = None,
     do_rebuild: bool = False,
     *,
     printer: str | None = None,
@@ -161,6 +161,8 @@ def check(
 ) -> Report:
     """Check a submission directory, single mesh file (.stl/.3mf/.obj), or sliced G-code (.gcode/.gcode.3mf)."""
     target = Path(root)
+    if isinstance(brief, (str, Path)):
+        brief = load_brief(brief)
     prof = _resolve_effective_profile(
         brief,
         printer=printer,
