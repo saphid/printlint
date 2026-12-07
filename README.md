@@ -64,9 +64,9 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `M001` | T1 | universal | Declared mesh files exist and load within safety caps (`<= 50 MiB`, `<= 500k` faces) |
 | `M002` | T1 | `--rebuild` | Re-running `model.py`, `model.scad`, or `rebuild_cmd` reproduces every mesh (`<= 1%` volume, `<= 0.5 mm` extents) |
 | `M003` | T1 | universal | Warns on undeclared printable mesh files sitting outside `submission.json` |
-| `P001` | T1 | universal | Closed, consistently wound topological 2-manifold solid with positive volume (`manifold3d`) |
+| `P001` | T1 | universal | Closed, consistently wound topological 2-manifold solid with positive volume (`manifold3d`); reports degenerate zero-area triangles |
 | `P002` | T1 | universal | Fits usable printer bed volume at **any XY yaw** (diagonal placement supported) |
-| `P003` | T1/T3 | universal | Seated flat on `Z = 0` with adequate bed contact; warns when slender footprint needs a brim |
+| `P003` | T1/T3 | universal | Seated flat on `Z = 0` with adequate bed contact; warns when slender footprint needs a brim and flags tilted nearby base faces |
 | `P004` | T1 | universal | Connected body count equals declared `bodies` (default 1; `>1` for print-in-place) with zero floating bodies |
 | `P005` | T2 | profile | Unsupported overhangs & cantilevers past profile angle (true two-sided bridges `<= max_bridge_mm` exempt; downgraded to warning with `--supports`) |
 | `P006` | T2 | profile | Corner-filtered opposing-wall thickness meets `min_wall_mm`, reporting exact `[x, y, z]` of thinnest region |
@@ -77,7 +77,7 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `A001` | T1 | universal | Assembled `assembly_instances` overlap `<= 1 mm^3` pairwise and match declared part counts |
 | `A002` | T3 | universal | Assembled instances are physically engaged (`surface gap <= 3 mm`) |
 | `C001` | T1/T3 | brief | Free-standing CoM inside footprint (supports `use_rotate_deg` and `load_point_mm`) + static tip-over angle check |
-| `G001–G006` | T1–T3 | gcode | Sliced `.gcode` / `.gcode.3mf` bounds, start/end sequences, G2/G3 arc layer connectivity, enclosed heat-creep, min layer time, unexpected tool changes |
+| `G001–G007` | T1–T3 | gcode | Sliced `.gcode` / `.gcode.3mf` bounds & bed exclusion zones, start/end sequences, G2/G3 arc layer connectivity, multi-object markers, enclosed heat-creep, min layer time, unexpected tool changes, and non-planar XYZ extrusion advisory |
 
 ## Typed Briefs, Probes & Profiles
 
@@ -86,7 +86,7 @@ See [`examples/briefs/`](examples/briefs/) for full task briefs. Available `[[pr
 - `hole_pattern` — slab-aware through-hole pattern (`pitch_mm = [x, y]` or `[x]`, `dia_min..dia_max`, plus optional same-face `recess_dia_min` / `recess_depth_min`)
 - `dims` — orientation-agnostic `min_dims_mm` / `max_dims_mm` and/or axis-specific `min_z_mm` / `max_z_mm`
 - `top_rest` — top load-rest footprint & curvature check (`min_len_mm`, `min_width_mm`, `max_flat_frac`)
-- `curved_face` — cylindrical curvature / sagitta verification on a specified face (`face`, `bend_axis`, `radius_mm`, `min_sagitta_mm`)
+- `curved_face` — cylindrical curvature / sagitta verification on a specified face (`face`, `bend_axis`, `radius_mm`, `min_sagitta_mm`, optional `max_residual_mm`)
 - `cavity` — verifies an unobstructed internal pocket/bay of `min_size_mm = [lx, ly, lz]`
 - `clearance` — verifies minimum surface gap (`min_mm..max_mm`) between print-in-place bodies or two assembled roles
 
