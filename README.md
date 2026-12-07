@@ -1,0 +1,117 @@
+# printlint
+
+Universal, CAD-engine-agnostic linter for 3D-printable meshes (`.stl`, `.3mf`, `.obj`), parametric CAD submissions, and sliced G-code (`.gcode`, `.gcode.3mf`).
+
+Rules live in code with explicit epistemic tiers — not brittle prose checklists. Works identically whether your model came from `build123d`, CadQuery, OpenSCAD, Blender, Fusion, or an LLM coding agent.
+
+## Install
+
+```sh
+pip install -e .
+# or with dev tests:
+pip install -e ".[dev]"
+```
+
+## Quick Start
+
+```sh
+# 1. Zero-brief universal printability check on any STL/3MF or directory
+printlint check part.stl
+printlint check part.stl --printer a1mini --material pla_silk --nozzle 0.4
+
+# 2. Check a CAD submission against a typed task brief + clean rebuild verification
+printlint check ./my_mount --brief examples/briefs/vesa_adapter_plate.toml --rebuild
+
+# 3. Inspect exact geometry metrics (extents, volume, mass, bed contact, overhangs, islands)
+printlint inspect part.stl --json
+
+# 4. Render a deterministic Z-buffered 8-view contact sheet (plate, cutaways, assembled & exploded)
+printlint render ./my_case -o preview.png --explode
+
+# 5. Readback-lint sliced G-code or .gcode.3mf (full G2/G3 arc support, connectivity, heat-creep)
+printlint check model.gcode.3mf --printer p1s --material pla_silk
+
+# 6. List every enforced rule (with epistemic tier) and built-in profiles
+printlint rules
+printlint profiles
+
+# 7. Run as a zero-dependency MCP stdio server for any MCP-compatible LLM agent
+printlint mcp
+```
+
+## Epistemic Tiers
+
+Every check declares *how* we know it is true so exact physical laws aren't mixed up with folk wisdom:
+
+| Tier | Label | Meaning | Default Severity |
+|---|---|---|---|
+| **1** | `T1:math` | Mathematical / geometric identity (watertight 2-manifold, bed containment at any yaw, `Z=0` seating, zero mid-air slice islands, zero assembly overlap, static CoM/tip angle, exact probes) | `error` |
+| **2** | `T2:slice` | Layer-stack or real slicer ground truth (two-sided bridge vs cantilever overhangs, opposing-wall thickness, sliced/estimated mass, G-code arc connectivity & start/end sequences) | `error` |
+| **3** | `T3:empirical` | Printer/material/nozzle-dependent advisories (slender bed footprint needing brim, enclosed-chamber heat creep, fast layer cooling, assembly mating gap) | `warning` (use `--strict` to gate) |
+
+### Enforced Rules
+
+| ID | Tier | Scope | What It Checks |
+|---|---|---|---|
+| `M001` | T1 | universal | Declared mesh files exist and load within safety caps (`<= 50 MiB`, `<= 500k` faces) |
+| `M002` | T1 | `--rebuild` | Re-running `model.py`, `model.scad`, or `rebuild_cmd` reproduces every mesh (`<= 1%` volume, `<= 0.5 mm` extents) |
+| `M003` | T1 | universal | Warns on undeclared printable mesh files sitting outside `submission.json` |
+| `P001` | T1 | universal | Closed, consistently wound topological 2-manifold solid with positive volume (`manifold3d`) |
+| `P002` | T1 | universal | Fits usable printer bed volume at **any XY yaw** (diagonal placement supported) |
+| `P003` | T1/T3 | universal | Seated flat on `Z = 0` with adequate bed contact; warns when slender footprint needs a brim |
+| `P004` | T1 | universal | Connected body count equals declared `bodies` (default 1; `>1` for print-in-place) with zero floating bodies |
+| `P005` | T2 | profile | Unsupported overhangs & cantilevers past profile angle (true two-sided bridges `<= max_bridge_mm` exempt; downgraded to warning with `--supports`) |
+| `P006` | T2 | profile | Corner-filtered opposing-wall thickness meets `min_wall_mm`, reporting exact `[x, y, z]` of thinnest region |
+| `P007` | T1 | universal | Zero mid-air local Z-minima (layer-by-layer slice connectivity proof; warning with `--supports`) |
+| `S001` | T1 | brief | Printed piece count `<= max_pieces` |
+| `S002` | T2 | brief | Printed mass (real slicer mass with `--slicer`, else shell+infill model) `<= max_mass_g` |
+| `S003` | T1 | brief | Fastener count `<= max_fasteners` (counts primary screws/bolts/pins by default; `fastener_mode = "all"` counts nuts/washers/inserts too) |
+| `A001` | T1 | universal | Assembled `assembly_instances` overlap `<= 1 mm^3` pairwise and match declared part counts |
+| `A002` | T3 | universal | Assembled instances are physically engaged (`surface gap <= 3 mm`) |
+| `C001` | T1/T3 | brief | Free-standing CoM inside footprint (supports `use_rotate_deg` and `load_point_mm`) + static tip-over angle check |
+| `G001–G006` | T1–T3 | gcode | Sliced `.gcode` / `.gcode.3mf` bounds, start/end sequences, G2/G3 arc layer connectivity, enclosed heat-creep, min layer time, unexpected tool changes |
+
+## Typed Briefs, Probes & Profiles
+
+See [`examples/briefs/`](examples/briefs/) for full task briefs. Available `[[probes]]` types:
+
+- `hole_pattern` — slab-aware through-hole pattern (`pitch_mm = [x, y]` or `[x]`, `dia_min..dia_max`, plus optional same-face `recess_dia_min` / `recess_depth_min`)
+- `dims` — orientation-agnostic `min_dims_mm` / `max_dims_mm` and/or axis-specific `min_z_mm` / `max_z_mm`
+- `top_rest` — top load-rest footprint & curvature check (`min_len_mm`, `min_width_mm`, `max_flat_frac`)
+- `curved_face` — cylindrical curvature / sagitta verification on a specified face (`face`, `bend_axis`, `radius_mm`, `min_sagitta_mm`)
+- `cavity` — verifies an unobstructed internal pocket/bay of `min_size_mm = [lx, ly, lz]`
+- `clearance` — verifies minimum surface gap (`min_mm..max_mm`) between print-in-place bodies or two assembled roles
+
+### Custom Printer / Material Profiles
+
+Pass `--printer`, `--material`, `--nozzle`, `--layer-height`, `--bed WxDxH`, or `--profile my_printer.toml`:
+
+```toml
+[printer]
+base = "p1s"
+bed_mm = [256, 256, 256]
+bed_margin_mm = 5.0
+enclosed = true
+
+[material]
+base = "pla_silk"
+max_overhang_deg = 48.0
+max_bridge_mm = 18.0
+
+[process]
+nozzle_mm = 0.4
+layer_height_mm = 0.16
+wall_loops = 4
+```
+
+### Optional Slicer Ground Truth (`--slicer`)
+
+If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer auto` (or `--slicer prusa|orca|bambu`) to get real sliced filament mass instead of the analytical heuristic. When no slicer binary is installed, `printlint` runs cleanly in pure Python.
+
+## Blinded Judging & Benchmarks
+
+`printlint.judge` builds anonymized packets (`build_packet`) with blind 8-view Z-buffered renders (never leaking part filenames) and gates judge reliability on known good/bad/overbuilt controls (`calibration`). See [`docs/benchmarks.md`](docs/benchmarks.md) for the pre-registered ablation results showing **100% vs 16.7% lint pass rate**, **+0.63 median combined score**, and **13% faster build times** when LLM agents use `printlint`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,20 @@
+title = "Fridge-door screen mount"
+archetype = "structural"
+request = """Mount a 1.07 kg UPERFECT 18.5-inch portable monitor (VESA 75 x 75, M4 holes, screws may enter the monitor at most 4 mm) near the top-right of a stainless fridge door. The door face curves horizontally at about R 3500 mm. Attach with 3M VHB tape: no drilling, no magnets. It must survive the door being slammed and a child pulling on the screen. Printer: Bambu P1S, PETG."""
+printer = "p1s"
+material = "petg"
+held_mass_kg = 1.07
+
+[budget]
+max_pieces = 3
+max_mass_g = 150
+max_fasteners = 8
+
+[[probes]]
+type = "hole_pattern"
+role = "vesa_plate"
+pitch_mm = [75, 75]
+dia_min = 4.2
+dia_max = 5.0
+recess_dia_min = 8.0
+recess_depth_min = 2.5

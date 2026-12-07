@@ -1,0 +1,646 @@
+"""Lint rules with explicit epistemic tiers.
+
+Every rule carries a tier:
+  1 = T1:math       (mathematical / geometric identity — always exact)
+  2 = T2:slice      (layer-stack / slicer-verifiable toolpath ground truth)
+  3 = T3:empirical  (printer/material/nozzle-dependent threshold — warns or gates by profile/brief)
+"""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterator
+
+import numpy as np
+import trimesh
+
+from .geometry import (
+    analyze_overhangs,
+    analyze_wall_thickness,
+    find_floating_islands,
+    fits_rect_any_yaw,
+    load_mesh_strict,
+    min_footprint_rect,
+    min_surface_distance,
+    trimesh_to_manifold,
+)
+from .profiles import PrintProfile
+from .spec import Brief, Submission
+
+BED_TOL_MM = 0.05
+FIRST_LAYERS_MM = 1.0  # legacy constant retained for backwards compatibility
+BRIDGE_MM = 5.0
+OVERHANG_DEG = 46.0
+
+TIER_LABELS = {1: "T1:math", 2: "T2:slice", 3: "T3:empirical"}
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule: str
+    ok: bool
+    message: str
+    part: str | None = None
+    value: float | None = None
+    limit: float | None = None
+    severity: str = "error"  # "error" | "warning"
+    tier: int = 1
+    location: tuple[float, float, float] | None = None
+
+
+@dataclass(frozen=True)
+class RuleMeta:
+    rule_id: str
+    tier: int
+    severity: str
+    scope: str  # "universal" | "profile" | "brief"
+    doc: str
+
+
+@dataclass
+class Context:
+    brief: Brief
+    sub: Submission
+    meshes: dict[str, trimesh.Trimesh]  # file -> mesh, as printed
+    load_errors: dict[str, str] = field(default_factory=dict)
+    slicer_mass_g: float | None = None
+    slicer_engine: str | None = None
+    _profile: PrintProfile | None = None
+
+    @property
+    def profile(self) -> PrintProfile:
+        return self._profile if self._profile is not None else self.brief.profile
+
+
+RuleFn = Callable[[Context], Iterator[Finding]]
+RULES: dict[str, RuleFn] = {}
+RULE_META: dict[str, RuleMeta] = {}
+
+
+def rule(
+    rule_id: str,
+    *,
+    tier: int = 1,
+    severity: str = "error",
+    scope: str = "universal",
+) -> Callable[[RuleFn], RuleFn]:
+    def deco(fn: RuleFn) -> RuleFn:
+        RULES[rule_id] = fn
+        RULE_META[rule_id] = RuleMeta(
+            rule_id=rule_id,
+            tier=tier,
+            severity=severity,
+            scope=scope,
+            doc=(fn.__doc__ or "").strip(),
+        )
+        fn.rule_id = rule_id  # type: ignore[attr-defined]
+        return fn
+
+    return deco
+
+
+def load_meshes(sub: Submission) -> tuple[dict[str, trimesh.Trimesh], dict[str, str]]:
+    out: dict[str, trimesh.Trimesh] = {}
+    errors: dict[str, str] = {}
+    for p in sub.parts:
+        path = sub.root / p.file
+        if not path.exists():
+            continue
+        try:
+            out[p.file] = load_mesh_strict(path)
+        except Exception as e:
+            errors[p.file] = str(e)
+    return out, errors
+
+
+def estimate_mass_g(mesh: trimesh.Trimesh, density: float, wall_mm: float = 1.6, infill: float = 0.2) -> float:
+    """Shell (perimeters + top/bottom skin) at 100% plus interior core at `infill`."""
+    vol = abs(float(mesh.volume))
+    shell = min(vol, 0.55 * float(mesh.area) * wall_mm)
+    return (shell + infill * (vol - shell)) / 1000.0 * density
+
+
+# --- Files and manifest ----------------------------------------------------
+
+
+@rule("M001", tier=1, severity="error", scope="universal")
+def files_exist(ctx: Context) -> Iterator[Finding]:
+    """Every declared part exists and loads within mesh safety limits (<= 50 MiB, <= 500k faces)."""
+    for p in ctx.sub.parts:
+        if p.file in ctx.load_errors:
+            yield Finding("M001", False, f"failed to load: {ctx.load_errors[p.file]}", p.file, tier=1)
+        elif p.file in ctx.meshes:
+            yield Finding("M001", True, "present", p.file, tier=1)
+        else:
+            yield Finding("M001", False, "listed but missing", p.file, tier=1)
+
+
+@rule("M003", tier=1, severity="warning", scope="universal")
+def no_undeclared_meshes(ctx: Context) -> Iterator[Finding]:
+    """No extra printable STL/3MF files sit outside submission.json."""
+    if not ctx.sub.manifest_present:
+        return
+    if ctx.sub.undeclared_files:
+        listed = ", ".join(ctx.sub.undeclared_files[:5])
+        yield Finding(
+            "M003",
+            False,
+            f"{len(ctx.sub.undeclared_files)} undeclared mesh file(s): {listed}",
+            severity="warning",
+            tier=1,
+            value=float(len(ctx.sub.undeclared_files)),
+            limit=0.0,
+        )
+
+
+# --- Printability ----------------------------------------------------------
+
+
+@rule("P001", tier=1, severity="error", scope="universal")
+def watertight(ctx: Context) -> Iterator[Finding]:
+    """Each mesh is a closed, consistently wound topological 2-manifold solid with positive volume."""
+    for f, m in ctx.meshes.items():
+        wt = bool(m.is_watertight)
+        wind = bool(m.is_winding_consistent)
+        pos = bool(m.volume > 0)
+        _, man_ok, man_msg = trimesh_to_manifold(m)
+        ok = wt and wind and pos and man_ok
+        if ok:
+            msg = "watertight manifold"
+        else:
+            reasons = []
+            if not wt:
+                reasons.append("not watertight")
+            if not wind:
+                reasons.append("inconsistent winding")
+            if not pos:
+                reasons.append(f"non-positive volume ({m.volume:.2f})")
+            if not man_ok:
+                reasons.append(man_msg)
+            msg = "; ".join(reasons)
+        yield Finding("P001", ok, msg, f, tier=1)
+
+
+@rule("P002", tier=1, severity="error", scope="universal")
+def fits_bed(ctx: Context) -> Iterator[Finding]:
+    """Each mesh fits the printer's usable build volume at some XY bed yaw."""
+    prof = ctx.profile
+    ux, uy, uz = prof.usable_bed_mm
+    for f, m in ctx.meshes.items():
+        ex = m.extents
+        xy_ok, yaw = fits_rect_any_yaw(m, ux, uy)
+        z_ok = float(ex[2]) <= uz + 1e-6
+        ok = xy_ok and z_ok
+        yaw_note = f" (fits at {yaw:.0f} deg yaw)" if (ok and yaw > 0.5) else ""
+        yield Finding(
+            "P002",
+            ok,
+            f"extents {ex.round(1).tolist()} vs bed {[round(ux, 1), round(uy, 1), round(uz, 1)]}{yaw_note}",
+            f,
+            tier=1,
+        )
+
+
+@rule("P003", tier=1, severity="error", scope="universal")
+def seated(ctx: Context) -> Iterator[Finding]:
+    """Each mesh sits flat on Z = 0 with adequate bed contact (advises brim on slender/narrow bases)."""
+    for f, m in ctx.meshes.items():
+        zmin = float(m.bounds[0][2])
+        down = (m.face_normals[:, 2] < -0.99) & (m.triangles[:, :, 2].max(axis=1) < zmin + max(BED_TOL_MM, 0.15))
+        contact = float(m.area_faces[down].sum())
+        fp_area, fp_short, _ = min_footprint_rect(m)
+        height = float(m.extents[2])
+        min_req = 50.0 if fp_area >= 100.0 else max(4.0, 0.4 * fp_area)
+        ok = abs(zmin) <= BED_TOL_MM and contact >= min_req
+        yield Finding(
+            "P003",
+            ok,
+            f"z_min={zmin:.3f} mm, bed contact {contact:.0f} mm^2",
+            f,
+            round(contact, 1),
+            round(min_req, 1),
+            tier=1,
+        )
+        # Tier-3 print-time stability advisory (slender tall part or tiny contact ratio)
+        if ok and height > 25.0:
+            contact_ratio = contact / max(fp_area, 1e-6)
+            slenderness = height / max(fp_short, 1e-6)
+            if contact_ratio < 0.12 or slenderness > 6.0:
+                yield Finding(
+                    "P003",
+                    False,
+                    f"slender bed footprint (height/width={slenderness:.1f}, contact={contact_ratio:.0%}) — use a brim",
+                    f,
+                    round(slenderness, 1),
+                    6.0,
+                    severity="warning",
+                    tier=3,
+                )
+
+
+@rule("P004", tier=1, severity="error", scope="universal")
+def one_body(ctx: Context) -> Iterator[Finding]:
+    """Each mesh has its declared connected body count (default 1; >1 for print-in-place) with zero floating bodies."""
+    want = {p.file: p.bodies for p in ctx.sub.parts}
+    for f, m in ctx.meshes.items():
+        bodies = m.split(only_watertight=False)
+        n = len(bodies)
+        zmin = float(m.bounds[0][2])
+        floating = [b for b in bodies if float(b.bounds[0][2]) > zmin + 0.35]
+        ok = (n == want[f]) and (len(floating) == 0)
+        if floating:
+            loc = floating[0].centroid
+            yield Finding(
+                "P004",
+                False,
+                f"{n} bodies ({len(floating)} floating at z={float(floating[0].bounds[0][2]):.2f} mm)",
+                f,
+                float(n),
+                float(want[f]),
+                tier=1,
+                location=(round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1)),
+            )
+        else:
+            yield Finding("P004", ok, f"{n} bodies", f, float(n), float(want[f]), tier=1)
+
+
+@rule("P005", tier=2, severity="error", scope="profile")
+def overhangs(ctx: Context) -> Iterator[Finding]:
+    """Unsupported overhangs/cantilevers past profile angle (excluding true two-sided bridges <= max_bridge_mm) <= max_overhang_mm2."""
+    prof = ctx.profile
+    lim = ctx.brief.max_overhang_mm2
+    sev = "warning" if ctx.brief.supports else "error"
+    for f, m in ctx.meshes.items():
+        rep = analyze_overhangs(
+            m,
+            overhang_deg=prof.max_overhang_deg,
+            first_layers_mm=prof.first_layers_mm,
+            max_bridge_mm=prof.max_bridge_mm,
+        )
+        ok = rep.unsupported_area_mm2 <= lim
+        worst = rep.worst
+        if not ok and worst is not None:
+            msg = (
+                f"unsupported overhang {rep.unsupported_area_mm2:.0f} mm^2 "
+                f"(worst: {worst.kind} {worst.area_mm2:.0f} mm^2 @ {worst.angle_deg:.0f} deg, "
+                f"loc {list(worst.location)})"
+            )
+            loc = worst.location
+        else:
+            br_note = f", {rep.bridged_area_mm2:.0f} mm^2 bridged" if rep.bridged_area_mm2 > 1.0 else ""
+            msg = f"unsupported overhang {rep.unsupported_area_mm2:.0f} mm^2{br_note}"
+            loc = None
+        yield Finding("P005", ok, msg, f, rep.unsupported_area_mm2, lim, severity=sev, tier=2, location=loc)
+
+
+@rule("P006", tier=2, severity="error", scope="profile")
+def min_wall(ctx: Context) -> Iterator[Finding]:
+    """Opposing-wall thickness meets min_wall_mm (< 2% thin surface, corner-filtered)."""
+    lim = ctx.profile.min_wall_mm
+    for f, m in ctx.meshes.items():
+        if not m.is_watertight:
+            yield Finding("P006", False, "skipped (mesh not watertight)", f, tier=2)
+            continue
+        rep = analyze_wall_thickness(m, lim)
+        ok = rep.thin_fraction <= 0.02
+        if not ok and rep.min_thickness_mm is not None and rep.thinnest_location is not None:
+            msg = (
+                f"{rep.thin_fraction:.1%} of surface thinner than {lim} mm "
+                f"(min {rep.min_thickness_mm:.2f} mm at {list(rep.thinnest_location)})"
+            )
+            loc = rep.thinnest_location
+        else:
+            min_note = f" (min {rep.min_thickness_mm:.2f} mm)" if rep.min_thickness_mm is not None else ""
+            msg = f"{rep.thin_fraction:.1%} of surface thinner than {lim} mm{min_note}"
+            loc = None
+        yield Finding("P006", ok, msg, f, round(rep.thin_fraction, 4), 0.02, tier=2, location=loc)
+
+
+@rule("P007", tier=1, severity="error", scope="universal")
+def no_floating_islands(ctx: Context) -> Iterator[Finding]:
+    """Zero mid-air local Z-minima (every slice island above the bed overlaps the layer below)."""
+    prof = ctx.profile
+    sev = "warning" if ctx.brief.supports else "error"
+    for f, m in ctx.meshes.items():
+        islands = find_floating_islands(m, first_layers_mm=prof.first_layers_mm)
+        if islands:
+            first = islands[0]
+            yield Finding(
+                "P007",
+                False,
+                f"{len(islands)} floating mid-air island(s), lowest at z={first.z_mm:.1f} mm "
+                f"(area {first.area_mm2:.1f} mm^2, loc {list(first.location)})",
+                f,
+                float(len(islands)),
+                0.0,
+                severity=sev,
+                tier=1,
+                location=first.location,
+            )
+        else:
+            yield Finding("P007", True, "0 floating islands", f, 0.0, 0.0, severity=sev, tier=1)
+
+
+# --- Right-sizing ----------------------------------------------------------
+
+
+@rule("S001", tier=1, severity="error", scope="brief")
+def piece_budget(ctx: Context) -> Iterator[Finding]:
+    """Printed pieces (sum of quantities) <= max_pieces (when set in brief)."""
+    n, lim = ctx.sub.pieces, ctx.brief.max_pieces
+    if lim is None:
+        yield Finding("S001", True, f"{n} printed pieces (no limit set)", None, float(n), tier=1)
+    else:
+        yield Finding("S001", n <= lim, f"{n} printed pieces", None, float(n), float(lim), tier=1)
+
+
+@rule("S002", tier=2, severity="error", scope="brief")
+def mass_budget(ctx: Context) -> Iterator[Finding]:
+    """Printed mass (sliced if available, else shell+infill estimate) <= max_mass_g."""
+    lim = ctx.brief.mass_limit_g
+    prof = ctx.profile
+    if ctx.slicer_mass_g is not None:
+        mass = ctx.slicer_mass_g
+        src_tag = f" ({ctx.slicer_engine} sliced)"
+    else:
+        qty = {p.file: p.quantity for p in ctx.sub.parts}
+        mass = sum(
+            estimate_mass_g(m, prof.density, wall_mm=prof.wall_mm, infill=prof.effective_infill) * qty[f]
+            for f, m in ctx.meshes.items()
+        )
+        src_tag = " est."
+    if lim is None:
+        yield Finding("S002", True, f"{mass:.0f} g{src_tag} (no limit set)", None, round(mass, 1), tier=2)
+    else:
+        yield Finding("S002", mass <= lim, f"{mass:.0f} g{src_tag} printed", None, round(mass, 1), lim, tier=2)
+
+
+@rule("S003", tier=1, severity="error", scope="brief")
+def fastener_budget(ctx: Context) -> Iterator[Finding]:
+    """Primary fasteners (screws/bolts/pins; or all hardware if fastener_mode='all') <= max_fasteners."""
+    lim = ctx.brief.max_fasteners
+    n = ctx.sub.hardware_items if ctx.brief.fastener_mode == "all" else ctx.sub.fasteners
+    extra = (
+        f" ({ctx.sub.hardware_items} total hardware items incl. nuts/washers/inserts)"
+        if ctx.sub.hardware_items > n
+        else ""
+    )
+    if lim is None:
+        yield Finding("S003", True, f"{n} fasteners{extra} (no limit set)", None, float(n), tier=1)
+    else:
+        yield Finding("S003", n <= lim, f"{n} fasteners{extra}", None, float(n), float(lim), tier=1)
+
+
+# --- Assembly and stability --------------------------------------------------
+
+
+def placed_instances(ctx: Context) -> list[tuple[str, trimesh.Trimesh]]:
+    out = []
+    for i, inst in enumerate(ctx.sub.instances):
+        m = ctx.meshes.get(inst.file)
+        if m is None:
+            continue
+        m = m.copy()
+        rx, ry, rz = (math.radians(a) for a in inst.rotate_deg)
+        m.apply_transform(trimesh.transformations.euler_matrix(rx, ry, rz, "sxyz"))
+        m.apply_translation(inst.translate_mm)
+        out.append((f"{i}:{inst.file}", m))
+    return out
+
+
+@rule("A001", tier=1, severity="error", scope="universal")
+def no_collisions(ctx: Context) -> Iterator[Finding]:
+    """Assembled instances overlap by <= 1 mm^3 pairwise and cover all declared printed parts."""
+    placed = placed_instances(ctx)
+
+    # Always validate multiset coverage whenever assembly_instances is provided
+    if ctx.sub.manifest_present and ctx.sub.instances:
+        declared = Counter({p.file: p.quantity for p in ctx.sub.parts})
+        inst_counts = Counter(inst.file for inst in ctx.sub.instances)
+        if inst_counts != declared:
+            yield Finding(
+                "A001",
+                False,
+                f"assembly_instances counts {dict(inst_counts)} do not match declared parts {dict(declared)}",
+                severity="warning",
+                tier=1,
+            )
+
+    if len(placed) < 2:
+        if ctx.sub.pieces > 1 and ctx.sub.manifest_present and not ctx.sub.instances:
+            yield Finding(
+                "A001",
+                False,
+                f"multi-part submission ({ctx.sub.pieces} pieces) has no assembly_instances to verify fit",
+                severity="warning",
+                tier=1,
+            )
+        return
+
+    mans = []
+    for name, m in placed:
+        man, ok_m, msg_m = trimesh_to_manifold(m)
+        if not ok_m or man is None:
+            yield Finding("A001", False, f"cannot check collisions on non-manifold {name}: {msg_m}", tier=1)
+            return
+        mans.append((name, man))
+
+    worst, pair = 0.0, None
+    for i in range(len(mans)):
+        for j in range(i + 1, len(mans)):
+            ix = mans[i][1] ^ mans[j][1]
+            v = 0.0 if ix.is_empty() else max(0.0, float(ix.volume()))
+            if v > worst:
+                worst, pair = v, f"{mans[i][0]} x {mans[j][0]}"
+    yield Finding(
+        "A001",
+        worst <= 1.0,
+        f"max overlap {worst:.2f} mm^3 {pair or ''}".strip(),
+        None,
+        round(worst, 3),
+        1.0,
+        tier=1,
+    )
+
+
+@rule("A002", tier=3, severity="warning", scope="universal")
+def assembly_engagement(ctx: Context) -> Iterator[Finding]:
+    """All assembled multi-part instances form one connected group (surface gap <= 3 mm between neighbours)."""
+    placed = placed_instances(ctx)
+    n = len(placed)
+    if n < 2:
+        return
+    adj: dict[int, list[int]] = {i: [] for i in range(n)}
+    dists: dict[tuple[int, int], float] = {}
+    closest_overall = (float("inf"), "")
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            d = min_surface_distance(placed[i][1], placed[j][1], n_points=800)
+            dists[(i, j)] = d
+            pair_s = f"{placed[i][0]} <-> {placed[j][0]}"
+            if d < closest_overall[0]:
+                closest_overall = (d, pair_s)
+            if d <= 3.0:
+                adj[i].append(j)
+                adj[j].append(i)
+
+    # BFS from node 0 to verify every instance is connected to the assembly
+    seen = {0}
+    stack = [0]
+    while stack:
+        cur = stack.pop()
+        for nxt in adj[cur]:
+            if nxt not in seen:
+                seen.add(nxt)
+                stack.append(nxt)
+
+    connected = len(seen) == n
+    if connected:
+        yield Finding(
+            "A002",
+            True,
+            f"all {n} instances engaged (closest gap {closest_overall[0]:.2f} mm, {closest_overall[1]})",
+            None,
+            round(closest_overall[0], 3),
+            3.0,
+            severity="warning",
+            tier=3,
+        )
+    else:
+        isolated = [placed[i][0] for i in range(n) if i not in seen]
+        inter_gap = min(dists[(min(i, j), max(i, j))] for i in seen for j in range(n) if j not in seen)
+        yield Finding(
+            "A002",
+            False,
+            f"{len(isolated)} disconnected instance(s): {', '.join(isolated[:3])} (min gap {inter_gap:.2f} mm > 3.0 mm)",
+            None,
+            round(inter_gap, 3),
+            3.0,
+            severity="warning",
+            tier=3,
+        )
+
+
+def _orient_for_use(mesh: trimesh.Trimesh, rot_deg: tuple[float, float, float] | None) -> trimesh.Trimesh:
+    if rot_deg is None or all(abs(a) < 1e-6 for a in rot_deg):
+        return mesh
+    m = mesh.copy()
+    rx, ry, rz = (math.radians(a) for a in rot_deg)
+    m.apply_transform(trimesh.transformations.euler_matrix(rx, ry, rz, "sxyz"))
+    return m
+
+
+def _load_xy_z(mesh: trimesh.Trimesh, load_point_mm: tuple[float, float, float] | None) -> tuple[np.ndarray, float]:
+    if load_point_mm is not None:
+        return np.array([load_point_mm[0], load_point_mm[1]], dtype=np.float64), float(load_point_mm[2])
+    zmax = float(mesh.bounds[1][2])
+    for band in (5.0, 15.0, 30.0):
+        up = (mesh.face_normals[:, 2] > 0.5) & (mesh.triangles_center[:, 2] > zmax - band)
+        w = mesh.area_faces[up]
+        if len(w) and float(w.sum()) > 1e-9:
+            ctr = (mesh.triangles_center[up] * w[:, None]).sum(axis=0) / float(w.sum())
+            return ctr[:2], float(ctr[2])
+    # Fallback: centroid of highest vertices
+    top_v = mesh.vertices[mesh.vertices[:, 2] >= zmax - 2.0]
+    if len(top_v):
+        c = top_v.mean(axis=0)
+        return c[:2], float(c[2])
+    return np.asarray(mesh.center_mass[:2], dtype=np.float64), zmax
+
+
+@rule("C001", tier=1, severity="error", scope="brief")
+def stable(ctx: Context) -> Iterator[Finding]:
+    """Free-standing designs: combined CoM inside footprint edge (>= min_com_margin_mm) with safe tip-over angle."""
+    if not ctx.brief.free_standing:
+        return
+    from shapely.geometry import MultiPoint, Point
+
+    prof = ctx.profile
+    targets: list[tuple[str | None, trimesh.Trimesh]] = []
+    placed = placed_instances(ctx)
+    if len(placed) >= 2:
+        combined_mesh = trimesh.util.concatenate([m for _, m in placed])
+        targets.append((None, _orient_for_use(combined_mesh, ctx.brief.use_rotate_deg)))
+    else:
+        for f, m in ctx.meshes.items():
+            targets.append((f, _orient_for_use(m, ctx.brief.use_rotate_deg)))
+
+    margin_lim = ctx.brief.min_com_margin_mm
+    for f, m in targets:
+        zmin = float(m.bounds[0][2])
+        base = m.vertices[m.vertices[:, 2] < zmin + 0.25][:, :2]
+        if len(base) < 3:
+            yield Finding("C001", False, "no footprint", f, tier=1)
+            continue
+        hull = MultiPoint([tuple(p) for p in base]).convex_hull
+        if hull.geom_type != "Polygon":
+            yield Finding("C001", False, "degenerate footprint", f, tier=1)
+            continue
+        com3 = np.asarray(m.center_mass, dtype=np.float64)
+        xy = com3[:2]
+        z_com = max(float(com3[2]) - zmin, 1.0)
+        if ctx.brief.held_mass_kg:
+            own = estimate_mass_g(m, prof.density, wall_mm=prof.wall_mm, infill=prof.effective_infill) / 1000.0
+            load_xy, load_z = _load_xy_z(m, ctx.brief.load_point_mm)
+            tot_m = own + ctx.brief.held_mass_kg
+            xy = (xy * own + load_xy * ctx.brief.held_mass_kg) / tot_m
+            z_com = max(((com3[2] - zmin) * own + max(load_z - zmin, 1.0) * ctx.brief.held_mass_kg) / tot_m, 1.0)
+        com = Point(float(xy[0]), float(xy[1]))
+        margin = hull.exterior.distance(com) if hull.contains(com) else -hull.exterior.distance(com)
+        tip_deg = math.degrees(math.atan2(margin, z_com))
+        ok = margin >= margin_lim
+        yield Finding(
+            "C001",
+            ok,
+            f"CoM {margin:.1f} mm inside footprint edge (tip angle {tip_deg:.1f} deg)",
+            f,
+            round(margin, 2),
+            margin_lim,
+            tier=1,
+        )
+        if ok and tip_deg < ctx.brief.min_tip_angle_deg:
+            yield Finding(
+                "C001",
+                False,
+                f"low static tip-over angle {tip_deg:.1f} deg (recommended >= {ctx.brief.min_tip_angle_deg:.0f} deg)",
+                f,
+                round(tip_deg, 1),
+                ctx.brief.min_tip_angle_deg,
+                severity="warning",
+                tier=3,
+            )
+
+
+def run_rules(ctx: Context, only: set[str] | None = None) -> list[Finding]:
+    out: list[Finding] = []
+    for rid, fn in RULES.items():
+        if only and rid not in only:
+            continue
+        out.extend(fn(ctx))
+    return out
+
+
+def describe() -> list[tuple[str, str]]:
+    return [(rid, (fn.__doc__ or "").strip()) for rid, fn in RULES.items()]
+
+
+def describe_detailed() -> list[dict[str, object]]:
+    return [
+        {
+            "id": m.rule_id,
+            "tier": m.tier,
+            "tier_label": TIER_LABELS[m.tier],
+            "severity": m.severity,
+            "scope": m.scope,
+            "description": m.doc,
+        }
+        for m in RULE_META.values()
+    ]
+
+
+def submission_root(path: str | Path) -> Path:
+    return Path(path).resolve()

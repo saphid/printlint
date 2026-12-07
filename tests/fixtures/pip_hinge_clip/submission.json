@@ -1,0 +1,10 @@
+{
+  "parts": [
+    {
+      "file": "pip_hinge_clip.stl",
+      "quantity": 1,
+      "bodies": 2
+    }
+  ],
+  "fasteners": []
+}

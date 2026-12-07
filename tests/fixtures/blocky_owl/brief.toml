@@ -1,0 +1,10 @@
+title = "Stylized Sculpted Owl Desk Character Figurine"
+request = "Design a charming, stylized tabletop owl character figurine (70..105 mm tall, 1 piece, <= 75 g) for FDM 3D printing on a Bambu P1S. Use smooth organic surface blending (Implicit SDF smooth-min, Blender Subdiv/Sculpt, or clean neural-to-manifold finishing \u2014 NOT crude unblended stacked spheres/cylinders!). Give it recognizable sculpted ear tufts, brow/eye sockets, beak, smooth tapered belly, a flat stable standing base (center-of-mass stability margin >= 6 mm), and robust printable features (minimum cross-section wall/extremity thickness >= 2.0 mm so nothing snaps off)."
+archetype = "organic"
+printer = "p1s"
+material = "pla"
+max_overhang_mm2 = 220.0
+[budget]
+max_pieces = 1
+max_fasteners = 0
+max_mass_g = 75.0

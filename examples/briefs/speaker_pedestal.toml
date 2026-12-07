@@ -1,0 +1,18 @@
+title = "Smart speaker desk pedestal"
+archetype = "hybrid"
+request = """A free-standing elevated desk pedestal for a 1.5 kg cylindrical smart speaker (142 mm base diameter) sitting on a living-room sideboard. Raise the speaker 120 to 160 mm above the surface with a shallow recessed top cradle so it cannot vibrate off, and leave a clean rear opening for the power cord. It is on display, so it should look sculpted and intentional rather than like a plain cylinder or test block. Must not tip over with the speaker on top. One printed piece, no glue, no screws, printable without supports. Printer: Bambu A1 Mini (180 x 180 x 180 mm), PLA."""
+printer = "a1mini"
+material = "pla"
+held_mass_kg = 1.5
+free_standing = true
+min_wall_mm = 1.6
+
+[budget]
+max_pieces = 1
+max_mass_g = 220
+max_fasteners = 0
+
+[[probes]]
+type = "dims"
+min_dims_mm = [135, 135, 120]
+max_dims_mm = [175, 175, 175]

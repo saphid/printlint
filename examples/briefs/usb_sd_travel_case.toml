@@ -1,0 +1,11 @@
+title = "Sliding-lid SD and USB-C travel case"
+archetype = "hybrid"
+request = """A compact two-piece travel organizer case with a smooth sliding lid (no screws, no magnets, no glue) that holds 4 standard SD cards (24 x 32 x 2.1 mm), 4 microSD cards (11 x 15 x 1.0 mm), and 2 compact USB-C flash drives (allow 18 x 45 x 10 mm per bay) in tidy separate compartments with finger access to pull cards out. Both the base tray and sliding lid must print flat without supports and slide together cleanly with clearance and zero interference. Printer: Bambu P1S, PETG."""
+printer = "p1s"
+material = "petg"
+min_wall_mm = 1.2
+
+[budget]
+max_pieces = 2
+max_mass_g = 90
+max_fasteners = 0

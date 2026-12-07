@@ -1,0 +1,10 @@
+title = "Print-in-Place Knuckle Hinge Bag Clip"
+request = "Design a print-in-place hinged chip-bag / cable-bundle clip in PETG (Bambu P1S) exported as ONE monolithic STL that prints flat with zero supports and hinges smoothly off the bed. Use 0.35 mm radial clearance between knuckle barrels and integral pin, chamfered bottoms to prevent elephant's foot fusing, total length 90..115 mm, <= 25 g, 1 print, 0 fasteners."
+archetype = "structural"
+printer = "p1s"
+material = "petg"
+max_overhang_mm2 = 35.0
+[budget]
+max_pieces = 1
+max_fasteners = 0
+max_mass_g = 25.0

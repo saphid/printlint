@@ -1,0 +1,31 @@
+title = "VESA 75x75 to 100x100 adapter plate"
+archetype = "structural"
+request = """Make a single-piece VESA adapter plate to mount a 2.2 kg 24-inch monitor with a VESA 75 x 75 mm M4 pattern onto a monitor arm with a VESA 100 x 100 mm M4 plate (4x M4 screws for the monitor, 4x M4 screws for the arm). Both patterns need M4 clearance through-holes, and the inner 75 x 75 mm screw heads must sit flush in recessed counterbores on one face so they do not collide with the monitor arm plate behind it. Keep it compact and lean, printable flat without supports. Printer: Bambu P1S, PETG."""
+printer = "p1s"
+material = "petg"
+held_mass_kg = 2.2
+min_wall_mm = 1.6
+
+[budget]
+max_pieces = 1
+max_mass_g = 90
+max_fasteners = 8
+
+[[probes]]
+type = "hole_pattern"
+pitch_mm = [75, 75]
+dia_min = 4.2
+dia_max = 5.0
+recess_dia_min = 8.0
+recess_depth_min = 2.5
+
+[[probes]]
+type = "hole_pattern"
+pitch_mm = [100, 100]
+dia_min = 4.2
+dia_max = 5.0
+
+[[probes]]
+type = "dims"
+min_dims_mm = [5, 112, 112]
+max_dims_mm = [15, 145, 145]

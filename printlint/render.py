@@ -1,0 +1,513 @@
+"""Deterministic headless Z-buffered 8-view contact-sheet renderer for STLs, 3MFs, and G-code.
+
+Pure-NumPy per-pixel software Z-buffer rasterizer with Pillow output (zero OpenGL, zero display server,
+zero matplotlib). Includes exact half-space Mid-X / Mid-Y cutaways, Bottom Bed view, and side-by-side
+Print-Plate + Assembled + Exploded views so closed multi-part boxes never hide their interiors.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import numpy as np
+import trimesh
+from PIL import Image, ImageDraw
+
+from .gcode import parse_gcode
+from .geometry import load_mesh_strict
+from .spec import Instance, is_gcode_path, load_submission
+
+PALETTE: list[tuple[float, float, float]] = [
+    (0.24, 0.72, 0.94),  # sky blue
+    (0.95, 0.62, 0.14),  # amber
+    (0.18, 0.78, 0.56),  # emerald
+    (0.68, 0.54, 0.96),  # violet
+    (0.94, 0.44, 0.68),  # rose
+    (0.56, 0.82, 0.32),  # lime
+]
+
+
+def _camera_basis(view_from: np.ndarray, up_hint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    fwd = np.asarray(view_from, dtype=np.float64)
+    fwd /= max(float(np.linalg.norm(fwd)), 1e-9)
+    up_h = np.asarray(up_hint, dtype=np.float64)
+    right = np.cross(up_h, fwd)
+    rn = float(np.linalg.norm(right))
+    if rn < 1e-6:
+        up_h = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        right = np.cross(up_h, fwd)
+        rn = float(np.linalg.norm(right))
+    right /= max(rn, 1e-9)
+    up = np.cross(fwd, right)
+    up /= max(float(np.linalg.norm(up)), 1e-9)
+    return right, up, fwd
+
+
+def _clip_mesh_halfspace(
+    V: np.ndarray,
+    F: np.ndarray,
+    N: np.ndarray,
+    axis: int,
+    cut_val: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact half-space triangle clip keeping `coord[axis] <= cut_val`."""
+    tris = V[F]
+    d = tris[:, :, axis] - cut_val
+    inside = d <= 1e-5
+    cnt = inside.sum(axis=1)
+
+    keep_all = cnt == 3
+    out_tris = [tris[keep_all]]
+    out_norms = [N[keep_all]]
+
+    m1 = cnt == 1
+    if np.any(m1):
+        t1, d1, in1, n1 = tris[m1], d[m1], inside[m1], N[m1]
+        i0 = np.argmax(in1, axis=1)
+        idx = np.arange(len(t1))
+        p0, p1, p2 = t1[idx, i0], t1[idx, (i0 + 1) % 3], t1[idx, (i0 + 2) % 3]
+        v0, v1, v2 = d1[idx, i0], d1[idx, (i0 + 1) % 3], d1[idx, (i0 + 2) % 3]
+        a01 = (-v0 / np.where(np.abs(v1 - v0) > 1e-9, v1 - v0, 1.0))[:, None]
+        a02 = (-v0 / np.where(np.abs(v2 - v0) > 1e-9, v2 - v0, 1.0))[:, None]
+        out_tris.append(np.stack([p0, p0 + a01 * (p1 - p0), p0 + a02 * (p2 - p0)], axis=1))
+        out_norms.append(n1)
+
+    m2 = cnt == 2
+    if np.any(m2):
+        t2, d2, in2, n2 = tris[m2], d[m2], inside[m2], N[m2]
+        o0 = np.argmin(in2, axis=1)
+        idx = np.arange(len(t2))
+        po, p1, p2 = t2[idx, o0], t2[idx, (o0 + 1) % 3], t2[idx, (o0 + 2) % 3]
+        vo, v1, v2 = d2[idx, o0], d2[idx, (o0 + 1) % 3], d2[idx, (o0 + 2) % 3]
+        a1 = (-vo / np.where(np.abs(v1 - vo) > 1e-9, v1 - vo, 1.0))[:, None]
+        a2 = (-vo / np.where(np.abs(v2 - vo) > 1e-9, v2 - vo, 1.0))[:, None]
+        q1 = po + a1 * (p1 - po)
+        q2 = po + a2 * (p2 - po)
+        out_tris.append(np.stack([q1, p1, p2], axis=1))
+        out_norms.append(n2)
+        out_tris.append(np.stack([q1, p2, q2], axis=1))
+        out_norms.append(n2)
+
+    all_t = np.concatenate(out_tris, axis=0) if out_tris else np.zeros((0, 3, 3), dtype=np.float32)
+    all_n = np.concatenate(out_norms, axis=0) if out_norms else np.zeros((0, 3), dtype=np.float32)
+    if len(all_t) == 0:
+        return (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.int32),
+            np.zeros((0, 3), dtype=np.float32),
+        )
+    new_V = all_t.reshape(-1, 3).astype(np.float32)
+    new_F = np.arange(len(new_V), dtype=np.int32).reshape(-1, 3)
+    return new_V, new_F, all_n.astype(np.float32)
+
+
+def _rasterize_panel(
+    meshes: list[tuple[trimesh.Trimesh, tuple[float, float, float]]],
+    view_from: tuple[float, float, float],
+    up_hint: tuple[float, float, float],
+    center: np.ndarray,
+    half_extent: float,
+    width: int = 320,
+    height: int = 320,
+    cutaway_axis: int | None = None,
+) -> np.ndarray:
+    """Exact per-pixel software Z-buffered orthographic rasterizer."""
+    bg = np.array([15, 23, 42], dtype=np.uint8)
+    img = np.broadcast_to(bg, (height, width, 3)).copy()
+    zbuf = np.full((height, width), -1e30, dtype=np.float32)
+
+    right, up, fwd = _camera_basis(np.array(view_from), np.array(up_hint))
+    key_light = 0.45 * right + 0.55 * up + 0.70 * fwd
+    key_light /= np.linalg.norm(key_light)
+    fill_light = -0.55 * right + 0.25 * up + 0.40 * fwd
+    fill_light /= np.linalg.norm(fill_light)
+
+    scale = 0.45 * min(width, height) / max(half_extent, 1e-6)
+    cx_px = 0.5 * (width - 1)
+    cy_px = 0.5 * (height - 1)
+
+    for mesh, base_rgb in meshes:
+        if len(mesh.faces) == 0:
+            continue
+        V = np.asarray(mesh.vertices, dtype=np.float32)
+        F = np.asarray(mesh.faces, dtype=np.int32)
+        N = np.asarray(mesh.face_normals, dtype=np.float32)
+
+        if cutaway_axis is not None:
+            m_mid = 0.5 * float(mesh.bounds[0][cutaway_axis] + mesh.bounds[1][cutaway_axis])
+            V, F, N = _clip_mesh_halfspace(V, F, N, cutaway_axis, m_mid)
+            if len(F) == 0:
+                continue
+
+        rel = V - center.astype(np.float32)
+        px = rel @ right.astype(np.float32) * scale + cx_px
+        py = -rel @ up.astype(np.float32) * scale + cy_px
+        pz = rel @ fwd.astype(np.float32)
+
+        ndotv = N @ fwd.astype(np.float32)
+        if cutaway_axis is None:
+            vis = ndotv > -0.02
+            if not np.any(vis):
+                continue
+            F, N, ndotv = F[vis], N[vis], ndotv[vis]
+            is_inside = np.zeros(len(F), dtype=bool)
+        else:
+            is_inside = ndotv < 0.0
+            N = np.where(is_inside[:, None], -N, N)
+
+        diff_key = np.clip(N @ key_light.astype(np.float32), 0.0, 1.0)
+        diff_fill = np.clip(N @ fill_light.astype(np.float32), 0.0, 1.0)
+        # Subtle height/depth cue along camera forward axis so recessed pockets, counterbores, and
+        # tray walls remain clearly distinguishable even on flat coplanar surfaces in Top Plan (+Z).
+        tri_fwd = pz[F].mean(axis=1)
+        f_lo, f_hi = float(tri_fwd.min()), float(tri_fwd.max())
+        depth_cue = (
+            0.84 + 0.16 * np.clip((tri_fwd - f_lo) / (f_hi - f_lo), 0.0, 1.0)
+            if (f_hi - f_lo) > 1e-3
+            else np.ones(len(F), dtype=np.float32)
+        )
+        shade = np.clip((0.24 + 0.62 * diff_key + 0.18 * diff_fill) * depth_cue, 0.0, 1.0)
+
+        rgb_arr = np.empty((len(F), 3), dtype=np.float32)
+        rgb_arr[:, 0] = base_rgb[0]
+        rgb_arr[:, 1] = base_rgb[1]
+        rgb_arr[:, 2] = base_rgb[2]
+        if cutaway_axis is not None and np.any(is_inside):
+            rgb_arr[is_inside] = np.array([0.85, 0.36, 0.34], dtype=np.float32)
+        tri_colors = np.clip(rgb_arr * shade[:, None] * 255.0, 0.0, 255.0).astype(np.uint8)
+
+        tx, ty, tz = px[F], py[F], pz[F]
+        rx0 = np.floor(tx.min(axis=1)).astype(np.int32)
+        rx1 = np.ceil(tx.max(axis=1)).astype(np.int32)
+        ry0 = np.floor(ty.min(axis=1)).astype(np.int32)
+        ry1 = np.ceil(ty.max(axis=1)).astype(np.int32)
+        on_screen = (rx1 >= 0) & (rx0 < width) & (ry1 >= 0) & (ry0 < height)
+        x0 = np.clip(rx0, 0, width - 1)
+        x1 = np.clip(rx1, 0, width - 1)
+        y0 = np.clip(ry0, 0, height - 1)
+        y1 = np.clip(ry1, 0, height - 1)
+
+        v0x, v1x, v2x = tx[:, 0], tx[:, 1], tx[:, 2]
+        v0y, v1y, v2y = ty[:, 0], ty[:, 1], ty[:, 2]
+        area = (v1x - v0x) * (v2y - v0y) - (v2x - v0x) * (v1y - v0y)
+        valid = on_screen & (np.abs(area) > 1e-4)
+        if not np.any(valid):
+            continue
+
+        bw_arr = x1 - x0 + 1
+        bh_arr = y1 - y0 + 1
+        small_mask = valid & (bw_arr <= 2) & (bh_arr <= 2)
+        if np.any(small_mask):
+            s_idx = np.nonzero(small_mask)[0]
+            cz = tz[s_idx].mean(axis=1)
+            order = np.argsort(cz)
+            s_idx = s_idx[order]
+            cz = cz[order]
+            cx_i = np.clip(np.rint(tx[s_idx].mean(axis=1)).astype(np.int32), 0, width - 1)
+            cy_i = np.clip(np.rint(ty[s_idx].mean(axis=1)).astype(np.int32), 0, height - 1)
+            cols_s = tri_colors[s_idx]
+            for ox, oy in ((0, 0), (1, 0), (0, 1)):
+                px_i = np.minimum(cx_i + ox, width - 1)
+                py_i = np.minimum(cy_i + oy, height - 1)
+                if ox == 1:
+                    m_sub = bw_arr[s_idx] > 1
+                elif oy == 1:
+                    m_sub = bh_arr[s_idx] > 1
+                else:
+                    m_sub = np.ones(len(s_idx), dtype=bool)
+                if not np.any(m_sub):
+                    continue
+                px_s, py_s, cz_s, c_s = px_i[m_sub], py_i[m_sub], cz[m_sub], cols_s[m_sub]
+                z_max_pass = zbuf.copy()
+                np.maximum.at(z_max_pass, (py_s, px_s), cz_s)
+                win = cz_s >= z_max_pass[py_s, px_s] - 1e-5
+                if np.any(win):
+                    zbuf[py_s[win], px_s[win]] = cz_s[win]
+                    img[py_s[win], px_s[win]] = c_s[win]
+
+        large_idxs = np.nonzero(valid & ~small_mask)[0]
+        for i in large_idxs:
+            ax0, ax1, ay0, ay1 = int(x0[i]), int(x1[i]), int(y0[i]), int(y1[i])
+            if ax1 < ax0 or ay1 < ay0:
+                continue
+            inv_a = 1.0 / float(area[i])
+            xs = np.arange(ax0, ax1 + 1, dtype=np.float32) + 0.5
+            ys = np.arange(ay0, ay1 + 1, dtype=np.float32) + 0.5
+            gx, gy = np.meshgrid(xs, ys)
+            w0 = ((v1x[i] - gx) * (v2y[i] - gy) - (v2x[i] - gx) * (v1y[i] - gy)) * inv_a
+            w1 = ((v2x[i] - gx) * (v0y[i] - gy) - (v0x[i] - gx) * (v2y[i] - gy)) * inv_a
+            w2 = 1.0 - w0 - w1
+            inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+            if not np.any(inside):
+                continue
+            zp = w0 * tz[i, 0] + w1 * tz[i, 1] + w2 * tz[i, 2]
+            sub_z = zbuf[ay0 : ay1 + 1, ax0 : ax1 + 1]
+            closer = inside & (zp > sub_z)
+            if np.any(closer):
+                sub_z[closer] = zp[closer]
+                img[ay0 : ay1 + 1, ax0 : ax1 + 1][closer] = tri_colors[i]
+
+    return img
+
+
+def _layout_plate(parts: list[tuple[str, trimesh.Trimesh]], gap_mm: float = 14.0) -> list[tuple[str, trimesh.Trimesh]]:
+    raw = []
+    for name, mesh in parts:
+        m = mesh.copy()
+        bb = m.bounds
+        dims = bb[1] - bb[0]
+        raw.append((name, m, float(dims[0]), float(dims[1]), bb))
+
+    if len(raw) == 1:
+        name, m, _, _, bb = raw[0]
+        m.apply_translation([-0.5 * float(bb[0][0] + bb[1][0]), -0.5 * float(bb[0][1] + bb[1][1]), -float(bb[0][2])])
+        return [(name, m)]
+
+    cols = max(1, int(math.ceil(math.sqrt(len(raw)))))
+    placed: list[tuple[str, trimesh.Trimesh]] = []
+    y_cursor = 0.0
+    idx = 0
+    while idx < len(raw):
+        row = raw[idx : idx + cols]
+        row_h = max(r[3] for r in row)
+        x_cursor = 0.0
+        for name, m, dx, dy, bb in row:
+            m.apply_translation(
+                [x_cursor - float(bb[0][0]), y_cursor - float(bb[0][1]) + 0.5 * (row_h - dy), -float(bb[0][2])]
+            )
+            placed.append((name, m))
+            x_cursor += dx + gap_mm
+        y_cursor += row_h + gap_mm
+        idx += cols
+
+    all_b = np.vstack([m.bounds for _, m in placed])
+    cx = 0.5 * float(all_b[:, 0].min() + all_b[:, 0].max())
+    cy = 0.5 * float(all_b[:, 1].min() + all_b[:, 1].max())
+    for _, m in placed:
+        m.apply_translation([-cx, -cy, 0.0])
+    return placed
+
+
+def _build_assembled(
+    root: Path,
+    instances: tuple[Instance, ...],
+    color_map: dict[str, tuple[float, float, float]],
+    explode_factor: float = 0.0,
+) -> tuple[list[tuple[trimesh.Trimesh, tuple[float, float, float]]], np.ndarray, float] | None:
+    if len(instances) < 2:
+        return None
+    meshes: list[tuple[trimesh.Trimesh, tuple[float, float, float]]] = []
+    for idx, inst in enumerate(instances):
+        p = root / inst.file
+        if not p.is_file():
+            continue
+        m = load_mesh_strict(p).copy()
+        rx, ry, rz = (math.radians(a) for a in inst.rotate_deg)
+        m.apply_transform(trimesh.transformations.euler_matrix(rx, ry, rz, "sxyz"))
+        m.apply_translation(inst.translate_mm)
+        meshes.append((m, color_map.get(inst.file, PALETTE[idx % len(PALETTE)])))
+    if len(meshes) < 2:
+        return None
+
+    all_b = np.vstack([m.bounds for m, _ in meshes])
+    asm_center = 0.5 * (all_b.min(axis=0) + all_b.max(axis=0))
+    span = float(np.max(all_b.max(axis=0) - all_b.min(axis=0)))
+
+    if explode_factor > 0.0:
+        exploded: list[tuple[trimesh.Trimesh, tuple[float, float, float]]] = []
+        for idx, (m, col) in enumerate(meshes):
+            mc = m.copy()
+            vec = mc.centroid - asm_center
+            norm = float(np.linalg.norm(vec))
+            if norm < 1.0:
+                vec = np.array([0.0, 0.0, 1.0 if idx % 2 else -1.0])
+            else:
+                vec = vec / norm
+            # Bias slightly upward on Z so lids lift cleanly off boxes
+            vec = vec + np.array([0.0, 0.0, 0.35 if idx > 0 else -0.15])
+            mc.apply_translation(vec * (span * explode_factor))
+            exploded.append((mc, col))
+        meshes = exploded
+
+    all_b2 = np.vstack([m.bounds for m, _ in meshes])
+    bmin, bmax = all_b2.min(axis=0), all_b2.max(axis=0)
+    center = 0.5 * (bmin + bmax)
+    half_extent = max(0.5 * float(np.linalg.norm(bmax - bmin)) * 1.05, 5.0)
+    return meshes, center, half_extent
+
+
+def _render_gcode(gcode_path: Path, out: Path, *, blind: bool = False) -> Path:
+    """Render a 4-panel orthographic toolpath sheet (model in blue, supports in amber, full G2/G3 arcs)."""
+    analysis = parse_gcode(gcode_path)
+    segs = analysis.segments
+    if not segs:
+        raise ValueError(f"{gcode_path}: no extruding segments to render")
+
+    bmin = np.array(analysis.bbox_min, dtype=np.float64)
+    bmax = np.array(analysis.bbox_max, dtype=np.float64)
+    center = 0.5 * (bmin + bmax)
+    half_extent = max(0.5 * float(np.linalg.norm(bmax - bmin)) * 1.05, 5.0)
+
+    views = [
+        ("Iso Front (+Y 3/4)", (0.65, 1.0, 0.58), (0.0, 0.0, 1.0)),
+        ("Iso Rear (-Y 3/4)", (-0.65, -1.0, 0.58), (0.0, 0.0, 1.0)),
+        ("Front Elevation", (0.0, 1.0, 0.06), (0.0, 0.0, 1.0)),
+        ("Top Plan (+Z)", (0.0, -0.01, 1.0), (0.0, 1.0, 0.0)),
+    ]
+    pw, ph = 360, 360
+    pad, header_h, label_h = 14, 44, 22
+    canvas = Image.new("RGB", (pad + 2 * (pw + pad), header_h + pad + 2 * (ph + label_h + pad)), (11, 15, 23))
+    draw = ImageDraw.Draw(canvas)
+    ex = analysis.extents_mm
+    wt = f"{analysis.filament_g:.1f} g" if analysis.filament_g is not None else "? g"
+    title = "Blind G-code Toolpath" if blind else gcode_path.name
+    draw.text(
+        (pad, 14),
+        f"{title}  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {analysis.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support",
+        fill=(226, 232, 240),
+    )
+
+    # Subsample evenly if huge so rendering stays snappy
+    stride = max(1, len(segs) // 60_000)
+    sampled = segs[::stride]
+    p0 = np.array([[s.x0, s.y0, s.z] for s in sampled], dtype=np.float64) - center
+    p1 = np.array([[s.x1, s.y1, s.z] for s in sampled], dtype=np.float64) - center
+    feats = [s.feature for s in sampled]
+
+    for idx, (label, vfrom, uph) in enumerate(views):
+        r_idx, c_idx = idx // 2, idx % 2
+        x0 = pad + c_idx * (pw + pad)
+        y0 = header_h + pad + r_idx * (ph + label_h + pad)
+        draw.text((x0 + 4, y0 + 2), label, fill=(148, 163, 184))
+
+        right, up, fwd = _camera_basis(np.array(vfrom), np.array(uph))
+        scale = 0.44 * min(pw, ph) / half_extent
+        cx_px, cy_px = 0.5 * (pw - 1), 0.5 * (ph - 1)
+
+        sx0 = p0 @ right * scale + cx_px
+        sy0 = -p0 @ up * scale + cy_px
+        sx1 = p1 @ right * scale + cx_px
+        sy1 = -p1 @ up * scale + cy_px
+        depth = 0.5 * ((p0 @ fwd) + (p1 @ fwd))
+        order = np.argsort(depth)  # painter's order back-to-front
+
+        panel = Image.new("RGB", (pw, ph), (15, 23, 42))
+        pdraw = ImageDraw.Draw(panel)
+        for k in order:
+            feat = feats[k]
+            if feat == "support":
+                col = (242, 162, 46)
+            elif feat == "brim":
+                col = (100, 116, 139)
+            else:
+                col = (68, 188, 242)
+            pdraw.line([(float(sx0[k]), float(sy0[k])), (float(sx1[k]), float(sy1[k]))], fill=col, width=1)
+        canvas.paste(panel, (x0, y0 + label_h))
+        draw.rectangle([x0, y0 + label_h, x0 + pw - 1, y0 + label_h + ph - 1], outline=(30, 41, 59))
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(str(out))
+    return out
+
+
+def render(root: str | Path, out: str | Path, *, blind: bool = False, explode: bool = False) -> Path:
+    """Render an 8-view Z-buffered PNG contact sheet (or 4-view toolpath preview for G-code)."""
+    src = Path(root)
+    out_p = Path(out)
+    if src.is_file() and is_gcode_path(src):
+        return _render_gcode(src, out_p, blind=blind)
+
+    sub = load_submission(src, require_manifest=False)
+    parts_loaded = [(p.file, load_mesh_strict(sub.root / p.file)) for p in sub.parts if (sub.root / p.file).exists()]
+    if not parts_loaded:
+        raise ValueError(f"{root}: no mesh files to render")
+
+    color_map = {name: PALETTE[i % len(PALETTE)] for i, (name, _) in enumerate(parts_loaded)}
+    placed = _layout_plate(parts_loaded)
+    colored = [(m, color_map[name]) for name, m in placed]
+
+    all_b = np.vstack([m.bounds for _, m in placed])
+    bmin, bmax = all_b.min(axis=0), all_b.max(axis=0)
+    center = 0.5 * (bmin + bmax)
+    dims = bmax - bmin
+    half_extent = max(0.5 * float(np.linalg.norm(dims)) * 1.05, 5.0)
+
+    asm_pack = _build_assembled(sub.root, sub.instances, color_map, explode_factor=0.0)
+    exp_pack = _build_assembled(sub.root, sub.instances, color_map, explode_factor=0.30) if asm_pack else None
+
+    # Tuple: (label, view_from, up_hint, cutaway_axis, mode: "plate"|"asm"|"explode")
+    if asm_pack is not None:
+        panel3 = (
+            ("Exploded Iso Rear", (-0.65, -1.0, 0.58), (0.0, 0.0, 1.0), None, "explode")
+            if explode
+            else ("Assembled Iso", (0.65, 1.0, 0.55), (0.0, 0.0, 1.0), None, "asm")
+        )
+        views = [
+            ("Print Plate Iso (Parts Open)", (0.65, 1.0, 0.62), (0.0, 0.0, 1.0), None, "plate"),
+            ("Print Plate Top (+Z)", (0.0, -0.01, 1.0), (0.0, 1.0, 0.0), None, "plate"),
+            panel3,
+            ("Exploded Assembled Iso", (0.65, 1.0, 0.58), (0.0, 0.0, 1.0), None, "explode"),
+            ("Assembled Side (+X)", (1.0, 0.08, 0.08), (0.0, 0.0, 1.0), None, "asm"),
+            ("Bottom Bed Face (-Z)", (0.0, 0.01, -1.0), (0.0, 1.0, 0.0), None, "plate"),
+            ("Local Mid-X Cutaway", (1.0, 0.45, 0.42), (0.0, 0.0, 1.0), 0, "plate"),
+            ("Local Mid-Y Cutaway", (0.45, 1.0, 0.42), (0.0, 0.0, 1.0), 1, "plate"),
+        ]
+    else:
+        views = [
+            ("Iso Front (+Y 3/4)", (0.65, 1.0, 0.62), (0.0, 0.0, 1.0), None, "plate"),
+            ("Iso Rear (-Y 3/4)", (-0.65, -1.0, 0.62), (0.0, 0.0, 1.0), None, "plate"),
+            ("Front Elevation (+Y)", (0.0, 1.0, 0.06), (0.0, 0.0, 1.0), None, "plate"),
+            ("Right Side (+X)", (1.0, 0.0, 0.06), (0.0, 0.0, 1.0), None, "plate"),
+            ("Top Plan (+Z)", (0.0, -0.01, 1.0), (0.0, 1.0, 0.0), None, "plate"),
+            ("Bottom Bed Face (-Z)", (0.0, 0.01, -1.0), (0.0, 1.0, 0.0), None, "plate"),
+            ("Local Mid-X Cutaway", (1.0, 0.45, 0.42), (0.0, 0.0, 1.0), 0, "plate"),
+            ("Local Mid-Y Cutaway", (0.45, 1.0, 0.42), (0.0, 0.0, 1.0), 1, "plate"),
+        ]
+
+    pw, ph = 320, 320
+    pad, header_h, label_h = 14, 44, 22
+    cols, rows = 4, 2
+    canvas = Image.new(
+        "RGB",
+        (pad + cols * (pw + pad), header_h + pad + rows * (ph + label_h + pad)),
+        (11, 15, 23),
+    )
+    draw = ImageDraw.Draw(canvas)
+
+    pcs_label = f"{sub.pieces} printed pc(s) ({len(placed)} mesh(es))"
+    asm_tag = "  |  +Assembled & Exploded Views" if asm_pack is not None else ""
+    if blind:
+        header = f"Blind Visual Audit  |  Plate BBox: {dims[0]:.1f} x {dims[1]:.1f} x {dims[2]:.1f} mm  |  {pcs_label}{asm_tag}"
+    else:
+        t_head = ", ".join(name for name, _ in placed[:4])
+        header = f"{t_head}  |  BBox: {dims[0]:.1f} x {dims[1]:.1f} x {dims[2]:.1f} mm  |  {pcs_label}{asm_tag}"
+    draw.text((pad, 14), header, fill=(226, 232, 240))
+
+    for i, (label, vfrom, uph, cut_ax, mode) in enumerate(views):
+        r_idx, c_idx = i // cols, i % cols
+        x0 = pad + c_idx * (pw + pad)
+        y0 = header_h + pad + r_idx * (ph + label_h + pad)
+        draw.text((x0 + 4, y0 + 2), label, fill=(148, 163, 184))
+        if mode == "asm" and asm_pack is not None:
+            p_meshes, p_center, p_half = asm_pack
+        elif mode == "explode" and exp_pack is not None:
+            p_meshes, p_center, p_half = exp_pack
+        else:
+            p_meshes, p_center, p_half = colored, center, half_extent
+        arr = _rasterize_panel(
+            p_meshes,
+            view_from=vfrom,
+            up_hint=uph,
+            center=p_center,
+            half_extent=p_half,
+            width=pw,
+            height=ph,
+            cutaway_axis=cut_ax,
+        )
+        canvas.paste(Image.fromarray(arr, mode="RGB"), (x0, y0 + label_h))
+        draw.rectangle([x0, y0 + label_h, x0 + pw - 1, y0 + label_h + ph - 1], outline=(30, 41, 59))
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(str(out_p))
+    return out_p

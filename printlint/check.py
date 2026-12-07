@@ -1,0 +1,280 @@
+"""Run all rules and probes on a submission, mesh file, or G-code; produce a report and 0-10 score."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any
+
+from .gcode import check_gcode, parse_gcode
+from .geometry import analyze_overhangs, find_floating_islands, min_footprint_rect, trimesh_to_manifold
+from .probes import rebuild, run_probes
+from .profiles import PrintProfile, resolve_profile
+from .rules import Context, Finding, estimate_mass_g, load_meshes, run_rules
+from .slicer import find_slicer, slice_stl
+from .spec import Brief, SpecError, is_gcode_path, load_submission
+
+
+@dataclass
+class Report:
+    findings: list[Finding]
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def errors(self) -> list[Finding]:
+        return [f for f in self.findings if f.severity == "error"]
+
+    @property
+    def warnings(self) -> list[Finding]:
+        return [f for f in self.findings if f.severity == "warning"]
+
+    @property
+    def by_check(self) -> dict[str, bool]:
+        """An error-level check passes only if every one of its error findings passes."""
+        out: dict[str, bool] = {}
+        for f in self.errors:
+            out[f.rule] = out.get(f.rule, True) and f.ok
+        return out
+
+    @property
+    def passed(self) -> bool:
+        return all(self.by_check.values())
+
+    @property
+    def passed_strict(self) -> bool:
+        return self.passed and all(w.ok for w in self.warnings)
+
+    @property
+    def score(self) -> float:
+        """10 x fraction of error-level checks passed. Checks, not findings, so multi-part designs can't dilute failures."""
+        checks = self.by_check
+        return round(10.0 * sum(checks.values()) / len(checks), 2) if checks else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "score": self.score,
+            "checks": self.by_check,
+            "warnings": sum(1 for w in self.warnings if not w.ok),
+            "metrics": self.metrics,
+            "findings": [asdict(f) for f in self.findings],
+        }
+
+
+def _resolve_effective_profile(
+    brief: Brief | None,
+    *,
+    printer: str | None = None,
+    material: str | None = None,
+    nozzle_mm: float | None = None,
+    layer_height_mm: float | None = None,
+    bed_mm: tuple[float, float, float] | None = None,
+    profile_file: str | Path | None = None,
+) -> PrintProfile:
+    """Resolve the active PrintProfile, merging brief defaults, profile TOML, and explicit CLI overrides."""
+    base_printer = printer if printer is not None else (brief.printer if brief is not None else (None if profile_file else "p1s"))
+    base_material = material if material is not None else (brief.material if brief is not None else (None if profile_file else "pla"))
+    eff_nozzle = nozzle_mm if nozzle_mm is not None else (brief.nozzle_mm if brief is not None else None)
+    eff_layer = layer_height_mm if layer_height_mm is not None else (brief.layer_height_mm if brief is not None else None)
+    eff_bed = bed_mm if bed_mm is not None else (brief.bed_mm_override if brief is not None else None)
+
+    return resolve_profile(
+        printer=base_printer,
+        material=base_material,
+        nozzle_mm=eff_nozzle,
+        layer_height_mm=eff_layer,
+        wall_loops=(brief.wall_loops if brief is not None else 4),
+        infill=(brief.infill if brief is not None else None),
+        bed_mm=eff_bed,
+        bed_margin_mm=(brief.bed_margin_mm if brief is not None else None),
+        max_overhang_deg=(brief.max_overhang_deg if brief is not None else None),
+        max_bridge_mm=(brief.max_bridge_mm if brief is not None else None),
+        min_wall_mm=(brief.min_wall_mm if brief is not None else None),
+        min_clearance_mm=(brief.min_clearance_mm if brief is not None else None),
+        profile_file=profile_file,
+    )
+
+
+def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
+    prof = ctx.profile
+    parts_meta: list[dict[str, Any]] = []
+    qty_map = {p.file: p.quantity for p in ctx.sub.parts}
+    tot_mass = 0.0
+    for f, m in ctx.meshes.items():
+        qty = qty_map.get(f, 1)
+        vol = abs(float(m.volume))
+        area = float(m.area)
+        mass_one = estimate_mass_g(m, prof.density, wall_mm=prof.wall_mm, infill=prof.effective_infill)
+        tot_mass += mass_one * qty
+        zmin = float(m.bounds[0][2])
+        down = (m.face_normals[:, 2] < -0.99) & (m.triangles[:, :, 2].max(axis=1) < zmin + 0.15)
+        contact = float(m.area_faces[down].sum())
+        fp_area, _, _ = min_footprint_rect(m)
+        _, man_ok, _ = trimesh_to_manifold(m)
+        parts_meta.append(
+            {
+                "file": f,
+                "quantity": qty,
+                "extents_mm": [round(float(x), 2) for x in m.extents],
+                "z_min_mm": round(zmin, 3),
+                "volume_mm3": round(vol, 1),
+                "surface_area_mm2": round(area, 1),
+                "est_mass_g": round(mass_one, 1),
+                "bed_contact_mm2": round(contact, 1),
+                "bed_contact_ratio": round(contact / max(fp_area, 1e-6), 3),
+                "triangles": int(len(m.faces)),
+                "watertight": bool(m.is_watertight),
+                "manifold": man_ok,
+            }
+        )
+    return {
+        "profile": prof.to_dict(),
+        "pieces": ctx.sub.pieces,
+        "fasteners": ctx.sub.fasteners,
+        "hardware_items": ctx.sub.hardware_items,
+        "est_total_mass_g": round(ctx.slicer_mass_g if ctx.slicer_mass_g is not None else tot_mass, 1),
+        "mass_source": f"slicer:{ctx.slicer_engine}" if ctx.slicer_engine else "heuristic",
+        "parts": parts_meta,
+    }
+
+
+def check(
+    root: str | Path,
+    brief: Brief | None = None,
+    do_rebuild: bool = False,
+    *,
+    printer: str | None = None,
+    material: str | None = None,
+    nozzle_mm: float | None = None,
+    layer_height_mm: float | None = None,
+    bed_mm: tuple[float, float, float] | None = None,
+    slicer: str = "off",
+    profile_file: str | Path | None = None,
+    supports: bool = False,
+) -> Report:
+    """Check a submission directory, single mesh file (.stl/.3mf/.obj), or sliced G-code (.gcode/.gcode.3mf)."""
+    target = Path(root)
+    prof = _resolve_effective_profile(
+        brief,
+        printer=printer,
+        material=material,
+        nozzle_mm=nozzle_mm,
+        layer_height_mm=layer_height_mm,
+        bed_mm=bed_mm,
+        profile_file=profile_file,
+    )
+
+    # Direct G-code readback path
+    if target.is_file() and is_gcode_path(target):
+        try:
+            findings, analysis = check_gcode(
+                target, prof, max_mass_g=(brief.mass_limit_g if brief is not None else None)
+            )
+        except Exception as e:
+            return Report([Finding("G000", False, str(e), target.name, tier=1)])
+        return Report(findings, metrics={"profile": prof.to_dict(), "gcode": analysis.to_metrics()})
+
+    if brief is None:
+        eff_brief = Brief.default(
+            printer=printer or "p1s",
+            material=material or "pla",
+            nozzle_mm=prof.nozzle_mm,
+            layer_height_mm=prof.layer_height_mm,
+            bed_mm=prof.bed_mm,
+            bed_margin_mm=prof.bed_margin_mm,
+            min_wall_mm=prof.min_wall_mm,
+            max_overhang_deg=prof.max_overhang_deg,
+            max_bridge_mm=prof.max_bridge_mm,
+            supports=supports,
+        )
+    else:
+        eff_brief = replace(brief, supports=bool(brief.supports or supports))
+
+    # Require submission.json when checking a directory against an explicit task brief;
+    # allow zero-manifest auto-discovery for single mesh files or zero-brief ad-hoc checks.
+    require_manifest = (brief is not None) and target.is_dir()
+    try:
+        sub = load_submission(target, require_manifest=require_manifest)
+    except (SpecError, ValueError) as e:
+        return Report([Finding("M000", False, str(e), tier=1)])
+
+    meshes, load_errors = load_meshes(sub)
+    ctx = Context(brief=eff_brief, sub=sub, meshes=meshes, load_errors=load_errors, _profile=prof)
+
+    # Optional Tier-2 real slicer integration
+    if slicer != "off" and meshes:
+        found = find_slicer(slicer)
+        if found is None and slicer != "auto":
+            return Report([Finding("S000", False, f"requested slicer '{slicer}' is not installed", tier=2)])
+        if found is not None:
+            tot_sliced_g = 0.0
+            sliced_ok = True
+            for p in sub.parts:
+                stl_p = sub.root / p.file
+                if not stl_p.exists():
+                    sliced_ok = False
+                    break
+                res = slice_stl(stl_p, ctx.profile, preferred=slicer)
+                if res is None or res.analysis.filament_g is None:
+                    sliced_ok = False
+                    break
+                tot_sliced_g += res.analysis.filament_g * p.quantity
+            if sliced_ok:
+                ctx.slicer_mass_g = round(tot_sliced_g, 2)
+                ctx.slicer_engine = found[0]
+            elif slicer != "auto":
+                return Report([Finding("S000", False, f"requested slicer '{slicer}' failed to slice submission", tier=2)])
+
+    findings = run_rules(ctx)
+    if ctx.meshes:
+        findings += run_probes(ctx)
+    if do_rebuild:
+        findings.append(rebuild(ctx))
+    return Report(findings, metrics=_collect_mesh_metrics(ctx))
+
+
+def inspect_target(
+    root: str | Path,
+    *,
+    printer: str | None = None,
+    material: str | None = None,
+    nozzle_mm: float | None = None,
+    layer_height_mm: float | None = None,
+    bed_mm: tuple[float, float, float] | None = None,
+    profile_file: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return structured geometric or G-code measurements for any mesh, directory, or G-code."""
+    target = Path(root)
+    prof = resolve_profile(
+        printer=printer if printer is not None else (None if profile_file else "p1s"),
+        material=material if material is not None else (None if profile_file else "pla"),
+        nozzle_mm=nozzle_mm,
+        layer_height_mm=layer_height_mm,
+        bed_mm=bed_mm,
+        profile_file=profile_file,
+    )
+    if target.is_file() and is_gcode_path(target):
+        return {"kind": "gcode", "profile": prof.to_dict(), "gcode": parse_gcode(target).to_metrics()}
+
+    sub = load_submission(target, require_manifest=False)
+    meshes, load_errors = load_meshes(sub)
+    brief = Brief.default(printer=printer or "p1s", material=material or "pla")
+    ctx = Context(brief=brief, sub=sub, meshes=meshes, load_errors=load_errors, _profile=prof)
+    metrics = _collect_mesh_metrics(ctx)
+    for part_m in metrics["parts"]:
+        m = meshes.get(part_m["file"])
+        if m is not None:
+            oh = analyze_overhangs(
+                m,
+                overhang_deg=prof.max_overhang_deg,
+                first_layers_mm=prof.first_layers_mm,
+                max_bridge_mm=prof.max_bridge_mm,
+            )
+            islands = find_floating_islands(m, first_layers_mm=prof.first_layers_mm)
+            part_m["unsupported_overhang_mm2"] = oh.unsupported_area_mm2
+            part_m["bridged_area_mm2"] = oh.bridged_area_mm2
+            part_m["floating_islands"] = len(islands)
+    metrics["kind"] = "mesh"
+    if load_errors:
+        metrics["load_errors"] = load_errors
+    return metrics
