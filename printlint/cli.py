@@ -99,6 +99,17 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--profile", default=None, help="custom TOML printer/material profile file")
     c.add_argument("--slicer", default="off", choices=["off", "auto", "prusa", "orca", "bambu"], help="optional Tier-2 slicer backend")
     c.add_argument("--supports", action="store_true", help="model is intentionally printed with supports (downgrade overhang/island errors to warnings)")
+    c.add_argument(
+        "--mode",
+        default=None,
+        choices=["cad", "advisory"],
+        help="check mode: 'cad' (strict default) or 'advisory' (downgrade P005/P006/P007 to warnings)",
+    )
+    c.add_argument(
+        "--advisory",
+        action="store_true",
+        help="shorthand for --mode advisory (decorative/supported models)",
+    )
     c.add_argument("--strict", action="store_true", help="treat warnings as failures (exit non-zero)")
     c.add_argument("--json", action="store_true", help="emit structured JSON report")
 
@@ -196,6 +207,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"brief error: {e}", file=sys.stderr)
             return 2
 
+    if a.advisory and a.mode == "cad":
+        print("config error: cannot combine --advisory with --mode cad", file=sys.stderr)
+        return 2
+    eff_mode = "advisory" if a.advisory else a.mode
+
     try:
         rep = check(
             a.target,
@@ -209,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
             slicer=a.slicer,
             profile_file=a.profile,
             supports=a.supports,
+            mode=eff_mode,
         )
     except (SpecError, ValueError, OSError) as e:
         print(f"config error: {e}", file=sys.stderr)

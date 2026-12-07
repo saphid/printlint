@@ -8,6 +8,7 @@ from typing import Any
 
 from .gcode import check_gcode, parse_gcode
 from .geometry import (
+    aabb_distance,
     analyze_overhangs,
     count_degenerate_faces,
     find_floating_islands,
@@ -16,9 +17,9 @@ from .geometry import (
 )
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
-from .rules import Context, Finding, estimate_mass_g, load_meshes, run_rules
+from .rules import Context, Finding, _eval_targets, estimate_mass_g, load_scene_meshes, run_rules
 from .slicer import find_slicer, slice_stl
-from .spec import Brief, SpecError, is_gcode_path, load_brief, load_submission
+from .spec import MODES, Brief, SpecError, is_gcode_path, load_brief, load_submission
 
 
 @dataclass
@@ -116,11 +117,37 @@ def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
         down = (m.face_normals[:, 2] < -0.99) & (m.triangles[:, :, 2].max(axis=1) < zmin + 0.15)
         contact = float(m.area_faces[down].sum())
         fp_area, _, _ = min_footprint_rect(m)
-        _, man_ok, _ = trimesh_to_manifold(m)
+        objs = ctx.scene_objects.get(f)
+        obj_names = [name for name, _ in objs] if objs else [Path(f).stem]
+        if objs and len(objs) > 1:
+            wt_ok = all(bool(om.is_watertight) for _, om in objs)
+            man_ok = True
+            mans_list = []
+            for _, om in objs:
+                man_i, ok_i, _ = trimesh_to_manifold(om)
+                if not ok_i or man_i is None:
+                    man_ok = False
+                else:
+                    mans_list.append((om, man_i))
+            if man_ok:
+                for idx_a in range(len(mans_list)):
+                    for idx_b in range(idx_a + 1, len(mans_list)):
+                        if aabb_distance(mans_list[idx_a][0], mans_list[idx_b][0]) <= 1e-5:
+                            ix = mans_list[idx_a][1] ^ mans_list[idx_b][1]
+                            if not ix.is_empty() and float(ix.volume()) > 0.1:
+                                man_ok = False
+                                break
+                    if not man_ok:
+                        break
+        else:
+            wt_ok = bool(m.is_watertight)
+            _, man_ok, _ = trimesh_to_manifold(m)
         parts_meta.append(
             {
                 "file": f,
                 "quantity": qty,
+                "object_count": len(obj_names),
+                "objects": obj_names,
                 "extents_mm": [round(float(x), 2) for x in m.extents],
                 "z_min_mm": round(zmin, 3),
                 "volume_mm3": round(vol, 1),
@@ -130,13 +157,21 @@ def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
                 "bed_contact_ratio": round(contact / max(fp_area, 1e-6), 3),
                 "triangles": int(len(m.faces)),
                 "degenerate_faces": count_degenerate_faces(m),
-                "watertight": bool(m.is_watertight),
+                "watertight": wt_ok,
                 "manifold": man_ok,
             }
         )
+    all_objects = (
+        parts_meta[0]["objects"]
+        if len(parts_meta) == 1
+        else [f"{p['file']}::{n}" for p in parts_meta for n in p["objects"]]
+    )
     return {
         "profile": prof.to_dict(),
+        "mode": ctx.brief.mode,
         "pieces": ctx.sub.pieces,
+        "object_count": sum(p["object_count"] for p in parts_meta),
+        "objects": all_objects,
         "fasteners": ctx.sub.fasteners,
         "hardware_items": ctx.sub.hardware_items,
         "est_total_mass_g": round(ctx.slicer_mass_g if ctx.slicer_mass_g is not None else tot_mass, 1),
@@ -158,11 +193,15 @@ def check(
     slicer: str = "off",
     profile_file: str | Path | None = None,
     supports: bool = False,
+    mode: str | None = None,
 ) -> Report:
     """Check a submission directory, single mesh file (.stl/.3mf/.obj), or sliced G-code (.gcode/.gcode.3mf)."""
     target = Path(root)
     if isinstance(brief, (str, Path)):
         brief = load_brief(brief)
+    eff_mode = str(mode if mode is not None else (brief.mode if brief is not None else "cad")).lower()
+    if eff_mode not in MODES:
+        raise SpecError(f"mode must be one of {MODES} (got {eff_mode!r})")
     prof = _resolve_effective_profile(
         brief,
         printer=printer,
@@ -181,7 +220,7 @@ def check(
             )
         except Exception as e:
             return Report([Finding("G000", False, str(e), target.name, tier=1)])
-        return Report(findings, metrics={"profile": prof.to_dict(), "gcode": analysis.to_metrics()})
+        return Report(findings, metrics={"profile": prof.to_dict(), "mode": eff_mode, "gcode": analysis.to_metrics()})
 
     if brief is None:
         eff_brief = Brief.default(
@@ -195,9 +234,10 @@ def check(
             max_overhang_deg=prof.max_overhang_deg,
             max_bridge_mm=prof.max_bridge_mm,
             supports=supports,
+            mode=eff_mode,
         )
     else:
-        eff_brief = replace(brief, supports=bool(brief.supports or supports))
+        eff_brief = replace(brief, supports=bool(brief.supports or supports), mode=eff_mode)
 
     # Require submission.json when checking a directory against an explicit task brief;
     # allow zero-manifest auto-discovery for single mesh files or zero-brief ad-hoc checks.
@@ -207,8 +247,15 @@ def check(
     except (SpecError, ValueError) as e:
         return Report([Finding("M000", False, str(e), tier=1)])
 
-    meshes, load_errors = load_meshes(sub)
-    ctx = Context(brief=eff_brief, sub=sub, meshes=meshes, load_errors=load_errors, _profile=prof)
+    meshes, scene_objects, load_errors = load_scene_meshes(sub)
+    ctx = Context(
+        brief=eff_brief,
+        sub=sub,
+        meshes=meshes,
+        load_errors=load_errors,
+        _profile=prof,
+        scene_objects=scene_objects,
+    )
 
     # Optional Tier-2 real slicer integration
     if slicer != "off" and meshes:
@@ -266,23 +313,37 @@ def inspect_target(
         return {"kind": "gcode", "profile": prof.to_dict(), "gcode": parse_gcode(target).to_metrics()}
 
     sub = load_submission(target, require_manifest=False)
-    meshes, load_errors = load_meshes(sub)
+    meshes, scene_objects, load_errors = load_scene_meshes(sub)
     brief = Brief.default(printer=printer or "p1s", material=material or "pla")
-    ctx = Context(brief=brief, sub=sub, meshes=meshes, load_errors=load_errors, _profile=prof)
+    ctx = Context(
+        brief=brief,
+        sub=sub,
+        meshes=meshes,
+        load_errors=load_errors,
+        _profile=prof,
+        scene_objects=scene_objects,
+    )
     metrics = _collect_mesh_metrics(ctx)
     for part_m in metrics["parts"]:
-        m = meshes.get(part_m["file"])
-        if m is not None:
-            oh = analyze_overhangs(
-                m,
-                overhang_deg=prof.max_overhang_deg,
-                first_layers_mm=prof.first_layers_mm,
-                max_bridge_mm=prof.max_bridge_mm,
-            )
-            islands = find_floating_islands(m, first_layers_mm=prof.first_layers_mm)
-            part_m["unsupported_overhang_mm2"] = oh.unsupported_area_mm2
-            part_m["bridged_area_mm2"] = oh.bridged_area_mm2
-            part_m["floating_islands"] = len(islands)
+        f_key = part_m["file"]
+        if f_key in meshes:
+            unsup_tot = 0.0
+            bridge_tot = 0.0
+            isl_tot = 0
+            for _, tm in _eval_targets(ctx, f_key):
+                oh = analyze_overhangs(
+                    tm,
+                    overhang_deg=prof.max_overhang_deg,
+                    first_layers_mm=prof.first_layers_mm,
+                    max_bridge_mm=prof.max_bridge_mm,
+                )
+                islands = find_floating_islands(tm, first_layers_mm=prof.first_layers_mm)
+                unsup_tot += oh.unsupported_area_mm2
+                bridge_tot += oh.bridged_area_mm2
+                isl_tot += len(islands)
+            part_m["unsupported_overhang_mm2"] = round(unsup_tot, 2)
+            part_m["bridged_area_mm2"] = round(bridge_tot, 2)
+            part_m["floating_islands"] = isl_tot
     metrics["kind"] = "mesh"
     if load_errors:
         metrics["load_errors"] = load_errors

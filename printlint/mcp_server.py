@@ -43,6 +43,13 @@ TOOLS: list[dict[str, Any]] = [
                 "profile": {"type": "string", "description": "Optional custom TOML profile path"},
                 "slicer": {"type": "string", "enum": ["off", "auto", "prusa", "orca", "bambu"], "default": "off"},
                 "supports": {"type": "boolean", "default": False, "description": "Downgrade overhang/island errors to warnings"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["cad", "advisory"],
+                    "default": "cad",
+                    "description": "Check mode: 'cad' (strict default) or 'advisory' (downgrade P005/P006/P007 to warnings)",
+                },
+                "advisory": {"type": "boolean", "default": False, "description": "Shorthand for mode='advisory'"},
                 "strict": {"type": "boolean", "default": False, "description": "Treat warnings as failures"},
             },
             "required": ["target"],
@@ -142,6 +149,11 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "printlint_check":
         bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
         brief = load_brief(args["brief"]) if args.get("brief") else None
+        req_mode = args.get("mode")
+        if args.get("advisory"):
+            if req_mode is not None and str(req_mode).lower() == "cad":
+                raise ValueError("cannot combine advisory=True with mode='cad'")
+            req_mode = "advisory"
         rep = check(
             args["target"],
             brief,
@@ -154,6 +166,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             slicer=str(args.get("slicer", "off")),
             profile_file=args.get("profile"),
             supports=bool(args.get("supports", False)),
+            mode=str(req_mode) if req_mode is not None else None,
         )
         data = rep.to_dict()
         if args.get("strict"):

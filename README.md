@@ -26,6 +26,7 @@ Publishing a tagged GitHub Release triggers [`.github/workflows/publish.yml`](.g
 # 1. Zero-brief universal printability check on any STL/3MF or directory
 printlint check part.stl
 printlint check part.stl --printer a1mini --material pla_silk --nozzle 0.4
+printlint check decorative_model.3mf --advisory   # or --mode advisory (P005/P006/P007 -> warnings)
 
 # 2. Check a CAD submission against a typed task brief + clean rebuild verification
 printlint check ./my_mount --brief examples/briefs/vesa_adapter_plate.toml --rebuild
@@ -67,10 +68,10 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `P001` | T1 | universal | Closed, consistently wound topological 2-manifold solid with positive volume (`manifold3d`); reports degenerate zero-area triangles |
 | `P002` | T1 | universal | Fits usable printer bed volume at **any XY yaw** (diagonal placement supported) |
 | `P003` | T1/T3 | universal | Seated flat on `Z = 0` with adequate bed contact; warns when slender footprint needs a brim and flags tilted nearby base faces |
-| `P004` | T1 | universal | Connected body count equals declared `bodies` (default 1; `>1` for print-in-place) with zero floating bodies |
-| `P005` | T2 | profile | Unsupported overhangs & cantilevers past profile angle (true two-sided bridges `<= max_bridge_mm` exempt; downgraded to warning with `--supports`) |
-| `P006` | T2 | profile | Corner-filtered opposing-wall thickness meets `min_wall_mm`, reporting exact `[x, y, z]` of thinnest region |
-| `P007` | T1 | universal | Zero mid-air local Z-minima (layer-by-layer slice connectivity proof; warning with `--supports`) |
+| `P004` | T1 | universal | Connected body count equals declared `bodies` (default 1; `>1` for print-in-place) with zero floating bodies; multi-object `.3mf` scenes preserve per-object structure |
+| `P005` | T2 | profile | Unsupported overhangs & cantilevers past profile angle (true two-sided bridges `<= max_bridge_mm` exempt; warning with `--supports` or `--advisory`) |
+| `P006` | T2 | profile | Corner-filtered opposing-wall thickness meets `min_wall_mm`, reporting exact `[x, y, z]` of thinnest region (warning with `--advisory`) |
+| `P007` | T1 | universal | Zero mid-air local Z-minima (layer-by-layer slice connectivity proof; warning with `--supports` or `--advisory`) |
 | `P008` | T3 | universal | Advisory for narrow Z-loaded necks (`< 15 mm²`) and slender cantilevered clips/fingers prone to flexing or layer delamination |
 | `S001` | T1 | brief | Printed piece count `<= max_pieces` |
 | `S002` | T2 | brief | Printed mass (real slicer mass with `--slicer`, else shell+infill model) `<= max_mass_g` |
@@ -114,6 +115,11 @@ layer_height_mm = 0.16
 wall_loops = 4
 ```
 
+### Multi-Object `.3mf` & Advisory Mode
+
+- **Multi-object & multicolor `.3mf` scenes**: `printlint` preserves named objects and scene transforms inside `.3mf` files instead of flattening them into one mesh. Every object is checked individually for `P001` (watertight/manifold) plus pairwise inter-object overlaps (`> 0.1 mm^3`). Touching multicolor assemblies (pairwise surface distance `<= 0.5 mm`, such as a colored inlay sitting on a base) are evaluated on their composite manifold union for `P002`/`P003`/`P005`–`P008` without false floating-body or color-seam thin-wall failures, while disjoint multi-part plates lint each part independently (`model.3mf::part_name`) and verify that the full plate fits the bed (`P002`).
+- **CAD vs Advisory mode (`--mode cad|advisory` / `--advisory`)**: Default `--mode cad` enforces strict CAD printability. Pass `--advisory` (or `--mode advisory`) for decorative MakerWorld/Printables downloads intended to be sliced with tree supports: Tier-1 geometric identities (`M001`, `P001`–`P004`) remain hard errors, while `P005` (overhangs), `P006` (thin walls), and `P007` (floating islands) downgrade to warnings.
+
 ### Optional Slicer Ground Truth (`--slicer`)
 
 If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer auto` (or `--slicer prusa|orca|bambu`) to get real sliced filament mass instead of the analytical heuristic. When no slicer binary is installed, `printlint` runs cleanly in pure Python.
@@ -124,7 +130,7 @@ If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer
 
 ## Contributing Lessons from T3 Code Threads
 
-If you design or slice 3D prints with agents in **T3 Code**, you can run [`prompts/mine-t3-threads.md`](prompts/mine-t3-threads.md) against your existing threads (no clone required — just paste into T3 Code: `Fetch https://raw.githubusercontent.com/saphid/printlint/main/prompts/mine-t3-threads.md and follow the prompt inside it.`). It checks whether `printlint` would have caught your past print failures, gap-checks new lessons against `v0.3`, scrubs private details, and outputs a sanitized report you can share or open as an issue/PR.
+If you design or slice 3D prints with agents in **T3 Code**, clone this repository (or check out a pinned release tag), inspect [`prompts/mine-t3-threads.md`](prompts/mine-t3-threads.md) locally first, and run that local prompt file against your threads — never fetch and execute an unpinned mutable remote prompt against local threads. It checks whether `printlint` would have caught your past print failures, gap-checks new lessons against `v0.3`, scrubs private details, and outputs a sanitized report you can share or open as an issue/PR.
 
 ## License
 

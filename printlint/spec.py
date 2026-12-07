@@ -20,6 +20,7 @@ from .profiles import (
 )
 
 ARCHETYPES = ("structural", "hybrid", "organic")
+MODES = ("cad", "advisory")
 MESH_SUFFIXES = (".stl", ".3mf", ".obj")
 GCODE_SUFFIXES = (".gcode", ".gco", ".g")
 
@@ -119,6 +120,7 @@ class Brief:
     use_rotate_deg: tuple[float, float, float] | None = None
     load_point_mm: tuple[float, float, float] | None = None
     supports: bool = False
+    mode: str = "cad"  # "cad" (strict default) | "advisory" (decorative/supported downloads)
     fastener_mode: str = "primary"  # "primary" (bolts/screws) or "all" (every listed hardware item)
     rebuild_cmd: tuple[str, ...] | None = None
     zero_brief: bool = False
@@ -138,8 +140,12 @@ class Brief:
         max_overhang_mm2: float = 100.0,
         max_bridge_mm: float | None = None,
         supports: bool = False,
+        mode: str = "cad",
     ) -> "Brief":
         """Zero-brief universal printability mode (no task budgets enforced)."""
+        mode_norm = str(mode).lower()
+        if mode_norm not in MODES:
+            raise SpecError(f"mode must be one of {MODES} (got {mode!r})")
         prof = resolve_profile(
             printer=printer,
             material=material,
@@ -171,6 +177,7 @@ class Brief:
             max_overhang_deg=max_overhang_deg,
             max_bridge_mm=max_bridge_mm,
             supports=supports,
+            mode=mode_norm,
             zero_brief=True,
         )
 
@@ -246,6 +253,10 @@ def load_brief(path: str | Path) -> Brief:
     if fastener_mode not in ("primary", "all"):
         raise SpecError(f"{w}: fastener_mode must be 'primary' or 'all'")
 
+    mode = str(raw.get("mode", "cad")).lower()
+    if mode not in MODES:
+        raise SpecError(f"{w}: mode must be one of {MODES}")
+
     return Brief(
         title=_need(raw, "title", str, w),
         request=_need(raw, "request", str, w),
@@ -274,6 +285,7 @@ def load_brief(path: str | Path) -> Brief:
         use_rotate_deg=use_rot,
         load_point_mm=load_pt,
         supports=bool(raw.get("supports", False)),
+        mode=mode,
         fastener_mode=fastener_mode,
         rebuild_cmd=rebuild_cmd,
     )
@@ -285,6 +297,7 @@ class Part:
     quantity: int = 1
     role: str | None = None
     bodies: int = 1  # >1 only for print-in-place assemblies
+    bodies_explicit: bool = False  # True when `bodies` was explicitly declared in submission.json
 
 
 _PRIMARY_RE = re.compile(r"\b(?:screw|screws|bolt|bolts|shcs|bhcs|fhcs|pin|pins|rivet|rivets)\b", re.IGNORECASE)
@@ -431,10 +444,13 @@ def load_submission(
         qty = p.get("quantity", 1)
         if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
             raise SpecError(f"{mf}: {fname} quantity must be an integer >= 1")
+        bodies_explicit = "bodies" in p
         bodies = p.get("bodies", 1)
         if isinstance(bodies, bool) or not isinstance(bodies, int) or bodies < 1:
             raise SpecError(f"{mf}: {fname} bodies must be an integer >= 1")
-        parts_list.append(Part(file=fname, quantity=qty, role=p.get("role"), bodies=bodies))
+        parts_list.append(
+            Part(file=fname, quantity=qty, role=p.get("role"), bodies=bodies, bodies_explicit=bodies_explicit)
+        )
         declared_resolved.add((target / fname).resolve())
 
     raw_fasteners = raw.get("fasteners", [])

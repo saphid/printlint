@@ -15,7 +15,7 @@ import trimesh
 from PIL import Image, ImageDraw
 
 from .gcode import parse_gcode
-from .geometry import load_mesh_strict
+from .geometry import load_mesh_objects_strict, load_mesh_strict
 from .spec import Instance, is_gcode_path, load_submission
 
 PALETTE: list[tuple[float, float, float]] = [
@@ -289,6 +289,55 @@ def _layout_plate(parts: list[tuple[str, trimesh.Trimesh]], gap_mm: float = 14.0
     return placed
 
 
+def _layout_plate_groups(
+    part_groups: list[tuple[str, list[tuple[str, trimesh.Trimesh]]]],
+    gap_mm: float = 14.0,
+) -> list[tuple[str, trimesh.Trimesh]]:
+    """Lay out files on the print plate while keeping sub-objects of each .3mf in their relative positions."""
+    raw = []
+    for file_name, objs in part_groups:
+        copied = [(oname, m.copy()) for oname, m in objs]
+        all_b = np.vstack([m.bounds for _, m in copied])
+        bb = np.array([all_b.min(axis=0), all_b.max(axis=0)])
+        dims = bb[1] - bb[0]
+        raw.append((file_name, copied, float(dims[0]), float(dims[1]), bb))
+
+    if len(raw) == 1:
+        file_name, copied, _, _, bb = raw[0]
+        shift = [-0.5 * float(bb[0][0] + bb[1][0]), -0.5 * float(bb[0][1] + bb[1][1]), -float(bb[0][2])]
+        out_single: list[tuple[str, trimesh.Trimesh]] = []
+        for oname, m in copied:
+            m.apply_translation(shift)
+            lbl = file_name if len(copied) == 1 else f"{file_name}::{oname}"
+            out_single.append((lbl, m))
+        return out_single
+
+    cols = max(1, int(math.ceil(math.sqrt(len(raw)))))
+    placed: list[tuple[str, trimesh.Trimesh]] = []
+    y_cursor = 0.0
+    idx = 0
+    while idx < len(raw):
+        row = raw[idx : idx + cols]
+        row_h = max(r[3] for r in row)
+        x_cursor = 0.0
+        for file_name, copied, dx, dy, bb in row:
+            shift = [x_cursor - float(bb[0][0]), y_cursor - float(bb[0][1]) + 0.5 * (row_h - dy), -float(bb[0][2])]
+            for oname, m in copied:
+                m.apply_translation(shift)
+                lbl = file_name if len(copied) == 1 else f"{file_name}::{oname}"
+                placed.append((lbl, m))
+            x_cursor += dx + gap_mm
+        y_cursor += row_h + gap_mm
+        idx += cols
+
+    all_b = np.vstack([m.bounds for _, m in placed])
+    cx = 0.5 * float(all_b[:, 0].min() + all_b[:, 0].max())
+    cy = 0.5 * float(all_b[:, 1].min() + all_b[:, 1].max())
+    for _, m in placed:
+        m.apply_translation([-cx, -cy, 0.0])
+    return placed
+
+
 def _build_assembled(
     root: Path,
     instances: tuple[Instance, ...],
@@ -297,28 +346,37 @@ def _build_assembled(
 ) -> tuple[list[tuple[trimesh.Trimesh, tuple[float, float, float]]], np.ndarray, float] | None:
     if len(instances) < 2:
         return None
-    meshes: list[tuple[trimesh.Trimesh, tuple[float, float, float]]] = []
+    inst_groups: list[list[tuple[trimesh.Trimesh, tuple[float, float, float]]]] = []
     for idx, inst in enumerate(instances):
         p = root / inst.file
         if not p.is_file():
             continue
-        m = load_mesh_strict(p).copy()
+        objs = load_mesh_objects_strict(p)
         rx, ry, rz = (math.radians(a) for a in inst.rotate_deg)
-        m.apply_transform(trimesh.transformations.euler_matrix(rx, ry, rz, "sxyz"))
-        m.apply_translation(inst.translate_mm)
-        meshes.append((m, color_map.get(inst.file, PALETTE[idx % len(PALETTE)])))
-    if len(meshes) < 2:
+        rot_m = trimesh.transformations.euler_matrix(rx, ry, rz, "sxyz")
+        grp: list[tuple[trimesh.Trimesh, tuple[float, float, float]]] = []
+        for oidx, (oname, om) in enumerate(objs):
+            m = om.copy()
+            m.apply_transform(rot_m)
+            m.apply_translation(inst.translate_mm)
+            lbl = inst.file if len(objs) == 1 else f"{inst.file}::{oname}"
+            col = color_map.get(lbl, color_map.get(inst.file, PALETTE[(idx + oidx) % len(PALETTE)]))
+            grp.append((m, col))
+        if grp:
+            inst_groups.append(grp)
+    if len(inst_groups) < 2:
         return None
 
-    all_b = np.vstack([m.bounds for m, _ in meshes])
+    all_b = np.vstack([m.bounds for grp in inst_groups for m, _ in grp])
     asm_center = 0.5 * (all_b.min(axis=0) + all_b.max(axis=0))
     span = float(np.max(all_b.max(axis=0) - all_b.min(axis=0)))
 
+    meshes: list[tuple[trimesh.Trimesh, tuple[float, float, float]]] = []
     if explode_factor > 0.0:
-        exploded: list[tuple[trimesh.Trimesh, tuple[float, float, float]]] = []
-        for idx, (m, col) in enumerate(meshes):
-            mc = m.copy()
-            vec = mc.centroid - asm_center
+        for idx, grp in enumerate(inst_groups):
+            gb = np.vstack([m.bounds for m, _ in grp])
+            grp_center = 0.5 * (gb.min(axis=0) + gb.max(axis=0))
+            vec = grp_center - asm_center
             norm = float(np.linalg.norm(vec))
             if norm < 1.0:
                 vec = np.array([0.0, 0.0, 1.0 if idx % 2 else -1.0])
@@ -326,9 +384,13 @@ def _build_assembled(
                 vec = vec / norm
             # Bias slightly upward on Z so lids lift cleanly off boxes
             vec = vec + np.array([0.0, 0.0, 0.35 if idx > 0 else -0.15])
-            mc.apply_translation(vec * (span * explode_factor))
-            exploded.append((mc, col))
-        meshes = exploded
+            delta = vec * (span * explode_factor)
+            for m, col in grp:
+                mc = m.copy()
+                mc.apply_translation(delta)
+                meshes.append((mc, col))
+    else:
+        meshes = [item for grp in inst_groups for item in grp]
 
     all_b2 = np.vstack([m.bounds for m, _ in meshes])
     bmin, bmax = all_b2.min(axis=0), all_b2.max(axis=0)
@@ -419,12 +481,16 @@ def render(root: str | Path, out: str | Path, *, blind: bool = False, explode: b
         return _render_gcode(src, out_p, blind=blind)
 
     sub = load_submission(src, require_manifest=False)
-    parts_loaded = [(p.file, load_mesh_strict(sub.root / p.file)) for p in sub.parts if (sub.root / p.file).exists()]
-    if not parts_loaded:
+    part_groups = [
+        (p.file, load_mesh_objects_strict(sub.root / p.file))
+        for p in sub.parts
+        if (sub.root / p.file).exists()
+    ]
+    if not part_groups:
         raise ValueError(f"{root}: no mesh files to render")
 
-    color_map = {name: PALETTE[i % len(PALETTE)] for i, (name, _) in enumerate(parts_loaded)}
-    placed = _layout_plate(parts_loaded)
+    placed = _layout_plate_groups(part_groups)
+    color_map = {name: PALETTE[i % len(PALETTE)] for i, (name, _) in enumerate(placed)}
     colored = [(m, color_map[name]) for name, m in placed]
 
     all_b = np.vstack([m.bounds for _, m in placed])
