@@ -48,7 +48,14 @@ def _cmd_profiles(as_json: bool) -> int:
             json.dumps(
                 {
                     "printers": {
-                        k: {"bed_mm": list(v.bed_mm), "enclosed": v.enclosed, "nozzle_mm": v.nozzle_mm}
+                        k: {
+                            "bed_mm": list(v.bed_mm),
+                            "enclosed": v.enclosed,
+                            "active_chamber_cooling": v.active_chamber_cooling,
+                            "nozzle_mm": v.nozzle_mm,
+                            "exclusion_zones_mm": [list(z) for z in v.exclusion_zones_mm],
+                            "aux_fan_zones_mm": [list(z) for z in v.aux_fan_zones_mm],
+                        }
                         for k, v in PRINTER_PROFILES.items()
                     },
                     "materials": {
@@ -69,7 +76,12 @@ def _cmd_profiles(as_json: bool) -> int:
         return 0
     print("Printers:")
     for k, v in PRINTER_PROFILES.items():
-        enc = "enclosed" if v.enclosed else "open"
+        if v.enclosed and v.active_chamber_cooling:
+            enc = "enclosed, active chamber cooling"
+        elif v.enclosed:
+            enc = "enclosed"
+        else:
+            enc = "open"
         print(f"  {k:<12} {v.bed_mm[0]:g}x{v.bed_mm[1]:g}x{v.bed_mm[2]:g} mm  ({enc}, default {v.nozzle_mm:g} mm nozzle)")
     print("\nMaterials:")
     for k, v in MATERIAL_PROFILES.items():
@@ -110,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="shorthand for --mode advisory (decorative/supported models)",
     )
+    c.add_argument("--multicolor", action="store_true", default=None, help="allow intentional AMS/multicolor filament changes (G006)")
     c.add_argument("--strict", action="store_true", help="treat warnings as failures (exit non-zero)")
     c.add_argument("--json", action="store_true", help="emit structured JSON report")
 
@@ -183,8 +196,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(info, indent=2))
         elif info["kind"] == "gcode":
             g = info["gcode"]
+            plate_s = f", {g['plate_count']} plates" if g.get("plate_count", 1) > 1 else ""
             print(
-                f"{g['source']}: {g['layer_count']} layers, {g['extents_mm']} mm, "
+                f"{g['source']}: {g['layer_count']} layers{plate_s}, {g['extents_mm']} mm, "
                 f"{g['filament_g']} g, support {g['support_fraction']:.0%}, "
                 f"{g['arc_moves']} arcs / {g['linear_moves']} linear"
             )
@@ -226,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
             profile_file=a.profile,
             supports=a.supports,
             mode=eff_mode,
+            multicolor=a.multicolor,
         )
     except (SpecError, ValueError, OSError) as e:
         print(f"config error: {e}", file=sys.stderr)

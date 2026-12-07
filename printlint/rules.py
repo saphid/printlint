@@ -931,7 +931,7 @@ _GCODE_RULES: tuple[RuleMeta, ...] = (
         tier=3,
         severity="warning",
         scope="gcode",
-        doc="Enclosed-chamber heat-creep advisory when bed temp >= material softening temperature.",
+        doc="Enclosed-chamber heat-creep advisory when bed temp >= material softening temperature (exempts printers with active chamber cooling).",
     ),
     RuleMeta(
         "G005",
@@ -945,7 +945,7 @@ _GCODE_RULES: tuple[RuleMeta, ...] = (
         tier=2,
         severity="warning",
         scope="gcode",
-        doc="Unexpected filament/tool changes detected in single-filament G-code.",
+        doc="Unexpected filament/tool changes in single-filament G-code (AMS/multicolor aware via metadata or --multicolor).",
     ),
     RuleMeta(
         "G007",
@@ -953,6 +953,20 @@ _GCODE_RULES: tuple[RuleMeta, ...] = (
         severity="warning",
         scope="gcode",
         doc="Simultaneous XYZ non-planar extrusion moves detected (exempts spiral vase); verify nozzle/fan-shroud clearance.",
+    ),
+    RuleMeta(
+        "G008",
+        tier=2,
+        severity="error",
+        scope="gcode",
+        doc="Slicer/profile drift check comparing sliced printer model/ID, nozzle diameter, and filament family against active profile.",
+    ),
+    RuleMeta(
+        "G009",
+        tier=3,
+        severity="warning",
+        scope="gcode",
+        doc="Side/auxiliary part-cooling fan proximity advisory when model extrusions enter the printer's aux-fan band.",
     ),
 )
 

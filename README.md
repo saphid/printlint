@@ -37,8 +37,8 @@ printlint inspect part.stl --json
 # 4. Render a deterministic Z-buffered 8-view contact sheet (plate, cutaways, assembled & exploded)
 printlint render ./my_case -o preview.png --explode
 
-# 5. Readback-lint sliced G-code or .gcode.3mf (full G2/G3 arc support, connectivity, heat-creep)
-printlint check model.gcode.3mf --printer p1s --material pla_silk
+# 5. Readback-lint sliced G-code or multi-plate .gcode.3mf (G2/G3 arcs, AMS, drift, aux-fan, heat-creep)
+printlint check model.gcode.3mf --printer p2s --material pla_silk
 
 # 6. List every enforced rule (with epistemic tier) and built-in profiles
 printlint rules
@@ -79,7 +79,7 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `A001` | T1 | universal | Assembled `assembly_instances` overlap `<= 1 mm^3` pairwise and match declared part counts (static pose; use `sweep_clearance` for trajectories) |
 | `A002` | T3 | universal | Assembled instances are physically engaged (`surface gap <= 3 mm`) |
 | `C001` | T1/T3 | brief | Free-standing CoM inside footprint (supports `use_rotate_deg` and `load_point_mm`) + static tip-over angle check |
-| `G001–G007` | T1–T3 | gcode | Sliced `.gcode` / `.gcode.3mf` bounds & bed exclusion zones, start/end sequences, G2/G3 arc layer connectivity, multi-object markers, enclosed heat-creep, min layer time, unexpected tool changes, and non-planar XYZ extrusion advisory |
+| `G001–G009` | T1–T3 | gcode | Sliced `.gcode` / multi-plate `.gcode.3mf` bounds & exclusion zones, start/end sequences, G2/G3 arc layer connectivity, enclosed heat-creep (active chamber cooling aware), min layer time, AMS-aware tool changes (`--multicolor`), non-planar XYZ extrusion, slicer/profile drift (printer ID/nozzle/material), and aux-fan proximity advisory |
 
 ## Typed Briefs, Probes & Profiles
 

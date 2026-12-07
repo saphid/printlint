@@ -21,6 +21,8 @@ class PrinterProfile:
     nozzle_mm: float = 0.4
     layer_height_mm: float = 0.2
     exclusion_zones_mm: tuple[tuple[float, float, float, float], ...] = ()
+    active_chamber_cooling: bool = False
+    aux_fan_zones_mm: tuple[tuple[float, float, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -37,8 +39,28 @@ class MaterialProfile:
 
 
 PRINTER_PROFILES: dict[str, PrinterProfile] = {
-    "p1s": PrinterProfile("p1s", (256.0, 256.0, 256.0), enclosed=True, exclusion_zones_mm=((0.0, 0.0, 18.0, 28.0),)),
-    "x1c": PrinterProfile("x1c", (256.0, 256.0, 256.0), enclosed=True, exclusion_zones_mm=((0.0, 0.0, 18.0, 28.0),)),
+    "p2s": PrinterProfile(
+        "p2s",
+        (256.0, 256.0, 256.0),
+        enclosed=True,
+        active_chamber_cooling=True,
+        exclusion_zones_mm=(),
+        aux_fan_zones_mm=((0.0, 0.0, 18.0, 256.0),),
+    ),
+    "p1s": PrinterProfile(
+        "p1s",
+        (256.0, 256.0, 256.0),
+        enclosed=True,
+        exclusion_zones_mm=((0.0, 0.0, 18.0, 28.0),),
+        aux_fan_zones_mm=((0.0, 0.0, 18.0, 256.0),),
+    ),
+    "x1c": PrinterProfile(
+        "x1c",
+        (256.0, 256.0, 256.0),
+        enclosed=True,
+        exclusion_zones_mm=((0.0, 0.0, 18.0, 28.0),),
+        aux_fan_zones_mm=((0.0, 0.0, 18.0, 256.0),),
+    ),
     "a1": PrinterProfile("a1", (256.0, 256.0, 256.0), enclosed=False),
     "a1mini": PrinterProfile("a1mini", (180.0, 180.0, 180.0), enclosed=False),
     "mk4": PrinterProfile("mk4", (250.0, 210.0, 220.0), enclosed=False),
@@ -209,6 +231,14 @@ class PrintProfile:
     def exclusion_zones_mm(self) -> tuple[tuple[float, float, float, float], ...]:
         return self.printer.exclusion_zones_mm
 
+    @property
+    def active_chamber_cooling(self) -> bool:
+        return self.printer.active_chamber_cooling
+
+    @property
+    def aux_fan_zones_mm(self) -> tuple[tuple[float, float, float, float], ...]:
+        return self.printer.aux_fan_zones_mm
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "printer": self.printer.name,
@@ -216,7 +246,9 @@ class PrintProfile:
             "bed_mm": list(self.bed_mm),
             "bed_margin_mm": self.bed_margin_mm,
             "exclusion_zones_mm": [list(z) for z in self.exclusion_zones_mm],
+            "aux_fan_zones_mm": [list(z) for z in self.aux_fan_zones_mm],
             "enclosed": self.printer.enclosed,
+            "active_chamber_cooling": self.printer.active_chamber_cooling,
             "nozzle_mm": self.nozzle_mm,
             "layer_height_mm": self.layer_height_mm,
             "wall_loops": self.wall_loops,
@@ -242,17 +274,22 @@ def parse_bed_spec(spec: str) -> tuple[float, float, float]:
     return vals  # type: ignore[return-value]
 
 
-def _parse_exclusion_zones(raw: Any) -> tuple[tuple[float, float, float, float], ...]:
-    """Parse [[x_min, y_min, x_max, y_max], ...] bed exclusion zones."""
+def _parse_zones(raw: Any, field_name: str = "exclusion_zones_mm") -> tuple[tuple[float, float, float, float], ...]:
+    """Parse [[x_min, y_min, x_max, y_max], ...] bed zones."""
     if not isinstance(raw, (list, tuple)):
-        raise ValueError(f"exclusion_zones_mm must be a list of [x0, y0, x1, y1] boxes, got {type(raw).__name__}")
+        raise ValueError(f"{field_name} must be a list of [x0, y0, x1, y1] boxes, got {type(raw).__name__}")
     zones: list[tuple[float, float, float, float]] = []
     for item in raw:
         if not isinstance(item, (list, tuple)) or len(item) != 4:
-            raise ValueError(f"each exclusion zone must be [x_min, y_min, x_max, y_max], got {item!r}")
+            raise ValueError(f"each {field_name} entry must be [x_min, y_min, x_max, y_max], got {item!r}")
         x0, y0, x1, y1 = (float(v) for v in item)
         zones.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
     return tuple(zones)
+
+
+def _parse_exclusion_zones(raw: Any) -> tuple[tuple[float, float, float, float], ...]:
+    """Parse [[x_min, y_min, x_max, y_max], ...] bed exclusion zones."""
+    return _parse_zones(raw, "exclusion_zones_mm")
 
 
 def load_profile_file(path: str | Path) -> dict[str, Any]:
@@ -300,6 +337,12 @@ def resolve_profile(
                 _parse_exclusion_zones(p_sec["exclusion_zones_mm"])
                 if "exclusion_zones_mm" in p_sec
                 else p_prof.exclusion_zones_mm
+            ),
+            active_chamber_cooling=bool(p_sec.get("active_chamber_cooling", p_prof.active_chamber_cooling)),
+            aux_fan_zones_mm=(
+                _parse_zones(p_sec["aux_fan_zones_mm"], "aux_fan_zones_mm")
+                if "aux_fan_zones_mm" in p_sec
+                else p_prof.aux_fan_zones_mm
             ),
         )
 
