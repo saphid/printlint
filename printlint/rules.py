@@ -19,6 +19,7 @@ import trimesh
 
 from .geometry import (
     analyze_overhangs,
+    analyze_slender_features,
     analyze_wall_thickness,
     count_degenerate_faces,
     find_floating_islands,
@@ -381,6 +382,65 @@ def no_floating_islands(ctx: Context) -> Iterator[Finding]:
             yield Finding("P007", True, "0 floating islands", f, 0.0, 0.0, severity=sev, tier=1)
 
 
+@rule("P008", tier=3, severity="warning", scope="universal")
+def slender_features(ctx: Context) -> Iterator[Finding]:
+    """Flag fragile narrow Z-loaded necks (delamination risk) and slender cantilevered clips/fingers."""
+    for f, m in ctx.meshes.items():
+        rep = analyze_slender_features(m)
+        necks: list[dict] = rep["necks"]  # type: ignore[assignment]
+        cants: list[dict] = rep["cantilevers"]  # type: ignore[assignment]
+        if not necks and not cants:
+            yield Finding("P008", True, "no fragile Z-loaded necks or slender cantilevered clips", f, severity="warning", tier=3)
+            continue
+
+        if necks:
+            worst_n = necks[0]
+            loc_n = worst_n["location"]
+            extra_n = f" (+{len(necks) - 1} more)" if len(necks) > 1 else ""
+            mass_note = (
+                f", supporting {worst_n['above_area_mm2']:.1f} mm^2 above"
+                if worst_n["carries_mass_above"]
+                else ""
+            )
+            msg = (
+                f"narrow Z-loaded neck ({worst_n['area_mm2']:.1f} mm^2, "
+                f"{worst_n['short_side_mm']:.1f}x{worst_n['long_side_mm']:.1f} mm over {worst_n['height_mm']:.1f} mm Z"
+                f"{mass_note}) at {list(loc_n)}{extra_n} — orient load along XY perimeters, widen neck, or add gussets/ribs"
+            )
+            yield Finding(
+                "P008",
+                False,
+                msg,
+                f,
+                float(worst_n["area_mm2"]),
+                15.0,
+                severity="warning",
+                tier=3,
+                location=loc_n,
+            )
+
+        if cants:
+            worst_c = cants[0]
+            loc_c = worst_c["location"]
+            extra_c = f" (+{len(cants) - 1} more)" if len(cants) > 1 else ""
+            msg = (
+                f"slender cantilevered clip ({worst_c['length_mm']:.1f} mm long x {worst_c['width_mm']:.1f} mm wide, "
+                f"L/W={worst_c['ratio']:.1f}) at {list(loc_c)}{extra_c} — thicken clip/add gussets, orient load along "
+                f"XY perimeters, or replace thin plastic snap fingers with screw-secured keepers"
+            )
+            yield Finding(
+                "P008",
+                False,
+                msg,
+                f,
+                float(worst_c["ratio"]),
+                8.0,
+                severity="warning",
+                tier=3,
+                location=loc_c,
+            )
+
+
 # --- Right-sizing ----------------------------------------------------------
 
 
@@ -450,7 +510,7 @@ def placed_instances(ctx: Context) -> list[tuple[str, trimesh.Trimesh]]:
 
 @rule("A001", tier=1, severity="error", scope="universal")
 def no_collisions(ctx: Context) -> Iterator[Finding]:
-    """Assembled instances overlap by <= 1 mm^3 pairwise and cover all declared printed parts."""
+    """Assembled instances overlap by <= 1 mm^3 pairwise in static assembled pose (use sweep_clearance probe for insertion/removal trajectories) and cover all declared printed parts."""
     placed = placed_instances(ctx)
 
     # Always validate multiset coverage whenever assembly_instances is provided

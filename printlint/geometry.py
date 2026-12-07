@@ -559,6 +559,331 @@ def find_floating_islands(
     return dedup
 
 
+def _poly_mrr_dims(poly: Polygon) -> tuple[float, float]:
+    """Return (short_side, long_side) of a polygon's minimum rotated rectangle."""
+    try:
+        mrr = poly.minimum_rotated_rectangle
+        if isinstance(mrr, Polygon) and mrr.area > 1e-9:
+            xs, ys = mrr.exterior.coords.xy
+            edges = sorted(float(math.hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i])) for i in range(4))
+            return edges[0], edges[-1]
+    except Exception:
+        pass
+    bx0, by0, bx1, by1 = poly.bounds
+    dx, dy = float(bx1 - bx0), float(by1 - by0)
+    return min(dx, dy), max(dx, dy)
+
+
+def _max_boundary_dist(frag: Polygon, target: shapely.Geometry) -> float:
+    """Maximum Euclidean distance from any exterior vertex of `frag` to `target`."""
+    coords = list(frag.exterior.coords)
+    if not coords or target.is_empty:
+        return 0.0
+    return max(float(target.distance(Point(float(x), float(y)))) for x, y in coords)
+
+
+def analyze_slender_features(
+    mesh: trimesh.Trimesh,
+    *,
+    step_mm: float = 1.0,
+    min_neck_area_mm2: float = 15.0,
+    max_cantilever_ratio: float = 8.0,
+) -> dict[str, object]:
+    """Detect fragile narrow Z-loaded necks and slender horizontal cantilevered clips/fingers.
+
+    Check A (narrow Z-loaded neck):
+        Tracks isolated 2D cross-sections with area < min_neck_area_mm2 and short_side < 3.5 mm
+        across adjacent Z slices, flagging runs that either persist vertically >= 3.0 mm or
+        carry a >= 2.0x larger cross-section directly above them.
+
+    Check B (slender horizontal cantilever / snap finger):
+        Uses morphological opening on each horizontal slice to isolate open-ended thin
+        protrusions (anchored to a substantially larger core at ONE end only, never closed
+        frame loops or two-ended internal dividers) with effective width W < 3.5 mm, free
+        cantilever reach >= 12.0 mm, and reach / W >= max_cantilever_ratio.
+    """
+    if len(mesh.faces) == 0 or len(mesh.vertices) == 0:
+        return {"necks": [], "cantilevers": [], "slice_count": 0}
+
+    zmin, zmax = float(mesh.bounds[0][2]), float(mesh.bounds[1][2])
+    span = zmax - zmin
+    if span <= 0.2:
+        return {"necks": [], "cantilevers": [], "slice_count": 0}
+
+    # Build <= 60 horizontal slice Z levels: uniform grid + midpoints of thin horizontal slabs
+    inset = min(0.15, span * 0.05)
+    eff_step = max(float(step_mm), (span - 2.0 * inset) / 48.0)
+    n_unif = min(48, max(3, int(math.ceil((span - 2.0 * inset) / max(eff_step, 1e-6))) + 1))
+    zs_set: set[float] = {round(float(z), 3) for z in np.linspace(zmin + inset, zmax - inset, n_unif)}
+
+    flat_mask = np.abs(mesh.face_normals[:, 2]) > 0.92
+    if np.any(flat_mask):
+        flat_zs = np.unique(np.round(mesh.triangles[flat_mask, :, 2].mean(axis=1), 1))
+        flat_zs = flat_zs[(flat_zs >= zmin - 0.05) & (flat_zs <= zmax + 0.05)]
+        dedup_z: list[float] = []
+        for fz in flat_zs:
+            if not dedup_z or float(fz) - dedup_z[-1] > 0.3:
+                dedup_z.append(float(fz))
+        slabs = sorted(
+            ((zb - za, 0.5 * (za + zb)) for za, zb in zip(dedup_z, dedup_z[1:]) if zb - za >= 0.8),
+            key=lambda item: item[0],
+        )
+        for slab_h, z_mid in slabs:
+            if len(zs_set) >= 60:
+                break
+            if all(abs(z_mid - ez) > 0.35 * slab_h for ez in zs_set):
+                zs_set.add(round(z_mid, 3))
+
+    zs = sorted(z for z in zs_set if zmin + 0.03 <= z <= zmax - 0.03)
+    if not zs:
+        return {"necks": [], "cantilevers": [], "slice_count": 0}
+
+    slices: list[tuple[float, list[Polygon]]] = [(z, _extract_polygons(slice_xy_polygon(mesh, z))) for z in zs]
+
+    # --- Check A: Narrow Z-loaded necks (delamination risk) -----------------
+    active_runs: list[dict] = []
+    completed_runs: list[dict] = []
+
+    for idx, (z, polys) in enumerate(slices):
+        dz_prev = z - zs[idx - 1] if idx > 0 else 0.0
+        small_polys: list[tuple[Polygon, float, float]] = []
+        for p in polys:
+            area = float(p.area)
+            if 0.25 <= area < min_neck_area_mm2:
+                short_s, long_s = _poly_mrr_dims(p)
+                if short_s < 3.5:
+                    small_polys.append((p, short_s, long_s))
+
+        matched_small: set[int] = set()
+        next_active: list[dict] = []
+        tol_match = max(0.35, dz_prev * 0.6)
+
+        for run in active_runs:
+            prev_buf = run["prev_poly"].buffer(tol_match)
+            best_j: int | None = None
+            best_ov = 0.0
+            for j, (sp, _, _) in enumerate(small_polys):
+                if j in matched_small:
+                    continue
+                ov = float(sp.intersection(prev_buf).area)
+                if ov > best_ov:
+                    best_ov = ov
+                    best_j = j
+
+            if best_j is not None and best_ov > 1e-4:
+                matched_small.add(best_j)
+                sp, short_s, long_s = small_polys[best_j]
+                area = float(sp.area)
+                c = sp.representative_point()
+                run["idx_last"] = idx
+                run["z_last"] = z
+                run["prev_poly"] = sp
+                run["n_slices"] += 1
+                if area < run["min_area"] - 1e-3:
+                    run["min_area"] = area
+                    run["min_short"] = short_s
+                    run["min_long"] = long_s
+                    run["min_locs"] = [(float(c.x), float(c.y), z)]
+                elif abs(area - run["min_area"]) <= 0.05 * max(run["min_area"], 1.0):
+                    run["min_locs"].append((float(c.x), float(c.y), z))
+                next_active.append(run)
+            else:
+                # Run ended at previous slice; check if it supports a >= 2.0x larger cross-section directly above
+                above_buf = run["prev_poly"].buffer(max(0.35, dz_prev * 0.8))
+                above_area = sum(float(ap.area) for ap in polys if ap.intersection(above_buf).area > 1e-4)
+                if above_area >= 2.0 * run["min_area"] and above_area >= min_neck_area_mm2:
+                    run["carried_above"] = True
+                    run["above_area"] = above_area
+                completed_runs.append(run)
+
+        for j, (sp, short_s, long_s) in enumerate(small_polys):
+            if j in matched_small:
+                continue
+            area = float(sp.area)
+            c = sp.representative_point()
+            next_active.append(
+                {
+                    "idx_first": idx,
+                    "idx_last": idx,
+                    "z_first": z,
+                    "z_last": z,
+                    "prev_poly": sp,
+                    "n_slices": 1,
+                    "min_area": area,
+                    "min_short": short_s,
+                    "min_long": long_s,
+                    "min_locs": [(float(c.x), float(c.y), z)],
+                    "carried_above": False,
+                    "above_area": 0.0,
+                }
+            )
+        active_runs = next_active
+
+    completed_runs.extend(active_runs)
+
+    necks: list[dict[str, object]] = []
+    for run in completed_runs:
+        i0, i1 = int(run["idx_first"]), int(run["idx_last"])
+        dz_lo = min(eff_step, zs[i0] - zs[i0 - 1]) if i0 > 0 else min(eff_step, 2.0 * (zs[i0] - zmin))
+        dz_hi = min(eff_step, zs[i1 + 1] - zs[i1]) if i1 < len(zs) - 1 else min(eff_step, 2.0 * (zmax - zs[i1]))
+        height_mm = float(run["z_last"] - run["z_first"]) + 0.5 * (dz_lo + dz_hi)
+        # On tall parts (> 145 mm) where eff_step > 3.0 mm, refine a single-slice hit locally
+        # so a short chamfer/cone apex never inflates to >= 3.0 mm from coarse uniform spacing.
+        if int(run["n_slices"]) == 1 and height_mm >= 3.0 and eff_step > 2.5:
+            z0 = float(run["z_first"])
+            ref_buf = run["prev_poly"].buffer(1.0)
+            z_lo_hit = z0
+            z_hi_hit = z0
+            for direction in (-1.0, 1.0):
+                for step_k in (1.3, 2.6):
+                    zt = z0 + direction * step_k
+                    if not (zmin + 0.03 <= zt <= zmax - 0.03):
+                        break
+                    hit_local = False
+                    for p in _extract_polygons(slice_xy_polygon(mesh, zt)):
+                        if 0.25 <= float(p.area) < min_neck_area_mm2 and _poly_mrr_dims(p)[0] < 3.5:
+                            if p.intersection(ref_buf).area > 1e-4:
+                                hit_local = True
+                                break
+                    if not hit_local:
+                        break
+                    if direction < 0:
+                        z_lo_hit = zt
+                    else:
+                        z_hi_hit = zt
+            height_mm = (z_hi_hit - z_lo_hit) + 1.3
+        # Guard against single grazing slice on a small bottom chamfer
+        carries = bool(run["carried_above"]) and (height_mm >= 1.0 or float(run["z_first"]) > zmin + 0.35)
+        if height_mm >= 3.0 or carries:
+            locs = run["min_locs"]
+            loc = locs[len(locs) // 2]
+            necks.append(
+                {
+                    "kind": "neck",
+                    "area_mm2": round(float(run["min_area"]), 2),
+                    "short_side_mm": round(float(run["min_short"]), 2),
+                    "long_side_mm": round(float(run["min_long"]), 2),
+                    "height_mm": round(height_mm, 2),
+                    "carries_mass_above": carries,
+                    "above_area_mm2": round(float(run["above_area"]), 2) if carries else None,
+                    "location": (round(loc[0], 1), round(loc[1], 1), round(loc[2], 1)),
+                }
+            )
+
+    necks.sort(key=lambda item: float(item["area_mm2"]))  # type: ignore[arg-type]
+
+    # --- Check B: Slender horizontal cantilevers / snap fingers -------------
+    raw_cants: list[dict[str, object]] = []
+    prev_union: shapely.Geometry = Polygon()
+
+    for idx, (z, polys) in enumerate(slices):
+        for poly in polys:
+            found_in_poly = False
+            # Path B1: open-ended thin protrusion anchored to a larger core in the same slice
+            for r_open, max_w in ((1.75, 3.5), (1.35, 2.7)):
+                eroded = poly.buffer(-r_open)
+                if eroded.is_empty:
+                    continue
+                core = eroded.buffer(r_open)
+                if core.is_empty:
+                    continue
+                core_polys = _extract_polygons(core)
+                diff = poly.difference(core.buffer(1e-3))
+                for frag in _extract_polygons(diff):
+                    if len(frag.interiors) > 0:
+                        continue
+                    _, long_s = _poly_mrr_dims(frag)
+                    if long_s < 12.0:
+                        continue
+                    eff_w = float(frag.area) / max(long_s, 1e-6)
+                    if eff_w >= max_w:
+                        continue
+                    frag_buf = frag.buffer(0.35)
+                    contact = frag_buf.intersection(core)
+                    if contact.is_empty:
+                        continue
+                    # Merge sub-0.5 mm root speckles while keeping two-ended dividers distinct
+                    c_polys = _extract_polygons(contact.buffer(0.25))
+                    if len(c_polys) != 1:
+                        continue
+                    # Reject tiny corner-junction disks (e.g. uniform 3.2 mm L-bracket corner)
+                    anchor_area = sum(float(cp.area) for cp in core_polys if cp.intersects(frag_buf))
+                    if anchor_area < max(20.0, float(frag.area)):
+                        continue
+                    reach = _max_boundary_dist(frag, contact)
+                    ratio = reach / max(eff_w, 1e-6)
+                    if reach >= 12.0 and ratio >= max_cantilever_ratio:
+                        c = frag.representative_point()
+                        raw_cants.append(
+                            {
+                                "kind": "cantilever",
+                                "length_mm": round(reach, 2),
+                                "width_mm": round(eff_w, 2),
+                                "ratio": round(ratio, 2),
+                                "location": (round(float(c.x), 1), round(float(c.y), 1), round(z, 1)),
+                            }
+                        )
+                        found_in_poly = True
+                if found_in_poly:
+                    break
+
+            # Path B2: isolated thin strip overhanging previous slice on one end (diving-board clip)
+            if not found_in_poly and idx > 0 and z > zmin + 0.5 and len(poly.interiors) == 0 and not prev_union.is_empty:
+                _, long_s = _poly_mrr_dims(poly)
+                if long_s >= 12.0 and (float(poly.area) / max(long_s, 1e-6)) < 3.5:
+                    overhang = poly.difference(prev_union.buffer(0.1))
+                    for frag in _extract_polygons(overhang):
+                        if len(frag.interiors) > 0:
+                            continue
+                        _, fl = _poly_mrr_dims(frag)
+                        if fl < 12.0:
+                            continue
+                        eff_w = float(frag.area) / max(fl, 1e-6)
+                        if eff_w >= 3.5:
+                            continue
+                        contact = frag.buffer(0.35).intersection(prev_union)
+                        if contact.is_empty:
+                            continue
+                        if len(_extract_polygons(contact.buffer(0.25))) != 1:
+                            continue
+                        reach = _max_boundary_dist(frag, contact)
+                        ratio = reach / max(eff_w, 1e-6)
+                        if reach >= 12.0 and ratio >= max_cantilever_ratio:
+                            c = frag.representative_point()
+                            raw_cants.append(
+                                {
+                                    "kind": "cantilever",
+                                    "length_mm": round(reach, 2),
+                                    "width_mm": round(eff_w, 2),
+                                    "ratio": round(ratio, 2),
+                                    "location": (round(float(c.x), 1), round(float(c.y), 1), round(z, 1)),
+                                }
+                            )
+
+        prev_union = unary_union(polys) if polys else Polygon()
+
+    # Deduplicate vertically stacked detections of the same cantilevered clip (keep worst ratio)
+    raw_cants.sort(key=lambda item: float(item["ratio"]), reverse=True)  # type: ignore[arg-type]
+    cantilevers: list[dict[str, object]] = []
+    z_merge = max(4.0, 2.5 * eff_step)
+    for cand in raw_cants:
+        cx, cy, cz = cand["location"]  # type: ignore[misc]
+        xy_merge = max(6.0, 0.5 * float(cand["length_mm"]))  # type: ignore[arg-type]
+        if any(
+            math.hypot(cx - d["location"][0], cy - d["location"][1]) < xy_merge  # type: ignore[index]
+            and abs(cz - d["location"][2]) < z_merge  # type: ignore[index]
+            for d in cantilevers
+        ):
+            continue
+        cantilevers.append(cand)
+
+    return {
+        "necks": necks,
+        "cantilevers": cantilevers,
+        "slice_count": len(zs),
+    }
+
+
 @dataclass(frozen=True)
 class WallReport:
     thin_fraction: float

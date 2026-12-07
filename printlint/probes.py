@@ -15,7 +15,7 @@ import shapely
 import trimesh
 from shapely.geometry import MultiPoint, Point, Polygon
 
-from .geometry import load_mesh_strict, min_surface_distance, slice_xy_polygon
+from .geometry import load_mesh_strict, min_surface_distance, slice_xy_polygon, trimesh_to_manifold
 from .rules import Context, Finding, placed_instances
 from .spec import MESH_SUFFIXES, Probe
 
@@ -558,6 +558,259 @@ def clearance_probe(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
     gap = min(gaps)
     ok = lo <= gap <= hi
     yield Finding("clearance", ok, f"inter-body gap {gap:.2f} mm (want {lo:g}..{hi:g})", name, round(gap, 3), lo, tier=1)
+
+
+def _parse_probe_vec3(raw: object, label: str) -> tuple[tuple[float, float, float] | None, str | None]:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+        return None, f"{label} must be a 3-element numeric list"
+    vals: list[float] = []
+    for x in raw:
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+            return None, f"{label} contains non-numeric/non-finite value {x!r}"
+        vals.append(float(x))
+    return (vals[0], vals[1], vals[2]), None
+
+
+@probe("sweep_clearance")
+def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
+    """Insertion/removal trajectory clearance: translates/rotates `role` over `steps` from its assembled pose and verifies zero collisions (and optional min_clearance_mm) against stationary obstacle roles."""
+    placed = placed_instances(ctx)
+    if not placed:
+        yield Finding("sweep_clearance", False, "no assembly_instances available for sweep_clearance", name, tier=1)
+        return
+
+    trans_vec, err = _parse_probe_vec3(pr.params.get("translate_mm", (0.0, 0.0, 0.0)), "translate_mm")
+    if err or trans_vec is None:
+        yield Finding("sweep_clearance", False, err or "invalid translate_mm", name, tier=1)
+        return
+
+    rot_vec, err = _parse_probe_vec3(pr.params.get("rotate_deg", (0.0, 0.0, 0.0)), "rotate_deg")
+    if err or rot_vec is None:
+        yield Finding("sweep_clearance", False, err or "invalid rotate_deg", name, tier=1)
+        return
+
+    pivot_raw = pr.params.get("pivot_mm")
+    pivot_override: tuple[float, float, float] | None = None
+    if pivot_raw is not None:
+        pivot_override, err = _parse_probe_vec3(pivot_raw, "pivot_mm")
+        if err:
+            yield Finding("sweep_clearance", False, err, name, tier=1)
+            return
+
+    raw_steps = pr.params.get("steps", 10)
+    if isinstance(raw_steps, bool) or not isinstance(raw_steps, (int, float)):
+        yield Finding("sweep_clearance", False, f"invalid steps {raw_steps!r}", name, tier=1)
+        return
+    steps = max(2, min(50, int(raw_steps)))
+
+    max_overlap = float(pr.params.get("max_overlap_mm3", 0.5))
+    min_clr_raw = pr.params.get("min_clearance_mm")
+    min_clearance = float(min_clr_raw) if min_clr_raw is not None else None
+
+    against_raw = pr.params.get("against_roles")
+    against_list: list[str] | None = None
+    if against_raw is not None:
+        if not isinstance(against_raw, (list, tuple)) or not against_raw or not all(isinstance(r, str) and r for r in against_raw):
+            yield Finding("sweep_clearance", False, "against_roles must be a non-empty list of role names", name, tier=1)
+            return
+        against_list = list(against_raw)
+
+    parts_by_file = {p.file: p for p in ctx.sub.parts}
+    entries: list[tuple[str, str, str, trimesh.Trimesh]] = []
+    for lbl, inst_mesh in placed:
+        idx_str, fname = lbl.split(":", 1)
+        p_obj = parts_by_file.get(fname)
+        inst_role = p_obj.role if (p_obj is not None and p_obj.role) else fname
+        entries.append((idx_str, fname, inst_role, inst_mesh))
+
+    moving_entries = [
+        e for e in entries if ((e[2] == pr.role or e[1] == name) if pr.role is not None else (e[1] == name))
+    ]
+    if not moving_entries:
+        yield Finding(
+            "sweep_clearance",
+            False,
+            f"no assembly_instances found for moving role '{pr.role or name}'",
+            name,
+            tier=1,
+        )
+        return
+
+    moving_idxs = {e[0] for e in moving_entries}
+    if against_list is not None:
+        missing = [
+            r for r in against_list if not any((e[2] == r or e[1] == r) and e[0] not in moving_idxs for e in entries)
+        ]
+        if missing:
+            yield Finding(
+                "sweep_clearance",
+                False,
+                f"against_roles not found in assembly_instances: {', '.join(missing)}",
+                name,
+                tier=1,
+            )
+            return
+        against_set = set(against_list)
+        obstacle_entries = [
+            e for e in entries if e[0] not in moving_idxs and (e[2] in against_set or e[1] in against_set)
+        ]
+    else:
+        obstacle_entries = [e for e in entries if e[0] not in moving_idxs]
+
+    if not obstacle_entries:
+        yield Finding(
+            "sweep_clearance",
+            False,
+            "no stationary obstacle instances found in assembly_instances",
+            name,
+            tier=1,
+        )
+        return
+
+    moving_mans: list[tuple[str, object, np.ndarray]] = []
+    for idx_str, fname, inst_role, inst_mesh in moving_entries:
+        man, ok_m, msg_m = trimesh_to_manifold(inst_mesh)
+        if not ok_m or man is None:
+            yield Finding("sweep_clearance", False, f"cannot sweep non-manifold {idx_str}:{fname}: {msg_m}", name, tier=1)
+            return
+        if pivot_override is not None:
+            piv = np.asarray(pivot_override, dtype=np.float64)
+        else:
+            cm = inst_mesh.center_mass if (inst_mesh.is_watertight and np.all(np.isfinite(inst_mesh.center_mass))) else inst_mesh.centroid
+            piv = np.asarray(cm, dtype=np.float64)
+        moving_mans.append((inst_role, man, piv))
+
+    obs_mans: list[tuple[str, object, tuple[float, float, float, float, float, float]]] = []
+    for idx_str, fname, inst_role, inst_mesh in obstacle_entries:
+        man, ok_m, msg_m = trimesh_to_manifold(inst_mesh)
+        if not ok_m or man is None:
+            yield Finding("sweep_clearance", False, f"cannot check sweep against non-manifold {idx_str}:{fname}: {msg_m}", name, tier=1)
+            return
+        obs_mans.append((inst_role, man, tuple(float(v) for v in man.bounding_box())))
+
+    dx, dy, dz = trans_vec
+    rx_d, ry_d, rz_d = rot_vec
+    search_limit = max(10.0, (min_clearance * 2.0 + 1.0)) if min_clearance is not None else 10.0
+
+    worst_overlap = 0.0
+    worst_overlap_info: tuple[float, list[float], list[float], str, tuple[float, float, float]] | None = None
+    worst_gap = float("inf")
+    worst_gap_info: tuple[float, list[float], list[float], str, tuple[float, float, float]] | None = None
+
+    for step_i in range(1, steps + 1):
+        t = step_i / float(steps)
+        step_trans = np.array([t * dx, t * dy, t * dz], dtype=np.float64)
+        step_rot = (t * rx_d, t * ry_d, t * rz_d)
+        rmat = trimesh.transformations.euler_matrix(
+            math.radians(step_rot[0]),
+            math.radians(step_rot[1]),
+            math.radians(step_rot[2]),
+            "sxyz",
+        )
+        r33 = rmat[:3, :3]
+        off_disp = [round(float(step_trans[0]), 2), round(float(step_trans[1]), 2), round(float(step_trans[2]), 2)]
+        rot_disp = [round(step_rot[0], 2), round(step_rot[1], 2), round(step_rot[2], 2)]
+
+        for _, mov_man, piv in moving_mans:
+            mat34 = np.zeros((3, 4), dtype=np.float64)
+            mat34[:, :3] = r33
+            mat34[:, 3] = piv - r33 @ piv + step_trans
+            moving_t = mov_man.transform(mat34)  # type: ignore[attr-defined]
+            mb = tuple(float(v) for v in moving_t.bounding_box())
+
+            for obs_role, obs_man, ob in obs_mans:
+                aabb_overlap = (
+                    mb[0] <= ob[3] + 1e-4
+                    and mb[3] >= ob[0] - 1e-4
+                    and mb[1] <= ob[4] + 1e-4
+                    and mb[4] >= ob[1] - 1e-4
+                    and mb[2] <= ob[5] + 1e-4
+                    and mb[5] >= ob[2] - 1e-4
+                )
+                vol = 0.0
+                if aabb_overlap:
+                    ix = moving_t ^ obs_man  # type: ignore[operator]
+                    if not ix.is_empty():
+                        vol = max(0.0, float(ix.volume()))
+                        if vol > worst_overlap:
+                            ib = tuple(float(v) for v in ix.bounding_box())
+                            if all(math.isfinite(v) for v in ib):
+                                loc = (
+                                    round(0.5 * (ib[0] + ib[3]), 1),
+                                    round(0.5 * (ib[1] + ib[4]), 1),
+                                    round(0.5 * (ib[2] + ib[5]), 1),
+                                )
+                            else:
+                                loc = (
+                                    round(0.5 * (mb[0] + mb[3]), 1),
+                                    round(0.5 * (mb[1] + mb[4]), 1),
+                                    round(0.5 * (mb[2] + mb[5]), 1),
+                                )
+                            worst_overlap = vol
+                            worst_overlap_info = (t, off_disp, rot_disp, obs_role, loc)
+
+                if min_clearance is not None:
+                    gap = 0.0 if vol > 1e-6 else float(moving_t.min_gap(obs_man, search_limit))
+                    if gap < worst_gap:
+                        # Approximate location midway between moving & obstacle bounds overlap
+                        gx = round(0.5 * (max(mb[0], ob[0]) + min(mb[3], ob[3])) if mb[0] <= ob[3] and ob[0] <= mb[3] else 0.5 * (mb[0] + mb[3]), 1)
+                        gy = round(0.5 * (max(mb[1], ob[1]) + min(mb[4], ob[4])) if mb[1] <= ob[4] and ob[1] <= mb[4] else 0.5 * (mb[1] + mb[4]), 1)
+                        gz = round(0.5 * (max(mb[2], ob[2]) + min(mb[5], ob[5])) if mb[2] <= ob[5] and ob[2] <= mb[5] else 0.5 * (mb[2] + mb[5]), 1)
+                        worst_gap = gap
+                        worst_gap_info = (t, off_disp, rot_disp, obs_role, (gx, gy, gz))
+
+    if worst_overlap > max_overlap and worst_overlap_info is not None:
+        t_w, off_w, rot_w, obs_w, loc_w = worst_overlap_info
+        yield Finding(
+            "sweep_clearance",
+            False,
+            f"collision along sweep at t={t_w:.2f} (offset {off_w} mm, rot {rot_w} deg) against '{obs_w}': "
+            f"overlap {worst_overlap:.2f} mm^3 > {max_overlap:g} mm^3 at {list(loc_w)}",
+            name,
+            round(worst_overlap, 3),
+            max_overlap,
+            tier=1,
+            location=loc_w,
+        )
+        return
+
+    if min_clearance is not None and worst_gap < min_clearance and worst_gap_info is not None:
+        t_g, off_g, rot_g, obs_g, loc_g = worst_gap_info
+        yield Finding(
+            "sweep_clearance",
+            False,
+            f"clearance violation along sweep at t={t_g:.2f} (offset {off_g} mm, rot {rot_g} deg) against '{obs_g}': "
+            f"min gap {worst_gap:.2f} mm < {min_clearance:g} mm at {list(loc_g)}",
+            name,
+            round(worst_gap, 3),
+            min_clearance,
+            tier=1,
+            location=loc_g,
+        )
+        return
+
+    n_obs = len(obs_mans)
+    if min_clearance is not None:
+        yield Finding(
+            "sweep_clearance",
+            True,
+            f"clear across {steps} steps vs {n_obs} obstacle(s) (max overlap {worst_overlap:.2f} mm^3, "
+            f"min gap {worst_gap:.2f} mm >= {min_clearance:g} mm)",
+            name,
+            round(worst_gap, 3),
+            min_clearance,
+            tier=1,
+        )
+    else:
+        yield Finding(
+            "sweep_clearance",
+            True,
+            f"clear across {steps} steps vs {n_obs} obstacle(s) (max overlap {worst_overlap:.2f} mm^3 <= {max_overlap:g} mm^3)",
+            name,
+            round(worst_overlap, 3),
+            max_overlap,
+            tier=1,
+        )
 
 
 def run_probes(ctx: Context) -> list[Finding]:
