@@ -11,7 +11,6 @@ Distilled from real Bambu P1S / OrcaSlicer / PrusaSlicer printing lessons:
 
 from __future__ import annotations
 
-import io
 import json
 import math
 import re
@@ -31,7 +30,7 @@ from .profiles import PrintProfile
 from .rules import Finding
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ToolpathSegment:
     z: float
     x0: float
@@ -479,7 +478,7 @@ def _classify_feature(type_label: str) -> str:
     low = type_label.lower()
     if "support" in low:
         return "support"
-    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low:
+    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low or "custom" in low:
         return "brim"
     return "model"
 
@@ -488,7 +487,7 @@ def _classify_role(type_label: str) -> str:
     low = type_label.lower().strip()
     if "support" in low:
         return "support"
-    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low:
+    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low or "custom" in low:
         return "brim"
     if "external perimeter" in low or "outer wall" in low or "wall-outer" in low:
         return "outer_wall"
@@ -606,6 +605,36 @@ def _interpolate_arc(
     return [(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]) for k in range(len(pts) - 1)]
 
 
+def _iter_lines(text: str):
+    """Yield lines from `text` without copying the full buffer, handling LF, CRLF, and standalone CR."""
+    n = len(text)
+    if n == 0:
+        return
+    if "\r" not in text:
+        pos = 0
+        while pos < n:
+            nl = text.find("\n", pos)
+            if nl == -1:
+                yield text[pos:]
+                return
+            yield text[pos:nl]
+            pos = nl + 1
+        return
+    pos = 0
+    while pos < n:
+        nl = text.find("\n", pos)
+        cr = text.find("\r", pos)
+        if nl == -1 and cr == -1:
+            yield text[pos:]
+            return
+        if cr != -1 and (nl == -1 or cr < nl):
+            yield text[pos:cr]
+            pos = cr + 2 if (cr + 1 < n and text[cr + 1] == "\n") else cr + 1
+        else:
+            yield text[pos:nl]
+            pos = nl + 1
+
+
 def _parse_gcode_text(
     text: str,
     *,
@@ -613,7 +642,7 @@ def _parse_gcode_text(
     plate_label: str | None = None,
     plate_meta: _SlicePlateMeta | None = None,
     project_meta: _ProjectMeta | None = None,
-    max_segments: int = 250_000,
+    max_segments: int = 1_000_000,
 ) -> GcodeAnalysis:
     """Parse one plate's G-code text with full G0/G1/G2/G3 arc support and metadata extraction."""
     total_filament_g: float | None = None
@@ -628,6 +657,7 @@ def _parse_gcode_text(
     nozzle_temp: float | None = None
     bed_temp: float | None = None
     tool_changes = 0
+    current_tool: int | None = None
     has_start = False
     has_end = False
     spiral_vase = False
@@ -664,7 +694,7 @@ def _parse_gcode_text(
     seg_seen = 0
 
     line_count = 0
-    for raw_line in io.StringIO(text):
+    for raw_line in _iter_lines(text):
         line_count += 1
         if line_count > MAX_GCODE_LINES:
             raise ValueError(f"{source}: G-code exceeds {MAX_GCODE_LINES} line cap")
@@ -847,7 +877,13 @@ def _parse_gcode_text(
             has_end = True
             continue
         if cmd.startswith("T") and len(cmd) >= 2 and cmd[1:].isdigit():
-            tool_changes += 1
+            t_idx = int(cmd[1:])
+            # Bambu Studio emits T255 (end filament unload) and T1000 (AMS ready / nozzle load sync)
+            # on single-filament prints; count only transitions between real filament tools (T0..T254).
+            if t_idx < 255:
+                if current_tool is not None and t_idx != current_tool:
+                    tool_changes += 1
+                current_tool = t_idx
             continue
 
         if cmd not in ("G0", "G1", "G2", "G3"):
@@ -939,9 +975,15 @@ def _parse_gcode_text(
                             ToolpathSegment(rz, sx0, sy0, sx1, sy1, feature, in_model_block=seg_in_model, role=role)
                         )
                         if len(segments) >= max_segments:
-                            # Thin uniformly across all layers so upper layers are never dropped
-                            segments = segments[::2]
-                            seg_stride *= 2
+                            # Prefer thinning infill segments first so closed outer-wall/perimeter loops
+                            # stay intact for G003 footprint reconstruction on large multi-hundred-layer prints.
+                            non_infill = [s for s in segments if s.role != "infill"]
+                            if len(non_infill) < int(0.8 * max_segments):
+                                infill_only = [s for s in segments if s.role == "infill"][::2]
+                                segments = non_infill + infill_only
+                            else:
+                                segments = segments[::2]
+                                seg_stride *= 2
 
         x, y, z = nx, ny, nz
 
@@ -1040,8 +1082,7 @@ def _parse_gcode_text(
     if not math.isfinite(min_x):
         min_x = min_y = min_z = max_x = max_y = max_z = 0.0
 
-    # First tool select (T0) is normal initialization; count only changes > 1
-    actual_changes = max(0, tool_changes - 1) if tool_changes > 0 else 0
+    actual_changes = tool_changes
     object_names = tuple(named_objects if named_objects else m624_objects)
 
     return GcodeAnalysis(
@@ -1086,7 +1127,7 @@ def _parse_gcode_text(
     )
 
 
-def parse_gcode_plates(path: str | Path, *, max_segments: int = 250_000) -> list[GcodeAnalysis]:
+def parse_gcode_plates(path: str | Path, *, max_segments: int = 1_000_000) -> list[GcodeAnalysis]:
     """Parse every plate in a .gcode.3mf archive (sorted numerically) or a single plain .gcode file."""
     p = Path(path)
     if not p.name.lower().endswith(".gcode.3mf"):
@@ -1170,7 +1211,7 @@ def parse_gcode_plates(path: str | Path, *, max_segments: int = 250_000) -> list
         raise ValueError(f"{p.name}: invalid .gcode.3mf archive: {e}") from e
 
 
-def parse_gcode(path: str | Path, *, max_segments: int = 250_000) -> GcodeAnalysis:
+def parse_gcode(path: str | Path, *, max_segments: int = 1_000_000) -> GcodeAnalysis:
     """Parse .gcode or .gcode.3mf (including multi-plate archives) with full G0/G1/G2/G3 arc support."""
     p = Path(path)
     plates = parse_gcode_plates(p, max_segments=max_segments)

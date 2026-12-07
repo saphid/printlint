@@ -672,3 +672,110 @@ def test_gcode_review_regressions_nozzle_implicit_ams_types_only_and_zip_cap(tmp
     rep_mac = check(macos_3mf, printer="p2s", material="pla")
     assert rep_mac.passed is True
     assert rep_mac.metrics["gcode"]["plate_count"] == 1
+
+
+def test_gcode_round3_nits_line_cap_cr_endings_render_empty_plate1_and_slicer_fallback(tmp_path, monkeypatch):
+    """Regression tests for Round 3 nits: MAX_GCODE_LINES, CR-only .gcode.3mf, empty-plate-1 render, slice_stl fallback."""
+    import subprocess
+    import pytest
+    import printlint.gcode as gcode_mod
+    import printlint.slicer as slicer_mod
+    from printlint.profiles import resolve_profile
+    from printlint.render import render
+
+    # 1. MAX_GCODE_LINES cap (3 lines pass, 4 lines raise "line cap")
+    monkeypatch.setattr(gcode_mod, "MAX_GCODE_LINES", 3)
+    gc_3 = tmp_path / "three_lines.gcode"
+    gc_3.write_text("; header\nG28\nM84\n", encoding="utf-8")
+    assert parse_gcode(gc_3).has_start_gcode is True
+    gc_4 = tmp_path / "four_lines.gcode"
+    gc_4.write_text("; header\nG28\nG1 X10\nM84\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="line cap"):
+        parse_gcode(gc_4)
+    monkeypatch.undo()
+
+    # 2. CR-only line endings inside a .gcode.3mf member parse cleanly (all 5 layers, not 0)
+    cr_gcode = _make_box_gcode(layers=5, bed_temp=55).replace("\n", "\r")
+    cr_3mf = _write_3mf(tmp_path / "cr_only.gcode.3mf", {"Metadata/plate_1.gcode": cr_gcode})
+    parsed_cr = parse_gcode(cr_3mf)
+    assert parsed_cr.layer_count == 5
+    assert len(parsed_cr.segments) > 0
+
+    # 3. Multi-plate render with empty plate 1 renders plate 2 with plate 2's own stats & label
+    from PIL import ImageDraw
+
+    drawn_texts: list[str] = []
+    orig_text = ImageDraw.ImageDraw.text
+
+    def _spy_text(self, xy, text, *args, **kwargs):
+        drawn_texts.append(str(text))
+        return orig_text(self, xy, text, *args, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", _spy_text)
+    empty_p1_3mf = _write_3mf(
+        tmp_path / "empty_p1.gcode.3mf",
+        {
+            "Metadata/plate_1.gcode": "; empty plate\nG28\nM84\n",
+            "Metadata/plate_2.gcode": _make_box_gcode(layers=7, bed_temp=55, x0=50.0, y0=50.0, x1=90.0, y1=90.0),
+        },
+    )
+    out_png = render(empty_p1_3mf, tmp_path / "plate2.png")
+    assert out_png.exists()
+    assert any("(plate_2, 2/2)" in t and "7 layers" in t and "40.0x40.0x" in t for t in drawn_texts)
+    monkeypatch.undo()
+
+    # 4. slice_stl degrades gracefully (returns None) when parse_gcode raises ValueError (e.g., over-cap output)
+    dummy_stl = tmp_path / "box.stl"
+    dummy_stl.write_bytes(b"solid box\nendsolid box\n")
+    monkeypatch.setattr(slicer_mod, "find_slicer", lambda _pref="auto": ("prusa", "/usr/bin/prusa-slicer"))
+
+    def _fake_run(cmd, **_kw):
+        out_idx = cmd.index("--output") + 1
+        Path(cmd[out_idx]).write_text("; ok\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(slicer_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(slicer_mod, "parse_gcode", lambda _p: (_ for _ in ()).throw(ValueError("exceeds cap")))
+    assert slicer_mod.slice_stl(dummy_stl, resolve_profile("p2s", "pla"), preferred="auto") is None
+    monkeypatch.undo()
+
+    # 5. Real Bambu Studio idioms: T0 + T1000 (AMS ready) + T255 (end unload) = 0 filament changes,
+    #    and `; FEATURE: Custom` nozzle load line at X18..240 Y1 does not trigger G001/G009 or inflate extents.
+    bambu_real = tmp_path / "bambu_single_real.gcode"
+    bambu_real.write_text(
+        "\n".join(
+            [
+                "; EXECUTABLE_BLOCK_START",
+                "; FEATURE: Custom",
+                "G90",
+                "M83",
+                "G28",
+                "M140 S55",
+                "M104 S220",
+                "T0",
+                "T1000",
+                "G1 X18.0 Y1.0 Z0.2 F18000",
+                "G0 X240.0 Y1.0 E15 F3000",
+                "G0 X18.0 Y1.5 E15 F3000",
+                "; MACHINE_START_GCODE_END",
+                "; CHANGE_LAYER",
+                ";Z:0.20",
+                "; FEATURE: Outer wall",
+                "G0 X100.0 Y100.0 Z0.20 F6000",
+                "G1 X130.0 Y100.0 E1.0 F1200",
+                "G1 X130.0 Y130.0 E1.0 F1200",
+                "G1 X100.0 Y130.0 E1.0 F1200",
+                "G1 X100.0 Y100.0 E1.0 F1200",
+                "T255",
+                "M104 S0",
+                "M140 S0",
+                "M84",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    rep_bambu = check(bambu_real, printer="p1s", material="petg")
+    assert rep_bambu.passed is True
+    assert rep_bambu.metrics["gcode"]["tool_changes"] == 0
+    assert rep_bambu.metrics["gcode"]["extents_mm"][:2] == [30.0, 30.0]
+    assert not any(f.rule in ("G006", "G009") and not f.ok for f in rep_bambu.findings)
