@@ -1,0 +1,81 @@
+"""Exact mesh loading, manifold checks, yaw-invariant bed fit, and 2D slice-stack analysis."""
+
+from __future__ import annotations
+
+from .io_3mf import _3MF_UNIT_SCALE_MM as _3MF_UNIT_SCALE_MM
+from .io_3mf import (
+    MAX_3MF_COMPONENT_DEPTH,
+    MAX_3MF_COMPONENT_VISITS,
+    MAX_3MF_XML_BYTES,
+    MAX_3MF_XML_ELEMENTS,
+    MAX_MESH_BYTES,
+    MAX_MESH_FACES,
+    load_mesh_objects_strict,
+    load_mesh_strict,
+)
+from .io_3mf import _attrib_path as _attrib_path
+from .io_3mf import _load_3mf_objects_stdlib as _load_3mf_objects_stdlib
+from .io_3mf import _local_tag as _local_tag
+from .io_3mf import _parse_3mf_transform as _parse_3mf_transform
+from .io_3mf import _read_zip_limited as _read_zip_limited
+from .io_3mf import _unique_obj_name as _unique_obj_name
+from .mesh import (
+    TiltedBaseFace,
+    aabb_distance,
+    count_degenerate_faces,
+    find_tilted_base_face,
+    fits_rect_any_yaw,
+    group_touching_objects,
+    manifold_to_trimesh,
+    min_footprint_rect,
+    min_surface_distance,
+    slice_xy_polygon,
+    surface_points,
+    trimesh_to_manifold,
+    union_meshes,
+)
+from .mesh import _extract_polygons as _extract_polygons
+from .overhangs import (
+    FloatingIsland,
+    OverhangRegion,
+    OverhangReport,
+    analyze_overhangs,
+    analyze_slender_features,
+    find_floating_islands,
+)
+from .overhangs import _is_true_bridge as _is_true_bridge
+from .overhangs import _max_boundary_dist as _max_boundary_dist
+from .overhangs import _poly_mrr_dims as _poly_mrr_dims
+from .walls import WallReport, analyze_wall_thickness
+
+__all__ = [
+    "FloatingIsland",
+    "MAX_3MF_COMPONENT_DEPTH",
+    "MAX_3MF_COMPONENT_VISITS",
+    "MAX_3MF_XML_BYTES",
+    "MAX_3MF_XML_ELEMENTS",
+    "MAX_MESH_BYTES",
+    "MAX_MESH_FACES",
+    "OverhangRegion",
+    "OverhangReport",
+    "TiltedBaseFace",
+    "WallReport",
+    "aabb_distance",
+    "analyze_overhangs",
+    "analyze_slender_features",
+    "analyze_wall_thickness",
+    "count_degenerate_faces",
+    "find_floating_islands",
+    "find_tilted_base_face",
+    "fits_rect_any_yaw",
+    "group_touching_objects",
+    "load_mesh_objects_strict",
+    "load_mesh_strict",
+    "manifold_to_trimesh",
+    "min_footprint_rect",
+    "min_surface_distance",
+    "slice_xy_polygon",
+    "surface_points",
+    "trimesh_to_manifold",
+    "union_meshes",
+]
