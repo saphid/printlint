@@ -1,0 +1,306 @@
+"""Bambu Studio / OrcaSlicer / PrusaSlicer metadata parsing and normalization."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .parser import GcodeAnalysis
+
+_TOTAL_FILAMENT_G_RE = re.compile(r"total filament weight \[g\]\s*[:=]\s*([\d.,;\s]+)", re.IGNORECASE)
+_FILAMENT_USED_G_RE = re.compile(r"(?:filament used \[g\]|filament weight \[g\])\s*[:=]\s*([\d.,;\s]+)", re.IGNORECASE)
+_TIME_RE = re.compile(
+    r"(?:estimated printing time[^:=]*|model printing time|total estimated time)\s*[:=]\s*(.+)", re.IGNORECASE
+)
+_SPIRAL_VASE_RE = re.compile(r"^;\s*spiral_vase\s*[:=]\s*(1|true)\b", re.IGNORECASE)
+_PRINTING_OBJ_RE = re.compile(r"^;\s*printing\s+object\s+(.+)$", re.IGNORECASE)
+_EXCLUDE_OBJ_NAME_RE = re.compile(r"\bNAME=([^\s]+)", re.IGNORECASE)
+_PRINTER_MODEL_RE = re.compile(r"^;\s*printer_model\s*[:=]\s*(.+)$", re.IGNORECASE)
+_PRINTER_MODEL_ID_RE = re.compile(r"^;\s*printer_model_id\s*[:=]\s*(.+)$", re.IGNORECASE)
+_PRINTER_SETTINGS_ID_RE = re.compile(r"^;\s*printer_settings_id\s*[:=]\s*(.+)$", re.IGNORECASE)
+_NOZZLE_DIAM_RE = re.compile(r"^;\s*nozzle_diameter\s*[:=]\s*(.+)$", re.IGNORECASE)
+_FILAMENT_TYPE_RE = re.compile(r"^;\s*filament_type\s*[:=]\s*(.+)$", re.IGNORECASE)
+_PLATE_NUM_RE = re.compile(r"plate[_\-]?(\d+)", re.IGNORECASE)
+
+_PRINTER_MODEL_ID_MAP: dict[str, str] = {
+    "n7": "p2s",
+    "c12": "p1s",
+    "c11": "p1p",
+    "bl-p001": "x1c",
+    "bl-p002": "x1",
+    "c13": "x1e",
+    "n1": "a1mini",
+    "n2s": "a1",
+}
+
+
+@dataclass
+class _SlicePlateMeta:
+    index: int | None = None
+    printer_model_id: str | None = None
+    printer_model: str | None = None
+    nozzle_diameter_mm: float | None = None
+    prediction_s: float | None = None
+    weight_g: float | None = None
+    filaments: tuple[dict[str, Any], ...] = ()
+    dropped_printer_model_id: bool = False
+
+
+@dataclass
+class _ProjectMeta:
+    printer_model: str | None = None
+    printer_settings_id: str | None = None
+    nozzle_diameter_mm: float | None = None
+    filament_types: tuple[str, ...] = ()
+    curr_bed_type: str | None = None
+
+
+def _clean_meta_str(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    val = raw.strip().strip('"').strip("'").strip()
+    return val if val else None
+
+
+def _try_float(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    s = str(raw).strip().strip('"').strip("'")
+    if not s:
+        return None
+    try:
+        val = float(s)
+        return val if math.isfinite(val) else None
+    except ValueError:
+        return None
+
+
+def _parse_first_float(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            val = _parse_first_float(item)
+            if val is not None:
+                return val
+        return None
+    s = str(raw).strip()
+    for part in re.split(r"[,;\s]+", s):
+        val = _try_float(part)
+        if val is not None and val > 0:
+            return val
+    return None
+
+
+def _parse_str_list(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        out = [c for item in raw if (c := _clean_meta_str(str(item))) is not None]
+        return tuple(out)
+    s = str(raw).strip()
+    if not s:
+        return ()
+    parts = re.split(r"[;,]+", s)
+    return tuple(c for p in parts if (c := _clean_meta_str(p)) is not None)
+
+
+def _plate_sort_key(member_name: str) -> tuple[int, int, str]:
+    m = _PLATE_NUM_RE.search(member_name)
+    if m:
+        return (0, int(m.group(1)), member_name.lower())
+    return (1, 0, member_name.lower())
+
+
+def _plate_index_from_name(member_name: str) -> int | None:
+    m = _PLATE_NUM_RE.search(member_name)
+    return int(m.group(1)) if m else None
+
+
+def _normalize_printer_model(
+    model_id: str | None,
+    model_name: str | None,
+    settings_id: str | None = None,
+) -> str | None:
+    """Normalize Bambu/Prusa/Creality/Voron printer model codes & names to printlint profile keys."""
+    if model_id:
+        low_id = model_id.strip().lower()
+        if low_id in _PRINTER_MODEL_ID_MAP:
+            return _PRINTER_MODEL_ID_MAP[low_id]
+    for raw in (model_name, settings_id, model_id):
+        if not raw:
+            continue
+        low = raw.strip().lower()
+        if low in _PRINTER_MODEL_ID_MAP:
+            return _PRINTER_MODEL_ID_MAP[low]
+        if re.search(r"\ba1[\s_-]*mini\b", low):
+            return "a1mini"
+        if re.search(r"\bp2s\b", low):
+            return "p2s"
+        if re.search(r"\bp1s\b", low):
+            return "p1s"
+        if re.search(r"\bp1p\b", low):
+            return "p1p"
+        if re.search(r"\bx1[\s_-]*carbon\b|\bx1c\b", low):
+            return "x1c"
+        if re.search(r"\bx1e\b", low):
+            return "x1e"
+        if re.search(r"\bbambu\s+lab\s+a1\b|\ba1\b", low):
+            return "a1"
+        if re.search(r"\bmk4s?\b", low):
+            return "mk4"
+        if re.search(r"\bender[\s_-]*3\b", low):
+            return "ender3"
+        if re.search(r"\bvoron[\s_-]*2\.?4\b", low):
+            return "voron24_350"
+    return None
+
+
+def _material_family(raw: str) -> str | None:
+    """Map slicer filament type or printlint material name into a coarse thermal material family."""
+    s = raw.strip().lower()
+    if not s:
+        return None
+    if any(tok in s for tok in ("support", "pva", "bvoh", "hips")):
+        return None
+    if "petg" in s or "pctg" in s:
+        return "petg"
+    if "pla" in s:
+        return "pla"
+    if "asa" in s or "abs" in s:
+        return "abs_asa"
+    if "tpu" in s or "tpe" in s or "flex" in s:
+        return "tpu"
+    if re.search(r"\bpa\d*\b|\bpa-|\bnylon\b|\bpaht\b", s):
+        return "pa"
+    if re.search(r"\bpc\b|\bpc-|\bpolycarbonate\b", s):
+        return "pc"
+    return None
+
+
+def _is_filament_used(fil: dict[str, Any]) -> bool:
+    ug = fil.get("used_g")
+    um = fil.get("used_m")
+    if ug is None and um is None:
+        return True
+    return (ug is not None and ug > 0.0) or (um is not None and um > 0.0)
+
+
+def _parse_slice_info_xml(raw_bytes: bytes) -> tuple[dict[int, _SlicePlateMeta], list[_SlicePlateMeta]]:
+    by_index: dict[int, _SlicePlateMeta] = {}
+    ordered: list[_SlicePlateMeta] = []
+    try:
+        root = ET.fromstring(raw_bytes.decode("utf-8", errors="replace"))
+    except ET.ParseError:
+        return by_index, ordered
+
+    for plate_el in root.findall(".//plate"):
+        meta_map: dict[str, str] = {}
+        for m_el in plate_el.findall("metadata"):
+            k = m_el.attrib.get("key")
+            if k is not None:
+                meta_map[k] = m_el.attrib.get("value", "")
+
+        idx_raw = meta_map.get("index")
+        plate_idx: int | None = None
+        if idx_raw is not None:
+            try:
+                plate_idx = int(idx_raw.strip())
+            except ValueError:
+                plate_idx = None
+
+        has_model_id_key = "printer_model_id" in meta_map
+        model_id = _clean_meta_str(meta_map.get("printer_model_id"))
+        model_name = _clean_meta_str(meta_map.get("printer_model"))
+        dropped_id = (has_model_id_key and model_id is None) or (not has_model_id_key and model_name is None)
+
+        nozzle = _parse_first_float(meta_map.get("nozzle_diameters") or meta_map.get("nozzle_diameter"))
+        pred_s = _try_float(meta_map.get("prediction"))
+        weight_g = _try_float(meta_map.get("weight"))
+
+        fils: list[dict[str, Any]] = []
+        for f_el in plate_el.findall("filament"):
+            fils.append(
+                {
+                    "id": _clean_meta_str(f_el.attrib.get("id")),
+                    "type": _clean_meta_str(f_el.attrib.get("type")),
+                    "color": _clean_meta_str(f_el.attrib.get("color")),
+                    "used_g": _try_float(f_el.attrib.get("used_g")),
+                    "used_m": _try_float(f_el.attrib.get("used_m")),
+                    "tray_info_idx": _clean_meta_str(f_el.attrib.get("tray_info_idx")),
+                }
+            )
+
+        pm = _SlicePlateMeta(
+            index=plate_idx,
+            printer_model_id=model_id,
+            printer_model=model_name,
+            nozzle_diameter_mm=nozzle,
+            prediction_s=pred_s if (pred_s is not None and pred_s > 0) else None,
+            weight_g=weight_g if (weight_g is not None and weight_g >= 0) else None,
+            filaments=tuple(fils),
+            dropped_printer_model_id=dropped_id,
+        )
+        ordered.append(pm)
+        if plate_idx is not None:
+            by_index[plate_idx] = pm
+
+    return by_index, ordered
+
+
+def _parse_project_settings_json(raw_bytes: bytes) -> _ProjectMeta | None:
+    try:
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _ProjectMeta(
+        printer_model=_clean_meta_str(data.get("printer_model") if isinstance(data.get("printer_model"), str) else None),
+        printer_settings_id=_clean_meta_str(
+            data.get("printer_settings_id") if isinstance(data.get("printer_settings_id"), str) else None
+        ),
+        nozzle_diameter_mm=_parse_first_float(data.get("nozzle_diameter")),
+        filament_types=_parse_str_list(data.get("filament_type")),
+        curr_bed_type=_clean_meta_str(
+            data.get("curr_bed_type") if isinstance(data.get("curr_bed_type"), str) else None
+        ),
+    )
+
+
+def _aggregate_filaments(plates: list[GcodeAnalysis]) -> tuple[dict[str, Any], ...]:
+    merged: dict[tuple[Any, ...], dict[str, Any]] = {}
+    order: list[tuple[Any, ...]] = []
+    for pl in plates:
+        for f in pl.filaments:
+            key = (f.get("id"), f.get("type"), f.get("color"), f.get("tray_info_idx"))
+            if key not in merged:
+                merged[key] = dict(f)
+                order.append(key)
+            else:
+                cur = merged[key]
+                for field_name in ("used_g", "used_m"):
+                    v_add = f.get(field_name)
+                    if v_add is not None:
+                        cur[field_name] = round((cur.get(field_name) or 0.0) + v_add, 3)
+    return tuple(merged[k] for k in order)
+
+
+def _parse_duration_s(raw: str) -> float | None:
+    s = raw.strip()
+    total = 0.0
+    matched = False
+    for unit, mult in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        m = re.search(rf"(\d+(?:\.\d+)?)\s*{unit}\b", s)
+        if m:
+            total += float(m.group(1)) * mult
+            matched = True
+    return total if matched else None
