@@ -1,0 +1,95 @@
+---
+name: printlint
+description: Check STL/3MF/STEP/G-code printability before printing.
+license: MIT
+compatibility: Needs Python 3.11+ and the printlint CLI (pip). STEP needs printlint[cad]. MCP server optional.
+metadata:
+  author: SAPHID (saphid)
+  version: "0.5.0"
+  hermes:
+    category: 3d-printing
+    tags: [3d-printing, cad, stl, 3mf, step, gcode, mcp, linting]
+---
+
+# printlint Skill
+
+printlint is an executable linter for 3D-printable meshes (`.stl`, `.3mf`, `.obj`, optional `.step`/`.stp`), CAD submission directories and sliced G-code (`.gcode`, `.gcode.3mf`). It returns pass/fail findings with an epistemic tier and, for common CAD failures, a structured `hint` you can turn into an exact model edit. It does not slice, repair or edit models; you fix the source and re-check.
+
+## When to Use
+
+- Before you export, hand off or print any CAD model, STL, 3MF, OBJ or STEP file.
+- After every CAD edit, until `check` passes (exit code 0).
+- After slicing, on the `.gcode` / `.gcode.3mf`, before it goes to the printer.
+- When the user asks if a part will print, fit the bed, stand up, or needs supports.
+
+## Prerequisites
+
+Install the CLI pinned to a release (STEP support is the optional `cad` extra):
+
+```sh
+pip install "git+https://github.com/saphid/printlint@v0.5.0"
+pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.5.0"  # adds .step/.stp
+```
+
+Optional MCP server (same checks as tools instead of shell calls): run `printlint mcp` as a stdio server named `printlint`. It exposes `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_rules` and `printlint_profiles`. Hermes registers them as `mcp_printlint_printlint_check` and so on. Setup snippets for Hermes, Claude Code and Codex are in the printlint README, section "Agent Skill and MCP Setup".
+
+## How to Run
+
+Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` to `check` and `inspect` and parse stdout. Exit codes: `0` pass, `1` lint failure, `2` bad arguments, brief or config.
+
+```sh
+printlint check part.stl --json
+```
+
+If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`) and returns the same report.
+
+## Quick Reference
+
+| Task | Command |
+|---|---|
+| Universal printability check | `printlint check part.stl --json` |
+| Pick printer / material / nozzle | `printlint check part.3mf --printer a1mini --material petg --nozzle 0.4 --json` |
+| Custom bed size | `printlint check part.stl --bed 220x220x250 --json` |
+| Decorative model printed with supports | `printlint check model.3mf --advisory --json` |
+| CAD submission vs brief, with rebuild | `printlint check ./my_part --brief brief.toml --rebuild --json` |
+| Warnings fail too | `printlint check part.stl --strict --json` |
+| STEP B-rep (needs `[cad]`) | `printlint check bracket.step --json` |
+| Sliced G-code readback | `printlint check plate.gcode.3mf --printer p2s --material pla_silk --json` |
+| Geometry metrics + orientation ideas | `printlint inspect part.stl --json` |
+| Visual check (8-view PNG) | `printlint render ./my_part -o preview.png --explode` |
+| Rule catalog / profiles | `printlint rules --json` · `printlint profiles --json` |
+
+Built-in printers: `p2s`, `p1s` (default), `x1c`, `a1`, `a1mini`, `mk4`, `ender3`, `voron24_350`, `generic`. Run `printlint profiles` for materials (default `pla`).
+
+## Procedure
+
+1. Export the model in its intended print orientation, seated on Z = 0.
+2. Run `printlint check <target> --json` with the user's printer and material. Add `--brief` when a typed brief exists.
+3. Read the report. `passed` and `score` summarise it. Act on findings where `ok` is `false`:
+   - `severity: "error"` blocks the print. `severity: "warning"` is advisory unless you used `--strict`.
+   - `tier` says how the rule knows: `1` = `T1:math` (geometric fact, fix it), `2` = `T2:slice` (layer/slicer evidence, fix it or justify supports), `3` = `T3:empirical` (printer/material advice, usually a warning).
+   - `hint`, when present, gives exact numbers to change. For example `deficit_mm` (P006: thicken by this much at `location`), `rotate_to_face_normal` (P003: put this face on the bed), `worst_angle_deg` vs `max_overhang_deg` (P005), `overlap_mm3` (A001, P001 object overlap).
+   - Field-by-field details: [references/report-format.md](references/report-format.md).
+4. For overhang or bed-contact failures, run `printlint inspect <target> --json` and check `parts[].suggested_orientations`. A candidate with `improves_current: true` names a face `normal` to put down on the bed.
+5. Change the CAD source (parameters, wall thickness, fillets/chamfers, orientation), re-export, and re-run `check`. Repeat until the exit code is `0`. Do not mute rules with `--advisory` or `--supports` unless the user really intends a supported or decorative print.
+6. For assemblies and internal features, render `printlint render <target> -o preview.png` and look at the image before you hand off.
+7. After slicing, run `check` on the `.gcode` / `.gcode.3mf` with the same `--printer` and `--material` (G001–G009 readback rules). Add `--multicolor` for intentional AMS/filament changes.
+
+For full CAD submissions (`submission.json`, parametric source, `--rebuild`), follow the [CAD agent prompt template](https://github.com/saphid/printlint/blob/v0.5.0/docs/cad-agent-prompt.md). For a SolidCraft MCP + printlint MCP edit loop, see the [README section](https://github.com/saphid/printlint/blob/v0.5.0/README.md#solidcraft-mcp--printlint-mcp).
+
+## Pitfalls
+
+- **Exit code vs JSON with `--strict`:** the CLI's JSON `passed` ignores `--strict`; the exit code honours it. The MCP `printlint_check` sets `passed` to the strict result when `strict` is true.
+- **STEP without `[cad]`:** the check fails `M001` with "STEP/STP support requires optional 'cad' dependencies". Install the extra; do not convert by hand.
+- **Directories:** a directory target uses its `submission.json`, else it auto-discovers mesh files. With `--brief`, `submission.json` is required. STEP files are never auto-discovered: pass them directly or declare them in `submission.json`.
+- **Wrong printer:** the default profile is `p1s` + `pla`. Bed fit (`P002`), overhang limits and G-code drift rules depend on `--printer`, `--material` and `--nozzle`, so set them.
+- **Slow or large meshes:** inputs are capped (about 50 MiB, 500k faces). Decimate huge scans before you check them.
+- **Do not edit the mesh to pass:** fix the parametric source and re-export, or `--rebuild` (M002) will fail.
+
+## Verification
+
+```sh
+printlint check part.stl --json; echo "exit=$?"
+```
+
+Done when the exit code is `0` (and, if the user wants warnings gated, with `--strict`).

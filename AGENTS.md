@@ -25,6 +25,7 @@ Every commit must keep all three green. CI runs these plus CLI smoke checks acro
 - `printlint/cli.py` & `printlint/mcp_server.py` — CLI entrypoints and zero-dependency JSON-RPC 2.0 MCP stdio server.
 - `printlint/slicer.py` — Optional headless PrusaSlicer / OrcaSlicer / Bambu Studio backend adapter.
 - `printlint/judge.py` — Blinded judging packet builder and calibration checks.
+- `skills/printlint/` — Agent Skills / Hermes skill (`SKILL.md` + `references/`). On release, bump its `metadata.version` and `@vX.Y.Z` install pins with `pyproject.toml`; `tests/test_agent_skill.py` checks frontmatter, pins and that every shown command parses with `cli.build_parser()`.
 
 ## Non-Negotiable Invariants
 

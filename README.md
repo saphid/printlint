@@ -139,6 +139,46 @@ Parametric CAD agents can pair **SolidCraft MCP** (authoring, parameter updates,
 3. **Optimize print orientation** via `printlint_inspect`: single-body parts (and touching multicolor composites) up to 50k triangles include `suggested_orientations` ranked by unsupported overhang reduction and bed contact area, flagging candidates where `improves_current` is `true` so the agent can re-export onto that face normal (omitted on disjoint multi-object 3MF plates and dense >50k-face meshes).
 4. **Visually verify** internal pockets, walls, and assembly clearances via `printlint_render` (8-view Z-buffered contact sheet with cutaways).
 
+## Agent Skill and MCP Setup
+
+[`skills/printlint/`](skills/printlint/SKILL.md) is an [Agent Skills](https://agentskills.io/specification) folder that tells an agent when and how to run `printlint` (check before export/print and after slicing, read tiers and `hint`s, iterate until exit code 0). The same folder works in [Hermes Agent](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills), Claude Code and Codex. Install the CLI first (`pip install "git+https://github.com/saphid/printlint@v0.5.0"`, see [Install](#install)), then pin the skill to a release tag. Replace `<tag>` below with a release that ships `skills/printlint/` (v0.5.0 predates the skill), and read the skill before you install it.
+
+**Hermes Agent** — install from the tag-pinned URL (Hermes also fetches the linked `references/` file and security-scans the bundle):
+
+```sh
+hermes skills install https://raw.githubusercontent.com/saphid/printlint/<tag>/skills/printlint/SKILL.md
+```
+
+Then add the MCP server (optional; the skill also works through the CLI). Either run `hermes mcp add printlint --command printlint --args mcp`, or add this to `~/.hermes/config.yaml`:
+
+```yaml
+mcp_servers:
+  printlint:
+    command: "printlint"   # use the absolute path if printlint is in a venv not on Hermes' PATH
+    args: ["mcp"]
+```
+
+Start a new session (or `/reload mcp`). Hermes exposes the tools as `mcp_printlint_printlint_check`, `mcp_printlint_printlint_inspect`, and so on. Check the connection with `hermes mcp test printlint`.
+
+**One copy for Codex, Claude Code and Hermes** — from a checkout of the tag:
+
+```sh
+git clone --depth 1 --branch <tag> https://github.com/saphid/printlint printlint-src
+mkdir -p ~/.agents/skills ~/.claude/skills
+cp -R printlint-src/skills/printlint ~/.agents/skills/   # Codex reads ~/.agents/skills
+cp -R printlint-src/skills/printlint ~/.claude/skills/   # Claude Code reads ~/.claude/skills
+claude mcp add --scope user printlint -- printlint mcp   # Claude Code MCP (optional)
+codex mcp add printlint -- printlint mcp                 # Codex MCP (optional)
+```
+
+Hermes can share the `~/.agents/skills` copy instead of `hermes skills install`. Add this to `~/.hermes/config.yaml`:
+
+```yaml
+skills:
+  external_dirs:
+    - ~/.agents/skills
+```
+
 ## Blinded Judging & Benchmarks
 
 `printlint.judge` builds anonymized packets (`build_packet`) with blind 8-view Z-buffered renders (never leaking part filenames) and gates judge reliability on known good/bad/overbuilt controls (`calibration`). See [`docs/benchmarks.md`](docs/benchmarks.md) for the pre-registered ablation results showing **100% vs 16.7% lint pass rate**, **+0.63 median combined score**, and **13% faster build times** when LLM agents use `printlint`.

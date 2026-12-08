@@ -92,7 +92,8 @@ def _cmd_profiles(as_json: bool) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Build the ``printlint`` argument parser (shared by :func:`main` and drift tests)."""
     ap = argparse.ArgumentParser(
         prog="printlint",
         description="Universal executable linter for 3D-printable STLs, 3MFs, OBJs, optional STEP/STP B-reps, CAD submissions, and sliced G-code.",
@@ -149,8 +150,11 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--json", action="store_true")
 
     sp.add_parser("mcp", help="start a zero-dependency MCP stdio server for LLM agents")
+    return ap
 
-    a = ap.parse_args(argv)
+
+def main(argv: list[str] | None = None) -> int:
+    a = build_parser().parse_args(argv)
 
     if a.cmd == "rules":
         return _cmd_rules(a.json)
