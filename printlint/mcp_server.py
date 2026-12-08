@@ -2,9 +2,11 @@
 
 Exposes printlint_check, printlint_inspect, printlint_render, printlint_rules, and
 printlint_profiles over standard newline-delimited JSON-RPC 2.0 stdio transport.
-Successful tool results carry the JSON payload as `structuredContent` next to the
-text block (list payloads are wrapped as `{"items": [...]}`), and `printlint_render`
-also returns the written PNG as an inline image block.
+Successful results of check/inspect/rules/profiles carry the JSON payload as
+`structuredContent` next to the text block (non-finite numbers become null).
+`printlint_render` returns the written PNG as an inline image block instead and has no
+outputSchema/structuredContent, because some clients (e.g. Codex) drop content blocks
+whenever structuredContent is present.
 Start with: `printlint mcp`
 """
 
@@ -25,7 +27,8 @@ from .spec import SpecError, load_brief
 
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
-MAX_RENDER_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_RENDER_IMAGE_BYTES = 4 * 1024 * 1024  # raw PNG bytes (base64 adds ~33%)
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 SERVER_INFO = {"name": "printlint", "version": "0.5.1"}
 
 TOOLS: list[dict[str, Any]] = [
@@ -70,6 +73,7 @@ TOOLS: list[dict[str, Any]] = [
                 "metrics": {"type": "object", "description": "Resolved profile, mode and geometry/G-code metrics"},
                 "findings": {"type": "array", "description": "Every check result with ok, severity, tier, message and optional hint"},
             },
+            "required": ["passed", "score", "checks", "warnings", "metrics", "findings"],
             "additionalProperties": True,
         },
     },
@@ -96,9 +100,10 @@ TOOLS: list[dict[str, Any]] = [
                 "profile": {"type": "object", "description": "Resolved printer/material profile"},
                 "parts": {"type": "array", "description": "Per-body measurements: extents_mm, volume_mm3, bed contact, suggested_orientations"},
                 "objects": {"type": "array", "description": "Named scene objects found in the target (e.g. 3MF object names)"},
-                "est_total_mass_g": {"type": "number", "description": "Estimated total mass in grams"},
+                "est_total_mass_g": {"type": ["number", "null"], "description": "Estimated total mass in grams (null if not finite)"},
                 "gcode": {"type": "object", "description": "G-code stats for kind='gcode' targets"},
             },
+            "required": ["kind", "profile"],
             "additionalProperties": True,
         },
     },
@@ -115,14 +120,6 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["target"],
         },
-        "outputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute path of the written PNG contact sheet"},
-                "image_omitted": {"type": "string", "description": "'too large' when the PNG exceeds the inline image cap, so no image block is returned"},
-            },
-            "additionalProperties": True,
-        },
     },
     {
         "name": "printlint_rules",
@@ -134,6 +131,7 @@ TOOLS: list[dict[str, Any]] = [
                 "rules": {"type": "array", "description": "Every enforced rule with id, severity, tier, scope and description"},
                 "probes": {"type": "array", "description": "Typed dimensional probes with id, tier and description"},
             },
+            "required": ["rules", "probes"],
             "additionalProperties": True,
         },
     },
@@ -147,6 +145,7 @@ TOOLS: list[dict[str, Any]] = [
                 "printers": {"type": "object", "description": "Printer profile name -> bed size, nozzle, cooling and exclusion-zone settings"},
                 "materials": {"type": "object", "description": "Material profile name -> density, infill, temperature and limit settings"},
             },
+            "required": ["printers", "materials"],
             "additionalProperties": True,
         },
     },
@@ -248,6 +247,10 @@ def _render_image_block(payload: dict[str, Any]) -> dict[str, Any] | None:
             return None
         data = Path(path).read_bytes()
     except OSError:
+        payload["image_omitted"] = "unreadable"
+        return None
+    if not data.startswith(_PNG_MAGIC):  # Pillow picks the format from `out`'s extension
+        payload["image_omitted"] = "not a PNG"
         return None
     return {"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": "image/png"}
 
@@ -269,8 +272,14 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
 
     if method == "initialize":
         params = msg.get("params") or {}
+        if not isinstance(params, dict):
+            return err(-32602, "invalid initialize params")
         requested = params.get("protocolVersion")
-        version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
+        # Answer with the newest version we support that is not newer than the client's (e.g. 2025-03-26 -> 2024-11-05);
+        # otherwise our latest. Echoing a newer default to an older client makes strict SDKs refuse to connect.
+        version = PROTOCOL_VERSION
+        if isinstance(requested, str):
+            version = max((v for v in SUPPORTED_PROTOCOL_VERSIONS if v <= requested), default=PROTOCOL_VERSION)
         return ok(
             {
                 "protocolVersion": version,
@@ -284,6 +293,8 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
         return ok({"tools": TOOLS})
     if method == "tools/call":
         params = msg.get("params") or {}
+        if not isinstance(params, dict):
+            return err(-32602, "invalid tools/call params")
         tool_name = params.get("name")
         tool_args = params.get("arguments") or {}
         if not isinstance(tool_name, str) or not isinstance(tool_args, dict):
@@ -292,16 +303,17 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             payload = call_tool(tool_name, tool_args)
         except (SpecError, ValueError, KeyError, OSError) as e:
             return ok({"content": [{"type": "text", "text": json.dumps({"error": str(e)})}], "isError": True})
-        payload = json.loads(json.dumps(payload))
-        image_block = _render_image_block(payload) if tool_name == "printlint_render" and isinstance(payload, dict) else None
-        content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(payload, indent=2)}]
-        if image_block is not None:
-            content.append(image_block)
-        result: dict[str, Any] = {"content": content, "isError": False}
+        # Normalise to strict JSON: tuples -> lists, NaN/Infinity -> null (bare tokens would break the JSON-RPC line).
+        payload = json.loads(json.dumps(payload), parse_constant=lambda _c: None)
+        if tool_name == "printlint_render":
+            image_block = _render_image_block(payload) if isinstance(payload, dict) else None
+            content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(payload, indent=2)}]
+            if image_block is not None:
+                content.append(image_block)
+            return ok({"content": content, "isError": False})
+        result: dict[str, Any] = {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}], "isError": False}
         if isinstance(payload, dict):
             result["structuredContent"] = payload
-        elif isinstance(payload, list):
-            result["structuredContent"] = {"items": payload}
         return ok(result)
     return err(-32601, f"method not found: {method}")
 

@@ -41,7 +41,7 @@ Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` 
 printlint check part.stl --json
 ```
 
-If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Successful MCP results also include the same JSON as `structuredContent`, and `printlint_render` returns the PNG as an inline image block. Pass absolute paths for `target`, `brief`, `profile` and `out`; relative paths resolve against the MCP server's working directory, not yours.
+If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Successful `printlint_check`, `printlint_inspect`, `printlint_rules` and `printlint_profiles` results also include the same JSON as `structuredContent`; `printlint_render` returns the PNG as an inline image block (no `structuredContent`). Pass absolute paths for `target`, `brief`, `profile` and `out`; relative paths resolve against the MCP server's working directory, not yours.
 
 ## Quick Reference
 

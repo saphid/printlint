@@ -260,14 +260,19 @@ def test_mcp_stdio_server(tmp_path):
     buf_out = io.StringIO()
     assert serve_stdio(buf_in, buf_out) == 0
 
-    resps = {r["id"]: r["result"] for r in (json.loads(line) for line in buf_out.getvalue().splitlines())}
+    def _reject(token: str) -> None:
+        raise AssertionError(f"non-JSON token {token} on the MCP stdio wire")
+
+    resps = {r["id"]: r["result"] for r in (json.loads(line, parse_constant=_reject) for line in buf_out.getvalue().splitlines())}
     assert resps[1]["serverInfo"]["name"] == "printlint"
     assert len(resps[2]["tools"]) == 5
     assert resps[3]["isError"] is False and "P007" in resps[3]["content"][0]["text"]
     assert resps[4]["isError"] is False and "pla_silk" in resps[4]["content"][0]["text"]
     assert resps[5]["isError"] is False and json.loads(resps[5]["content"][0]["text"])["parts"][0]["extents_mm"] == [50.0, 40.0, 6.0]
     assert resps[6]["isError"] is False and json.loads(resps[6]["content"][0]["text"])["passed"] is True
+    assert resps[6]["structuredContent"] == json.loads(resps[6]["content"][0]["text"])
     assert resps[7]["isError"] is False and out_png.exists()
+    assert [c["type"] for c in resps[7]["content"]] == ["text", "image"] and "structuredContent" not in resps[7]
     assert resps[8]["isError"] is False and json.loads(resps[8]["content"][0]["text"])["passed"] is False
 
 

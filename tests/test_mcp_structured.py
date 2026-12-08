@@ -39,9 +39,13 @@ def _validate_against_output_schema(payload: dict[str, Any], tool: dict[str, Any
     assert schema["type"] == "object"
     assert schema["additionalProperties"] is True
     assert isinstance(payload, dict)
+    for key in schema.get("required", []):
+        assert key in payload, f"{tool['name']}: required key {key} missing"
     for key, prop in schema["properties"].items():
         if key in payload:
-            assert _matches_schema_type(payload[key], prop["type"]), f"{tool['name']}: {key}={payload[key]!r} is not {prop['type']}"
+            types = prop["type"] if isinstance(prop["type"], list) else [prop["type"]]
+            ok = any(payload[key] is None if t == "null" else _matches_schema_type(payload[key], t) for t in types)
+            assert ok, f"{tool['name']}: {key}={payload[key]!r} is not {prop['type']}"
 
 
 def _call(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -52,19 +56,31 @@ def _call(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
 
 @pytest.mark.parametrize(
     ("requested", "expected"),
-    [("2025-06-18", "2025-06-18"), ("2024-11-05", "2024-11-05"), ("2023-01-01", "2025-06-18"), (None, "2025-06-18")],
+    [
+        ("2025-06-18", "2025-06-18"),
+        ("2024-11-05", "2024-11-05"),
+        ("2025-03-26", "2024-11-05"),  # older than our newest: answer with the newest we have that it can speak
+        ("2025-11-25", "2025-06-18"),
+        ("2023-01-01", "2025-06-18"),
+        (None, "2025-06-18"),
+        (123, "2025-06-18"),
+    ],
 )
-def test_initialize_negotiates_protocol_version(requested: str | None, expected: str):
+def test_initialize_negotiates_protocol_version(requested: Any, expected: str):
     params: dict[str, Any] = {} if requested is None else {"protocolVersion": requested}
     resp = handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params})
     assert resp is not None
     assert resp["result"]["protocolVersion"] == expected
 
 
-def test_every_tool_declares_an_output_schema():
+def test_structured_tools_declare_output_schemas_and_render_does_not():
     assert {t["name"] for t in TOOLS} == {"printlint_check", "printlint_inspect", "printlint_render", "printlint_rules", "printlint_profiles"}
     for tool in TOOLS:
+        if tool["name"] == "printlint_render":
+            assert "outputSchema" not in tool  # Codex drops image blocks when structuredContent is present
+            continue
         assert tool["outputSchema"]["type"] == "object", tool["name"]
+        assert tool["outputSchema"]["required"], tool["name"]
         assert tool["outputSchema"]["additionalProperties"] is True, tool["name"]
         assert tool["outputSchema"]["properties"], tool["name"]
 
@@ -74,29 +90,37 @@ def test_every_tool_declares_an_output_schema():
     [
         ("printlint_check", {"target": OWL}),
         ("printlint_inspect", {"target": OWL}),
-        ("printlint_render", {"target": OWL}),
         ("printlint_rules", {}),
         ("printlint_profiles", {}),
     ],
 )
-def test_successful_calls_return_structured_content_matching_text(tool_name: str, args: dict[str, Any], tmp_path: Path):
-    if tool_name == "printlint_render":
-        args = {**args, "out": str(tmp_path / "owl.png")}
+def test_successful_calls_return_structured_content_matching_text(tool_name: str, args: dict[str, Any]):
     result = _call(tool_name, args)
     assert result["isError"] is False
     text_payload = json.loads(result["content"][0]["text"])
     structured = result["structuredContent"]
-    expected = text_payload if isinstance(text_payload, dict) else {"items": text_payload}
-    assert structured == expected
+    assert structured == text_payload
     _validate_against_output_schema(structured, next(t for t in TOOLS if t["name"] == tool_name))
 
 
-def test_list_payloads_are_wrapped_as_items_for_structured_content(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(mcp_server, "call_tool", lambda name, args: [{"rule": "P001"}])
-    result = _call("printlint_rules")
-    assert result["isError"] is False
-    assert result["content"][0]["text"] == json.dumps([{"rule": "P001"}], indent=2)
-    assert result["structuredContent"] == {"items": [{"rule": "P001"}]}
+def test_non_finite_numbers_become_null_so_the_line_stays_valid_json(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(mcp_server, "call_tool", lambda name, args: {"passed": True, "score": float("nan"), "checks": {},
+                                                                     "warnings": 0, "metrics": {"x": float("inf")}, "findings": []})
+    resp = handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "printlint_check", "arguments": {"target": "x"}}})
+    line = json.dumps(resp)
+
+    def _reject(token: str) -> None:
+        raise AssertionError(f"non-JSON token {token} in MCP response")
+
+    json.loads(line, parse_constant=_reject)
+    assert resp is not None and resp["result"]["structuredContent"]["score"] is None
+
+
+@pytest.mark.parametrize("params", [[1], "x", 5])
+@pytest.mark.parametrize("method", ["initialize", "tools/call"])
+def test_non_object_params_are_rejected_not_crashing(method: str, params: Any):
+    resp = handle_message({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    assert resp is not None and resp["error"]["code"] == -32602
 
 
 def test_render_returns_inline_png_image_block(tmp_path: Path):
@@ -108,8 +132,15 @@ def test_render_returns_inline_png_image_block(tmp_path: Path):
     assert image["type"] == "image" and image["mimeType"] == "image/png"
     png = base64.b64decode(image["data"], validate=True)
     assert png.startswith(b"\x89PNG")
-    assert png == Path(result["structuredContent"]["path"]).read_bytes()
-    assert "data" not in result["structuredContent"]  # structuredContent carries the path, never the base64
+    assert png == Path(json.loads(result["content"][0]["text"])["path"]).read_bytes()
+    assert "structuredContent" not in result  # keeps the image visible in clients that prefer structuredContent
+
+
+def test_render_to_non_png_extension_omits_the_image(tmp_path: Path):
+    result = _call("printlint_render", {"target": OWL, "out": str(tmp_path / "owl.jpg")})
+    assert result["isError"] is False
+    assert len(result["content"]) == 1
+    assert json.loads(result["content"][0]["text"])["image_omitted"] == "not a PNG"
 
 
 def test_render_omits_image_over_the_size_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -119,8 +150,6 @@ def test_render_omits_image_over_the_size_cap(tmp_path: Path, monkeypatch: pytes
     assert len(result["content"]) == 1 and result["content"][0]["type"] == "text"
     payload = json.loads(result["content"][0]["text"])
     assert payload["image_omitted"] == "too large"
-    assert result["structuredContent"]["image_omitted"] == "too large"
-    assert "data" not in result["structuredContent"]
 
 
 @pytest.mark.parametrize(

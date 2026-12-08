@@ -1,6 +1,6 @@
 # printlint JSON report reference
 
-Shapes produced by printlint v0.5.1. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. MCP tool results also include this JSON as `structuredContent`, and `printlint_render` returns the rendered PNG as an inline image block.
+Shapes produced by printlint v0.5.1. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. Over MCP (from the release after v0.5.1), successful check/inspect/rules/profiles results also include this JSON as `structuredContent`, and `printlint_render` returns the rendered PNG as an inline image block.
 
 ## `printlint check <target> --json`
 
