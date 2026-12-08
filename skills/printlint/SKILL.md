@@ -41,7 +41,7 @@ Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` 
 printlint check part.stl --json
 ```
 
-If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Pass absolute paths for `target`, `brief` and `out`; relative paths resolve against the MCP server's working directory, not yours.
+If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Pass absolute paths for `target`, `brief`, `profile` and `out`; relative paths resolve against the MCP server's working directory, not yours.
 
 ## Quick Reference
 
@@ -82,7 +82,7 @@ For full CAD submissions (`submission.json`, parametric source, `--rebuild`), fo
 - **Exit code vs JSON with `--strict`:** the CLI's JSON `passed` ignores `--strict`; the exit code honours it. The MCP `printlint_check` sets `passed` to the strict result when `strict` is true.
 - **STEP without `[cad]`:** the check fails `M001` with "STEP/STP support requires optional 'cad' dependencies". Install the extra; do not convert by hand.
 - **Directories:** a directory target uses its `submission.json`, else it auto-discovers mesh files. With `--brief`, `submission.json` is required. STEP files are never auto-discovered: pass them directly or declare them in `submission.json`.
-- **Print-in-place and multi-body parts:** `P004` expects one body per file, so a single STL of a print-in-place hinge fails with "2 bodies". Do not fuse the parts to pass: declare `"bodies": 2` for that part in `submission.json` and check the directory instead.
+- **Print-in-place and multi-body parts:** `P004` expects one body per file, so a single STL of a print-in-place hinge fails with "2 bodies". Do not fuse the parts to pass: declare the body count in `submission.json` (for example `{"parts": [{"file": "hinge.stl", "bodies": 2}]}`) and check the directory instead.
 - **Wrong printer:** the default profile is `p1s` + `pla`. Bed fit (`P002`), overhang limits and G-code drift rules depend on `--printer`, `--material` and `--nozzle`, so set them.
 - **Slow or large meshes:** inputs are capped (about 50 MiB, 500k faces). Decimate huge scans before you check them.
 - **Do not edit the mesh to pass:** fix the parametric source and re-export, or `--rebuild` (M002) will fail.

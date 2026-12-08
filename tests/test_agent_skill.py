@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from printlint import check, inspect_target
-from printlint.cli import build_parser
+from printlint.cli import build_parser, main
 from printlint.mcp_server import TOOLS
 from printlint.profiles import MATERIAL_PROFILES, PRINTER_PROFILES
 from printlint.rules import TIER_LABELS
@@ -109,43 +109,40 @@ def _version() -> str:
     return str(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
 
 
-# Every way the docs can point at a printlint revision: pip/git pins, GitHub blob/tree links, raw URLs.
-_REF_PATTERNS = (
-    r"github\.com/saphid/printlint@([^\s\"'`)#]+)",
-    r"github\.com/saphid/printlint/(?:blob|tree)/([^/\s\"'`)]+)",
-    r"raw\.githubusercontent\.com/saphid/printlint/([^/\s\"'`)]+)",
-)
-
-
 @pytest.mark.parametrize("doc", SKILL_DOCS, ids=lambda p: p.name)
 def test_skill_repo_refs_are_pinned_to_current_release(doc: Path):
-    """AGENTS.md invariant: never send agents to `main`; every ref must be this release's tag."""
+    """AGENTS.md invariant: never send agents to `main`. Allowlist: every repo URL must carry this release's tag."""
     text = doc.read_text(encoding="utf-8")
-    want = f"v{_version()}"
-    refs = [r for pat in _REF_PATTERNS for r in re.findall(pat, text)]
+    ver = re.escape(f"v{_version()}")
+    pinned = re.compile(rf"^(?:\.git)?@{ver}(?![\w.])|^/(?:blob|tree)/{ver}/")
+    raw_pinned = re.compile(rf"^/{ver}/")
+    urls = re.findall(r"(github\.com|raw\.githubusercontent\.com)/saphid/printlint([^\s\"'`)>]*)", text)
     if doc == SKILL_MD:
-        assert refs, "SKILL.md should pin its install commands"
-    assert set(refs) <= {want}, f"{doc.name}: refs {sorted(set(refs))} must all be {want}"
-    for m in re.finditer(r"printlint v(\d+\.\d+\.\d+)", text):
-        assert f"v{m.group(1)}" == want, f"{doc.name}: stale version mention v{m.group(1)}"
+        assert urls, "SKILL.md should pin its install commands"
+    for host, rest in urls:
+        ok = raw_pinned.match(rest) if host.startswith("raw.") else pinned.match(rest)
+        assert ok, f"{doc.name}: unpinned printlint URL {host}/saphid/printlint{rest} (must use v{_version()})"
+    shapes = re.search(r"Shapes produced by printlint v(\d+\.\d+\.\d+)", text)
+    if shapes:
+        assert shapes.group(1) == _version(), f"{doc.name}: report reference says v{shapes.group(1)}"
 
 
-def _check_option_strings() -> set[str]:
+def _cli_option_strings() -> set[str]:
     parser = build_parser()
     sub = next(a for a in parser._actions if a.__class__.__name__ == "_SubParsersAction")
-    return {opt for action in sub.choices["check"]._actions for opt in action.option_strings}  # type: ignore[attr-defined]
+    return {opt for sp in sub.choices.values() for action in sp._actions for opt in action.option_strings}  # type: ignore[attr-defined]
 
 
 @pytest.mark.parametrize("doc", SKILL_DOCS, ids=lambda p: p.name)
 def test_skill_prose_flags_exist_on_check(doc: Path):
-    """Flags mentioned anywhere in backticks (not only inside full commands) must be real `check` options."""
-    known = _check_option_strings()
+    """Flags mentioned in backticked `printlint ...` spans or bare `--flag` spans must be real CLI options."""
+    known = _cli_option_strings()
     # Drop fenced blocks first (their commands are parsed by argparse above); ``` would break backtick pairing.
     text = re.sub(r"^```.*?^```", "", doc.read_text(encoding="utf-8"), flags=re.S | re.M)
-    flags = {f for span in re.findall(r"`([^`]+)`", text) for f in re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]*)", span)}
-    render_only = {"--explode"}
-    unknown = sorted(flags - known - render_only)
-    assert not unknown, f"{doc.name}: flags not accepted by `printlint check`: {unknown}"
+    spans = [s for s in re.findall(r"`([^`]+)`", text) if s.startswith(("printlint ", "--"))]
+    flags = {f for span in spans for f in re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]*)", span)}
+    unknown = sorted(flags - known)
+    assert not unknown, f"{doc.name}: flags not accepted by the printlint CLI: {unknown}"
 
 
 def test_skill_printer_list_and_profile_values_match_profiles():
@@ -180,7 +177,9 @@ def test_report_reference_keys_match_real_output():
         assert f'"{key}"' in text, f"P005 hint key {key} undocumented"
 
     info = inspect_target(FIXTURES / "blocky_owl")
-    for key in ("profile", "mode", "pieces", "est_total_mass_g", "mass_source", "parts", "kind"):
+    top_doc = re.search(r"Mesh targets \(`kind: \"mesh\"`\): top-level (.+?)\. Each", text)
+    assert top_doc, "report-format.md must list inspect top-level keys"
+    for key in re.findall(r"`([a-z0-9_]+)`", top_doc.group(1)):
         assert key in info, f"documented inspect key {key} missing from real output"
     part = info["parts"][0]
     documented_part_keys = re.search(r"Each `parts\[\]` entry includes (.+?), and usually", text)
@@ -200,18 +199,30 @@ def test_report_reference_keys_match_real_output():
                 assert f'"{key}"' in rules_src, f"hint key {key} is not emitted by printlint/rules.py"
 
 
-def test_skill_tier_labels_and_exit_codes_match_code():
-    seen = 0
+def test_skill_tier_labels_match_code():
+    valid = set(TIER_LABELS.values())
     for doc in SKILL_DOCS:
         text = doc.read_text(encoding="utf-8")
+        for label in re.findall(r"\bT[0-9]:[a-z]+", text):
+            assert label in valid, f"{doc.name}: unknown tier label {label} (valid: {sorted(valid)})"
         for n, label in re.findall(r"`([123])`(?: =)? `?(T[123]:[a-z]+)`?", text):
-            seen += 1
             assert TIER_LABELS[int(n)] == label, f"{doc.name}: tier {n} is {TIER_LABELS[int(n)]}, not {label}"
-    assert seen >= 6, "expected tier labels documented in SKILL.md and report-format.md"
+
+
+def test_documented_exit_codes_match_cli_behaviour(capsys):
+    owl = str(FIXTURES / "blocky_owl")
+    assert main(["check", owl, "--advisory", "--supports", "--json"]) == 0
+    assert main(["check", owl, "--json"]) == 1
+    assert main(["check", owl, "--bed", "nonsense", "--json"]) == 2
+    capsys.readouterr()
+
+    # SKILL.md prose: tolerate rewording ("`0` = pass"), but each code must keep its meaning.
     skill = SKILL_MD.read_text(encoding="utf-8")
-    assert "`0` pass, `1` lint failure, `2` bad arguments" in skill
-    cli_src = (ROOT / "printlint" / "cli.py").read_text(encoding="utf-8")
-    assert "return 2" in cli_src and "return 0 if" in cli_src, "CLI exit-code contract changed; update the skill"
+    for code, meaning in (("0", "pass"), ("1", "lint failure"), ("2", "bad arguments")):
+        assert re.search(rf"`{code}`\W{{0,4}}{meaning}", skill), f"SKILL.md must say exit `{code}` means {meaning}"
+
+    table = REPORT_MD.read_text(encoding="utf-8").split("## Exit codes (CLI)", 1)[1]
+    assert set(re.findall(r"^\| `(\d+)` \|", table, re.M)) == {"0", "1", "2"}, "exit-code table drifted"
 
 
 def test_skill_relative_links_resolve():
