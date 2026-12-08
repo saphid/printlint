@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
@@ -43,9 +44,16 @@ def _get_cap(name: str) -> int:
     default = _DEFAULT_CAPS[name]
     if pkg is not None:
         pkg_val = getattr(pkg, name, default)
-        if pkg_val != default:
-            return int(pkg_val)
-    return int(globals()[name])
+        if isinstance(pkg_val, (int, float)) and not isinstance(pkg_val, bool):
+            if not math.isfinite(pkg_val):
+                raise ValueError(f"{name} must be a finite cap, got {pkg_val!r}")
+            coerced = int(pkg_val)
+            if coerced != default:
+                return coerced
+    raw_local = globals()[name]
+    if isinstance(raw_local, float) and not math.isfinite(raw_local):
+        raise ValueError(f"{name} must be a finite cap, got {raw_local!r}")
+    return int(raw_local)
 
 
 def _local_tag(tag: str) -> str:

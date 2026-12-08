@@ -132,6 +132,8 @@ def test_fuzz_3mf_loader_rejects_malformed_archives_cleanly(tmp_path):
         ),
     ]
 
+    n_named = len(bad_payloads)
+
     # Add 20 randomized malformed XML/mesh mutations
     for i in range(20):
         n_v = rng.randint(0, 6)
@@ -166,8 +168,8 @@ def test_fuzz_3mf_loader_rejects_malformed_archives_cleanly(tmp_path):
             with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 for member, data in payload.items():
                     zf.writestr(member, data)
-        if idx < 9:
-            # All 9 named hostile payloads must actively fail validation (never silently accepted)
+        if idx < n_named:
+            # All named hostile payloads must actively fail validation (never silently accepted)
             with pytest.raises((ValueError, SpecError)):
                 load_mesh_objects_strict(p)
         else:

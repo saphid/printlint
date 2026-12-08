@@ -384,3 +384,17 @@ def test_review_regressions_finding_hashable_dims_short_list_and_multiobject_ori
     info_multi = inspect_target(multi_3mf)
     assert "suggested_orientations" not in info_multi["parts"][0]
     assert info_multi["parts"][0]["unsupported_overhang_mm2"] > 100.0
+
+    # R4: Precomputed current_overhang_mm2 matches recomputed advisor output, and >50k-face mesh skips advisor
+    from printlint.geometry import analyze_overhangs
+
+    t_mesh = _t_block_upside_down()
+    oh_base = analyze_overhangs(t_mesh).unsupported_area_mm2
+    assert suggest_print_orientations(t_mesh, current_overhang_mm2=oh_base) == suggest_print_orientations(t_mesh)
+
+    dense_sphere = trimesh.creation.icosphere(subdivisions=6)  # 81,920 faces (> 50k cap)
+    dense_sphere.apply_translation([0.0, 0.0, -float(dense_sphere.bounds[0][2])])
+    dense_stl = tmp_path / "dense_sphere.stl"
+    dense_sphere.export(dense_stl)
+    info_dense = inspect_target(dense_stl)
+    assert "suggested_orientations" not in info_dense["parts"][0]

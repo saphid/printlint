@@ -130,7 +130,7 @@ Parametric CAD agents can pair **SolidCraft MCP** (authoring, parameter updates,
 
 1. **Author & export** the part (and `.sc` design file) via SolidCraft MCP, choosing a flat print face for bed seating.
 2. **Lint with structured deltas** via `printlint_check`: failing CAD rules (`P001`, `P003`, `P005`, `P006`, `A001`) include a structured `hint` object (e.g. `deficit_mm`, `rotate_to_face_normal`, `worst_angle_deg`, `overlap_mm3`, `location`) so the agent can adjust exact SolidCraft parameters instead of guessing.
-3. **Optimize print orientation** via `printlint_inspect`: each part includes `suggested_orientations` ranked by unsupported overhang reduction and bed contact area, flagging candidates where `improves_current` is `true` so the agent can re-export onto that face normal.
+3. **Optimize print orientation** via `printlint_inspect`: single-body parts (and touching multicolor composites) up to 50k triangles include `suggested_orientations` ranked by unsupported overhang reduction and bed contact area, flagging candidates where `improves_current` is `true` so the agent can re-export onto that face normal (omitted on disjoint multi-part plates and dense >50k-face meshes).
 4. **Visually verify** internal pockets, walls, and assembly clearances via `printlint_render` (8-view Z-buffered contact sheet with cutaways).
 
 ## Blinded Judging & Benchmarks

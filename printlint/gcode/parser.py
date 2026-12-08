@@ -57,6 +57,8 @@ def _resolve_cap(name: str, local_val: int, default_val: int) -> int:
     if pkg is not None:
         pkg_val = getattr(pkg, name, None)
         if isinstance(pkg_val, (int, float)) and not isinstance(pkg_val, bool):
+            if not math.isfinite(pkg_val):
+                raise ValueError(f"{name} must be a finite cap, got {pkg_val!r}")
             coerced = int(pkg_val)
             if coerced != default_val:
                 return coerced

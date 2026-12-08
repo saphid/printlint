@@ -341,7 +341,6 @@ def inspect_target(
                     first_layers_mm=prof.first_layers_mm,
                     max_bridge_mm=prof.max_bridge_mm,
                     current_overhang_mm2=unsup_tot,
-                    current_contact_mm2=part_m["bed_contact_mm2"],
                 )
                 part_m["suggested_orientations"] = [
                     {

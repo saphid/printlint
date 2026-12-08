@@ -885,8 +885,8 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
                             "M002",
                             False,
                             f"SolidCraft design file '{sc_name}' detected, but 'solidcraft-cli' is not installed "
-                            f"and no rebuild_cmd is configured — install solidcraft-cli or set rebuild_cmd in the "
-                            f"brief to your solidcraft-cli export command",
+                            f"and no rebuild_cmd is configured — set rebuild_cmd in the brief to your "
+                            f"solidcraft-cli export command (and install solidcraft-cli if that command uses it)",
                             tier=1,
                         )
                     return Finding(
