@@ -9,13 +9,18 @@ from pathlib import Path
 
 import pytest
 
+from printlint import check, inspect_target
 from printlint.cli import build_parser
 from printlint.mcp_server import TOOLS
+from printlint.profiles import MATERIAL_PROFILES, PRINTER_PROFILES
+from printlint.rules import TIER_LABELS
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_DIR = ROOT / "skills" / "printlint"
 SKILL_MD = SKILL_DIR / "SKILL.md"
 SKILL_DOCS = [SKILL_MD, *sorted((SKILL_DIR / "references").glob("*.md"))]
+REPORT_MD = SKILL_DIR / "references" / "report-format.md"
+FIXTURES = ROOT / "tests" / "fixtures"
 
 # https://agentskills.io/specification (frontmatter fields and limits)
 SPEC_FIELDS = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
@@ -88,12 +93,125 @@ def test_skill_frontmatter_follows_agent_skills_spec_and_hermes_standard():
     assert desc.endswith("."), desc
     assert 0 < len(top.get("compatibility", "x")) <= 500
 
-    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    version = _version()
     assert metadata.get("version") == version, "bump skill metadata.version with each release"
-    pins = set(re.findall(r"github\.com/saphid/printlint@(v[0-9][^\s\"'`]*)", body))
-    assert pins == {f"v{version}"}, f"install pins {pins} must match v{version}"
+
+    fm_text = SKILL_MD.read_text(encoding="utf-8").split("\n---\n", 1)[0]
+    hermes = re.search(r"^  hermes:\n((?:    .*\n)+)", fm_text + "\n", re.M)
+    assert hermes, "metadata.hermes block missing"
+    hermes_keys = set(re.findall(r"^    ([a-z_]+):", hermes.group(1), re.M))
+    assert {"category", "tags"} <= hermes_keys, hermes_keys
 
     assert len(body.splitlines()) < 500, "keep SKILL.md under 500 lines (spec guidance)"
+
+
+def _version() -> str:
+    return str(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])
+
+
+# Every way the docs can point at a printlint revision: pip/git pins, GitHub blob/tree links, raw URLs.
+_REF_PATTERNS = (
+    r"github\.com/saphid/printlint@([^\s\"'`)#]+)",
+    r"github\.com/saphid/printlint/(?:blob|tree)/([^/\s\"'`)]+)",
+    r"raw\.githubusercontent\.com/saphid/printlint/([^/\s\"'`)]+)",
+)
+
+
+@pytest.mark.parametrize("doc", SKILL_DOCS, ids=lambda p: p.name)
+def test_skill_repo_refs_are_pinned_to_current_release(doc: Path):
+    """AGENTS.md invariant: never send agents to `main`; every ref must be this release's tag."""
+    text = doc.read_text(encoding="utf-8")
+    want = f"v{_version()}"
+    refs = [r for pat in _REF_PATTERNS for r in re.findall(pat, text)]
+    if doc == SKILL_MD:
+        assert refs, "SKILL.md should pin its install commands"
+    assert set(refs) <= {want}, f"{doc.name}: refs {sorted(set(refs))} must all be {want}"
+    for m in re.finditer(r"printlint v(\d+\.\d+\.\d+)", text):
+        assert f"v{m.group(1)}" == want, f"{doc.name}: stale version mention v{m.group(1)}"
+
+
+def _check_option_strings() -> set[str]:
+    parser = build_parser()
+    sub = next(a for a in parser._actions if a.__class__.__name__ == "_SubParsersAction")
+    return {opt for action in sub.choices["check"]._actions for opt in action.option_strings}  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("doc", SKILL_DOCS, ids=lambda p: p.name)
+def test_skill_prose_flags_exist_on_check(doc: Path):
+    """Flags mentioned anywhere in backticks (not only inside full commands) must be real `check` options."""
+    known = _check_option_strings()
+    # Drop fenced blocks first (their commands are parsed by argparse above); ``` would break backtick pairing.
+    text = re.sub(r"^```.*?^```", "", doc.read_text(encoding="utf-8"), flags=re.S | re.M)
+    flags = {f for span in re.findall(r"`([^`]+)`", text) for f in re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]*)", span)}
+    render_only = {"--explode"}
+    unknown = sorted(flags - known - render_only)
+    assert not unknown, f"{doc.name}: flags not accepted by `printlint check`: {unknown}"
+
+
+def test_skill_printer_list_and_profile_values_match_profiles():
+    text = SKILL_MD.read_text(encoding="utf-8")
+    m = re.search(r"Built-in printers: (.+?)\. Run", text)
+    assert m, "SKILL.md must list built-in printers"
+    listed = re.findall(r"`([a-z0-9_]+)`", m.group(1))
+    assert listed == list(PRINTER_PROFILES), f"printer list drifted: {listed} vs {list(PRINTER_PROFILES)}"
+    defaults = check(FIXTURES / "blocky_owl").metrics["profile"]
+    assert f"`{defaults['printer']}` (default)" in m.group(1), "the '(default)' marker must sit on the real default printer"
+    assert f"(default `{defaults['material']}`)" in text, "the documented default material must match a real run"
+
+    for doc in SKILL_DOCS:
+        for cmd in _printlint_commands(doc.read_text(encoding="utf-8")):
+            argv = shlex.split(cmd, comments=True)[1:]
+            ns = build_parser().parse_args(argv)
+            if getattr(ns, "printer", None):
+                assert ns.printer in PRINTER_PROFILES, f"{doc.name}: unknown printer in `{cmd}`"
+            if getattr(ns, "material", None):
+                assert ns.material in MATERIAL_PROFILES, f"{doc.name}: unknown material in `{cmd}`"
+
+
+def test_report_reference_keys_match_real_output():
+    text = REPORT_MD.read_text(encoding="utf-8")
+    rep = check(FIXTURES / "blocky_owl").to_dict()
+    for key in rep:
+        assert f'"{key}"' in text, f"report key {key} undocumented"
+    for key in rep["findings"][0]:
+        assert f'"{key}"' in text, f"finding key {key} undocumented"
+    p005 = next(f for f in rep["findings"] if f["rule"] == "P005" and f.get("hint"))
+    for key in p005["hint"]:
+        assert f'"{key}"' in text, f"P005 hint key {key} undocumented"
+
+    info = inspect_target(FIXTURES / "blocky_owl")
+    for key in ("profile", "mode", "pieces", "est_total_mass_g", "mass_source", "parts", "kind"):
+        assert key in info, f"documented inspect key {key} missing from real output"
+    part = info["parts"][0]
+    documented_part_keys = re.search(r"Each `parts\[\]` entry includes (.+?), and usually", text)
+    assert documented_part_keys
+    for key in re.findall(r"`([a-z0-9_]+)`", documented_part_keys.group(1)):
+        assert key in part, f"documented part key {key} missing from real inspect output"
+    for orient in part.get("suggested_orientations", [])[:1]:
+        for key in orient:
+            assert f'"{key}"' in text, f"orientation key {key} undocumented"
+
+    # Every hint key in the per-rule table must be a literal emitted by the rules module.
+    rules_src = (ROOT / "printlint" / "rules.py").read_text(encoding="utf-8")
+    table = text.split("### `hint` keys by rule", 1)[1].split("## ", 1)[0]
+    for line in table.splitlines():
+        if line.startswith("| ") and not line.startswith(("| Rule", "|---")):
+            for key in re.findall(r"`([a-z0-9_]+)`", line.split("|")[2]):
+                assert f'"{key}"' in rules_src, f"hint key {key} is not emitted by printlint/rules.py"
+
+
+def test_skill_tier_labels_and_exit_codes_match_code():
+    seen = 0
+    for doc in SKILL_DOCS:
+        text = doc.read_text(encoding="utf-8")
+        for n, label in re.findall(r"`([123])`(?: =)? `?(T[123]:[a-z]+)`?", text):
+            seen += 1
+            assert TIER_LABELS[int(n)] == label, f"{doc.name}: tier {n} is {TIER_LABELS[int(n)]}, not {label}"
+    assert seen >= 6, "expected tier labels documented in SKILL.md and report-format.md"
+    skill = SKILL_MD.read_text(encoding="utf-8")
+    assert "`0` pass, `1` lint failure, `2` bad arguments" in skill
+    cli_src = (ROOT / "printlint" / "cli.py").read_text(encoding="utf-8")
+    assert "return 2" in cli_src and "return 0 if" in cli_src, "CLI exit-code contract changed; update the skill"
 
 
 def test_skill_relative_links_resolve():

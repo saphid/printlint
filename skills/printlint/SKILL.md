@@ -1,6 +1,6 @@
 ---
 name: printlint
-description: Check STL/3MF/STEP/G-code printability before printing.
+description: Lint CAD models, STL/3MF/STEP and G-code for 3D printing.
 license: MIT
 compatibility: Needs Python 3.11+ and the printlint CLI (pip). STEP needs printlint[cad]. MCP server optional.
 metadata:
@@ -35,13 +35,13 @@ Optional MCP server (same checks as tools instead of shell calls): run `printlin
 
 ## How to Run
 
-Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` to `check` and `inspect` and parse stdout. Exit codes: `0` pass, `1` lint failure, `2` bad arguments, brief or config.
+Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` to `check` and `inspect` and parse stdout. Exit codes: `0` pass, `1` lint failure, `2` bad arguments, brief or config. Exit `2` prints no JSON: read the error on stderr and fix the command or input.
 
 ```sh
 printlint check part.stl --json
 ```
 
-If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`) and returns the same report.
+If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Pass absolute paths for `target`, `brief` and `out`; relative paths resolve against the MCP server's working directory, not yours.
 
 ## Quick Reference
 
@@ -68,10 +68,10 @@ Built-in printers: `p2s`, `p1s` (default), `x1c`, `a1`, `a1mini`, `mk4`, `ender3
 3. Read the report. `passed` and `score` summarise it. Act on findings where `ok` is `false`:
    - `severity: "error"` blocks the print. `severity: "warning"` is advisory unless you used `--strict`.
    - `tier` says how the rule knows: `1` = `T1:math` (geometric fact, fix it), `2` = `T2:slice` (layer/slicer evidence, fix it or justify supports), `3` = `T3:empirical` (printer/material advice, usually a warning).
-   - `hint`, when present, gives exact numbers to change. For example `deficit_mm` (P006: thicken by this much at `location`), `rotate_to_face_normal` (P003: put this face on the bed), `worst_angle_deg` vs `max_overhang_deg` (P005), `overlap_mm3` (A001, P001 object overlap).
+   - `hint`, when present, gives exact numbers to change. For example `required_mm` (P006: raise thin walls to this thickness, starting at `location` when it is not `null`; `deficit_mm` is the gap at the thinnest point, and P006 passes once at most 2% of the surface is thin), `rotate_to_face_normal` (P003: put this face on the bed), `worst_angle_deg` vs `max_overhang_deg` (P005), `overlap_mm3` (A001, P001 object overlap).
    - Field-by-field details: [references/report-format.md](references/report-format.md).
 4. For overhang or bed-contact failures, run `printlint inspect <target> --json` and check `parts[].suggested_orientations`. A candidate with `improves_current: true` names a face `normal` to put down on the bed.
-5. Change the CAD source (parameters, wall thickness, fillets/chamfers, orientation), re-export, and re-run `check`. Repeat until the exit code is `0`. Do not mute rules with `--advisory` or `--supports` unless the user really intends a supported or decorative print.
+5. Change the CAD source (parameters, wall thickness, fillets/chamfers, orientation), re-export, and re-run `check`. Repeat until the exit code is `0` (MCP: `passed: true`). Do not mute rules with `--advisory` or `--supports` unless the user really intends a supported or decorative print. If passing would need a design change the user may not want (a different shape, orientation or a split part), stop and ask, including whether supports are acceptable, before you use `--supports`.
 6. For assemblies and internal features, render `printlint render <target> -o preview.png` and look at the image before you hand off.
 7. After slicing, run `check` on the `.gcode` / `.gcode.3mf` with the same `--printer` and `--material` (G001–G009 readback rules). Add `--multicolor` for intentional AMS/filament changes.
 
@@ -82,6 +82,7 @@ For full CAD submissions (`submission.json`, parametric source, `--rebuild`), fo
 - **Exit code vs JSON with `--strict`:** the CLI's JSON `passed` ignores `--strict`; the exit code honours it. The MCP `printlint_check` sets `passed` to the strict result when `strict` is true.
 - **STEP without `[cad]`:** the check fails `M001` with "STEP/STP support requires optional 'cad' dependencies". Install the extra; do not convert by hand.
 - **Directories:** a directory target uses its `submission.json`, else it auto-discovers mesh files. With `--brief`, `submission.json` is required. STEP files are never auto-discovered: pass them directly or declare them in `submission.json`.
+- **Print-in-place and multi-body parts:** `P004` expects one body per file, so a single STL of a print-in-place hinge fails with "2 bodies". Do not fuse the parts to pass: declare `"bodies": 2` for that part in `submission.json` and check the directory instead.
 - **Wrong printer:** the default profile is `p1s` + `pla`. Bed fit (`P002`), overhang limits and G-code drift rules depend on `--printer`, `--material` and `--nozzle`, so set them.
 - **Slow or large meshes:** inputs are capped (about 50 MiB, 500k faces). Decimate huge scans before you check them.
 - **Do not edit the mesh to pass:** fix the parametric source and re-export, or `--rebuild` (M002) will fail.
@@ -92,4 +93,4 @@ For full CAD submissions (`submission.json`, parametric source, `--rebuild`), fo
 printlint check part.stl --json; echo "exit=$?"
 ```
 
-Done when the exit code is `0` (and, if the user wants warnings gated, with `--strict`).
+Done when the exit code is `0` (and, if the user wants warnings gated, with `--strict`). With MCP: `printlint_check` returns `passed: true` (with `strict: true` for gated warnings).
