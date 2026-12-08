@@ -348,7 +348,7 @@ def test_step_tolerance_is_absolute_mm_on_curved_bottom(tmp_path):
     assert float(mesh.volume) == pytest.approx(float(puck.volume), rel=5e-3)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="RLIMIT_AS is POSIX-only")
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS is only enforced on Linux")
 def test_step_memory_limit_fails_cleanly(tmp_path, monkeypatch):
     bd = pytest.importorskip("build123d")
 
@@ -357,3 +357,26 @@ def test_step_memory_limit_fails_cleanly(tmp_path, monkeypatch):
     monkeypatch.setattr("printlint.geometry.MAX_STEP_MEMORY_BYTES", 128 * 1024 * 1024)
     with pytest.raises(ValueError):
         load_step_objects_strict(step_file)
+
+
+def test_m002_declared_step_part_must_be_regenerated(tmp_path):
+    """A declared STEP output must not survive into the rebuild sandbox and be compared against itself."""
+    bd = pytest.importorskip("build123d")
+
+    bd.export_step(bd.Solid.make_box(20.0, 20.0, 10.0), str(tmp_path / "part.step"))
+    (tmp_path / "model.py").write_text("print('does not export anything')\n", encoding="utf-8")
+    (tmp_path / "submission.json").write_text(json.dumps({"parts": [{"file": "part.step"}]}), encoding="utf-8")
+
+    rep = check(tmp_path, do_rebuild=True)
+    m002 = [f for f in rep.findings if f.rule == "M002"]
+    assert len(m002) == 1 and m002[0].ok is False, m002
+
+
+def test_step_numpy_tolerance_is_accepted(tmp_path):
+    bd = pytest.importorskip("build123d")
+    import numpy as np
+
+    step_file = tmp_path / "box.step"
+    bd.export_step(bd.Solid.make_box(10.0, 10.0, 10.0), str(step_file))
+    (_, mesh), = load_step_objects_strict(step_file, tolerance_mm=np.float64(0.05))
+    assert mesh.is_watertight

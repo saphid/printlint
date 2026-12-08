@@ -32,34 +32,29 @@ def _cad_extra_importable() -> bool:
         return False
 
 
+# RLIMIT_AS is applied only on Linux: macOS does not enforce it and Windows has no equivalent.
+MEMORY_LIMIT_ENFORCED = sys.platform.startswith("linux")
+
+
 def _worker_argv() -> list[str]:
-    return [sys.executable, "-m", "printlint.geometry._step_worker"]
+    # Run by file path with -P (no script dir on sys.path) so the child never imports the printlint package
+    # (trimesh/manifold) or anything planted next to the worker; it needs only numpy + build123d/OCP.
+    return [sys.executable, "-P", str(Path(__file__).with_name("_step_worker.py"))]
 
 
 def _worker_env() -> dict[str, str]:
-    """Make sure the child imports this same printlint package even when it was found via cwd."""
     env = dict(os.environ)
-    pkg_root = str(Path(__file__).resolve().parents[2])
-    existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = pkg_root if not existing else os.pathsep.join([pkg_root, existing])
-    # Parallel BRepMesh threads otherwise each reserve glibc malloc arenas, inflating the RLIMIT_AS footprint.
+    # Parallel BRepMesh threads otherwise each reserve glibc malloc arenas, and idle OpenBLAS/OpenMP pools scale
+    # with core count (~83 MB each); both inflate the RLIMIT_AS footprint before any meshing happens.
     env.setdefault("MALLOC_ARENA_MAX", "2")
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    env.setdefault("OMP_NUM_THREADS", "1")
     return env
-
-
-def _limit_child_resources(max_memory_bytes: int) -> None:  # pragma: no cover - runs in the child pre-exec
-    import resource
-
-    for rlim, value in ((resource.RLIMIT_AS, max_memory_bytes), (resource.RLIMIT_CORE, 0)):
-        try:
-            resource.setrlimit(rlim, (value, value))
-        except (ValueError, OSError):
-            pass
 
 
 def _run_step_worker(path: Path, linear_mm: float, angular_rad: float, max_faces: int) -> list[tuple[str, np.ndarray, np.ndarray]]:
     timeout_s = _get_cap("MAX_STEP_SECONDS")
-    max_memory = _get_cap("MAX_STEP_MEMORY_BYTES")
+    max_memory = _get_cap("MAX_STEP_MEMORY_BYTES") if MEMORY_LIMIT_ENFORCED else 0
 
     with tempfile.TemporaryDirectory(prefix="printlint-step-") as td:
         out_npz = Path(td) / "mesh.npz"
@@ -70,16 +65,11 @@ def _run_step_worker(path: Path, linear_mm: float, angular_rad: float, max_faces
             str(path.resolve()),
             str(out_npz),
             str(err_txt),
-            repr(linear_mm),
-            repr(angular_rad),
-            str(max_faces),
+            repr(float(linear_mm)),
+            repr(float(angular_rad)),
+            str(int(max_faces)),
+            str(int(max_memory)),
         ]
-        preexec = None
-        if os.name == "posix":
-
-            def preexec() -> None:  # pragma: no cover - runs in the child pre-exec
-                _limit_child_resources(max_memory)
-
         with open(log_txt, "wb") as log_fh:
             try:
                 proc = subprocess.run(
@@ -90,7 +80,6 @@ def _run_step_worker(path: Path, linear_mm: float, angular_rad: float, max_faces
                     cwd=td,
                     env=_worker_env(),
                     timeout=timeout_s,
-                    preexec_fn=preexec,
                     check=False,
                 )
             except subprocess.TimeoutExpired:
@@ -101,10 +90,8 @@ def _run_step_worker(path: Path, linear_mm: float, angular_rad: float, max_faces
         if proc.returncode != 0 or not out_npz.exists():
             tail = log_txt.read_bytes()[-400:].decode("utf-8", errors="replace").strip().splitlines()
             detail = f": {tail[-1]}" if tail else ""
-            raise ValueError(
-                f"{path.name}: STEP loader crashed or exceeded the {max_memory // (1024 * 1024)} MiB memory limit "
-                f"(exit {proc.returncode}){detail}"
-            )
+            limit = f" or exceeded the {max_memory // (1024 * 1024)} MiB memory limit" if max_memory else ""
+            raise ValueError(f"{path.name}: STEP loader crashed{limit} (exit {proc.returncode}){detail}")
 
         with np.load(out_npz, allow_pickle=False) as data:
             names = json.loads(str(data["names"]))
@@ -117,7 +104,7 @@ def load_step_objects_strict(path: Path, *, tolerance_mm: float = 0.05) -> list[
     """Load a STEP (.step/.stp) B-rep CAD file into named, strictly validated Trimesh objects.
 
     ``tolerance_mm`` is an absolute chord deviation in millimetres. Import and tessellation run in a child
-    process bounded by ``MAX_STEP_SECONDS`` and ``MAX_STEP_MEMORY_BYTES`` (POSIX ``RLIMIT_AS``), after a
+    process bounded by ``MAX_STEP_SECONDS`` and, on Linux, ``MAX_STEP_MEMORY_BYTES`` (``RLIMIT_AS``), after a
     ``MAX_STEP_BYTES`` size check; ``MAX_MESH_FACES`` is enforced on triangle counts before any arrays are built.
     Requires optional ``build123d`` (``pip install 'printlint[cad]'``).
     """

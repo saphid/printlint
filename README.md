@@ -15,7 +15,8 @@ pip install -e .
 # with optional STEP/STP (.step/.stp) B-rep support (build123d):
 pip install 'printlint[cad]'   # or: pip install -e ".[cad]"
 # STEP files are linted when passed directly or declared in submission.json (never auto-discovered),
-# tessellated at 0.05 mm chord deviation in an isolated child process (16 MiB file, 120 s, 6 GiB limits),
+# tessellated at 0.05 mm chord deviation in an isolated child process (16 MiB file and 120 s limits,
+# plus a 6 GiB address-space limit on Linux only),
 # and are not passed to external slicers.
 # with dev tests:
 pip install -e ".[dev]"

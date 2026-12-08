@@ -4,7 +4,8 @@ Run only by :func:`printlint.geometry.io_step.load_step_objects_strict`, which a
 timeout and an address-space limit so a hostile or pathological B-rep cannot hang or kill the parent
 (CLI ``--json`` or MCP stdio). OCCT console output stays in this process and never reaches the parent's stdout.
 
-Usage: ``python -m printlint.geometry._step_worker <step> <out.npz> <err.txt> <linear_mm> <angular_rad> <max_faces>``
+Usage: ``python -P _step_worker.py <step> <out.npz> <err.txt> <linear_mm> <angular_rad> <max_faces> <max_memory_bytes>``
+(``max_memory_bytes`` 0 = no RLIMIT_AS). Self-contained: imports nothing from printlint.
 
 Exit codes: 0 = success (``out.npz`` written); 3 = clean failure (message in ``err.txt``); anything else = crash.
 """
@@ -164,11 +165,28 @@ def run(step_path: str, out_path: str, linear_mm: float, angular_rad: float, max
         np.savez(fh, **arrays)
 
 
+def _apply_memory_limit(max_memory_bytes: int) -> None:
+    """Cap address space (and disable core dumps) before numpy/OCP are imported."""
+    if max_memory_bytes <= 0:
+        return
+    import resource
+
+    for rlim, value in ((resource.RLIMIT_AS, max_memory_bytes), (resource.RLIMIT_CORE, 0)):
+        try:
+            resource.setrlimit(rlim, (value, value))
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 6:
-        print("usage: _step_worker <step> <out.npz> <err.txt> <linear_mm> <angular_rad> <max_faces>", file=sys.stderr)
+    if len(argv) != 7:
+        print(
+            "usage: _step_worker <step> <out.npz> <err.txt> <linear_mm> <angular_rad> <max_faces> <max_memory_bytes>",
+            file=sys.stderr,
+        )
         return 2
-    step_path, out_path, err_path, linear_s, angular_s, max_faces_s = argv
+    step_path, out_path, err_path, linear_s, angular_s, max_faces_s, max_memory_s = argv
+    _apply_memory_limit(int(max_memory_s))
     try:
         run(step_path, out_path, float(linear_s), float(angular_s), int(max_faces_s))
     except StepWorkerError as e:

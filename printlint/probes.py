@@ -870,6 +870,13 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         _copy_sources(ctx.sub.root, work)
+        work_res = work.resolve()
+        for part in ctx.sub.parts:
+            # Declared outputs must be regenerated, never compared against a copied original
+            # (_copy_sources keeps .step/.stp so model.py can read vendor CAD inputs).
+            declared = (work / part.file).resolve()
+            if declared.is_relative_to(work_res) and declared.is_file():
+                declared.unlink()
         cmd = _detect_rebuild_cmd(work, ctx)
         if cmd is None:
             if not (work / "model.scad").exists() and ctx.sub.root.is_dir():

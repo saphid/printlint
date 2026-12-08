@@ -247,42 +247,32 @@ def check(
     )
 
     # Optional Tier-2 real slicer integration
-    if slicer != "off" and meshes:
-        has_step_parts = any(is_cad_path(Path(p.file)) for p in sub.parts)
-        if has_step_parts:
-            if slicer != "auto":
-                return Report(
-                    [
-                        Finding(
-                            "S000",
-                            False,
-                            f"printlint does not pass .step/.stp files to external slicers (requested '{slicer}'); export .stl/.3mf or use --slicer off",
-                            tier=2,
-                        )
-                    ]
-                )
-        else:
-            found = find_slicer(slicer)
-            if found is None and slicer != "auto":
-                return Report([Finding("S000", False, f"requested slicer '{slicer}' is not installed", tier=2)])
-            if found is not None:
-                tot_sliced_g = 0.0
-                sliced_ok = True
-                for p in sub.parts:
-                    stl_p = sub.root / p.file
-                    if not stl_p.exists():
-                        sliced_ok = False
-                        break
-                    res = slice_stl(stl_p, ctx.profile, preferred=slicer)
-                    if res is None or res.analysis.filament_g is None:
-                        sliced_ok = False
-                        break
-                    tot_sliced_g += res.analysis.filament_g * p.quantity
-                if sliced_ok:
-                    ctx.slicer_mass_g = round(tot_sliced_g, 2)
-                    ctx.slicer_engine = found[0]
-                elif slicer != "auto":
-                    return Report([Finding("S000", False, f"requested slicer '{slicer}' failed to slice submission", tier=2)])
+    has_step_parts = any(is_cad_path(Path(p.file)) for p in sub.parts)
+    if slicer not in ("off", "auto") and meshes and has_step_parts:
+        msg = f"printlint does not pass .step/.stp files to external slicers (requested '{slicer}'); export .stl/.3mf or use --slicer off"
+        return Report([Finding("S000", False, msg, tier=2)])
+    elif slicer != "off" and meshes and not has_step_parts:
+        found = find_slicer(slicer)
+        if found is None and slicer != "auto":
+            return Report([Finding("S000", False, f"requested slicer '{slicer}' is not installed", tier=2)])
+        if found is not None:
+            tot_sliced_g = 0.0
+            sliced_ok = True
+            for p in sub.parts:
+                stl_p = sub.root / p.file
+                if not stl_p.exists():
+                    sliced_ok = False
+                    break
+                res = slice_stl(stl_p, ctx.profile, preferred=slicer)
+                if res is None or res.analysis.filament_g is None:
+                    sliced_ok = False
+                    break
+                tot_sliced_g += res.analysis.filament_g * p.quantity
+            if sliced_ok:
+                ctx.slicer_mass_g = round(tot_sliced_g, 2)
+                ctx.slicer_engine = found[0]
+            elif slicer != "auto":
+                return Report([Finding("S000", False, f"requested slicer '{slicer}' failed to slice submission", tier=2)])
 
     findings = run_rules(ctx)
     if ctx.meshes:
