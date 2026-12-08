@@ -24,7 +24,7 @@ from .geometry import face_cap
 from .orient import orient
 from .probes import PROBES
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
-from .render import load_report_findings, markers_from_findings, render
+from .render import load_report_findings, render_with_markers
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
@@ -265,7 +265,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 supports=bool(args.get("supports", False)),
                 plate=_opt_int(args, "plate"),
             ).findings
-        out = render(
+        out, drawn = render_with_markers(
             args["target"],
             args.get("out", "preview.png"),
             blind=bool(args.get("blind", False)),
@@ -275,7 +275,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
         payload: dict[str, Any] = {"path": str(Path(out).resolve())}
         if findings is not None:
-            payload["markers"] = len(markers_from_findings(findings))
+            payload["markers"] = drawn
         return payload
     if name == "printlint_orient":
         idx = _opt_int(args, "index")
@@ -399,6 +399,9 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             payload = call_tool(tool_name, tool_args)
         except (SpecError, ValueError, KeyError, OSError, TypeError) as e:
             return ok({"content": [{"type": "text", "text": json.dumps({"error": str(e)})}], "isError": True})
+        except Exception as e:  # a tool bug must fail this call, never the stdio server
+            detail = f"internal error: {type(e).__name__}: {e}"
+            return ok({"content": [{"type": "text", "text": json.dumps({"error": detail})}], "isError": True})
         # Normalise to strict JSON: tuples -> lists, NaN/Infinity -> null (bare tokens would break the JSON-RPC line).
         payload = json.loads(json.dumps(payload), parse_constant=lambda _c: None)
         if tool_name == "printlint_render":

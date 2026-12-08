@@ -10,6 +10,7 @@ import trimesh
 
 from .geometry import load_mesh_objects_strict, suggest_print_orientations
 from .profiles import resolve_profile
+from .spec import CAD_SUFFIXES, MESH_SUFFIXES
 
 ORIENT_OUT_SUFFIXES = (".stl", ".obj", ".ply")  # no .3mf: trimesh's 3MF writer needs lxml
 
@@ -29,8 +30,8 @@ def orient(
     inputs keep their relative layout in the written mesh. Returns the chosen pose and all suggestions.
     """
     src = Path(target)
-    if not src.is_file():
-        raise ValueError(f"{src}: orient needs a single mesh or STEP file")
+    if not src.is_file() or src.suffix.lower() not in MESH_SUFFIXES + CAD_SUFFIXES:
+        raise ValueError(f"{src}: orient needs a single {'/'.join(MESH_SUFFIXES + CAD_SUFFIXES)} file")
     if isinstance(index, bool) or not isinstance(index, int) or index < 0:
         raise ValueError(f"index must be a non-negative integer, got {index!r}")
     out_p = Path(out) if out is not None else None

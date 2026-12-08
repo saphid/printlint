@@ -46,10 +46,13 @@ class Marker:
     location: tuple[float, float, float]
 
 
-def markers_from_findings(findings: Iterable[Any]) -> list[Marker]:
-    """Collect failing, located findings (``Finding`` objects or ``check --json`` finding dicts) as overlay markers."""
+def markers_from_findings(findings: Iterable[Any], *, limit: int | None = MAX_MARKERS) -> list[Marker]:
+    """Collect failing, located findings (``Finding`` objects or ``check --json`` finding dicts) as overlay markers.
+
+    Errors sort first; ``limit`` caps the list (``None`` keeps all, so callers can filter before capping).
+    """
     out: list[Marker] = []
-    seen: set[tuple[str, tuple[float, float, float]]] = set()
+    seen: set[tuple[str, str | None, tuple[float, float, float]]] = set()
     for f in findings:
         get = f.get if isinstance(f, Mapping) else (lambda k, _f=f: getattr(_f, k, None))
         loc = get("location")
@@ -62,14 +65,15 @@ def markers_from_findings(findings: Iterable[Any]) -> list[Marker]:
         if not all(math.isfinite(v) for v in xyz):
             continue
         rule = str(get("rule") or "?")
-        if (rule, xyz) in seen:
+        raw_part = get("part")
+        part = str(raw_part) if raw_part is not None else None
+        if (rule, part, xyz) in seen:
             continue
-        seen.add((rule, xyz))
+        seen.add((rule, part, xyz))
         sev = "error" if get("severity") == "error" else "warning"
-        part = get("part")
-        out.append(Marker(rule, sev, str(part) if part is not None else None, xyz))
+        out.append(Marker(rule, sev, part, xyz))
     out.sort(key=lambda m: (m.severity != "error", m.rule))
-    return out[:MAX_MARKERS]
+    return out if limit is None else out[:limit]
 
 
 def load_report_findings(path: str | Path) -> list[Any]:
@@ -484,7 +488,7 @@ def _render_gcode(
     blind: bool = False,
     plate: int | None = None,
     markers: list[Marker] | None = None,
-) -> Path:
+) -> tuple[Path, int]:
     """Render a 4-panel orthographic toolpath sheet (model in blue, supports in amber, full G2/G3 arcs)."""
     analysis = parse_gcode(gcode_path, plate=plate)
     render_plate = analysis
@@ -503,6 +507,7 @@ def _render_gcode(
         tag = f"{analysis.source}:"
         mine = f"{tag}{render_plate.plate_label}"
         markers = [mk for mk in markers if mk.part is None or not mk.part.startswith(tag) or mk.part == mine]
+    markers = (markers or [])[:MAX_MARKERS]
 
     bmin = np.array(render_plate.bbox_min, dtype=np.float64)
     bmax = np.array(render_plate.bbox_max, dtype=np.float64)
@@ -584,7 +589,7 @@ def _render_gcode(
 
     out.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(str(out))
-    return out
+    return out, len(markers)
 
 
 def _marker_shift(part: str | None, shifts: dict[str, np.ndarray]) -> np.ndarray | None:
@@ -612,9 +617,22 @@ def render(
     ``location`` as a red (error) or yellow (warning) marker labelled with its rule id. ``plate`` picks one plate of
     a multi-plate .gcode.3mf.
     """
+    return render_with_markers(root, out, blind=blind, explode=explode, plate=plate, findings=findings)[0]
+
+
+def render_with_markers(
+    root: str | Path,
+    out: str | Path,
+    *,
+    blind: bool = False,
+    explode: bool = False,
+    plate: int | None = None,
+    findings: Iterable[Any] | None = None,
+) -> tuple[Path, int]:
+    """:func:`render`, also returning how many markers were drawn (after plate filtering and the marker cap)."""
     src = Path(root)
     out_p = Path(out)
-    markers = markers_from_findings(findings) if findings is not None else []
+    markers = markers_from_findings(findings, limit=None) if findings is not None else []
     if src.is_file() and is_gcode_path(src):
         return _render_gcode(src, out_p, blind=blind, plate=plate, markers=markers)
     if plate is not None:
@@ -636,6 +654,7 @@ def render(
         shift = _marker_shift(mk.part, shifts)
         if shift is not None:
             marker_pts.append((mk, np.asarray(mk.location, dtype=np.float64) + shift))
+    marker_pts = marker_pts[:MAX_MARKERS]
     color_map = {name: PALETTE[i % len(PALETTE)] for i, (name, _) in enumerate(placed)}
     colored = [(m, color_map[name]) for name, m in placed]
 
@@ -735,4 +754,4 @@ def render(
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(str(out_p))
-    return out_p
+    return out_p, len(marker_pts)

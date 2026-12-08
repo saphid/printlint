@@ -1213,7 +1213,7 @@ _GCODE_RULES: tuple[RuleMeta, ...] = (
         tier=3,
         severity="warning",
         scope="gcode",
-        doc="Bed plate type vs filament: release agent needed (PETG/TPU on smooth plates), plate not rated, or bed temp mismatch.",
+        doc="Bed plate type vs filament: fails on a plate the slicer does not rate for the filament or a bed temp mismatch; release-agent advice (PETG/TPU on smooth plates) passes.",
     ),
     RuleMeta(
         "G013",

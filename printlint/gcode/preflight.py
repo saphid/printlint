@@ -290,7 +290,8 @@ def _first_layer_islands(analysis: GcodeAnalysis) -> list[Polygon]:
 def _join_islands(islands: list[Polygon], segs_above: np.ndarray) -> list[list[int]]:
     """Group first-layer islands that one body joins higher up (legs under a table top, pads under a bridge).
 
-    Two islands are joined when a single extrusion move above the first layers overlaps both of their footprints.
+    Two islands are joined when a single extrusion move above the first layers crosses both of their footprints
+    (bounding boxes only prefilter; the island polygon itself must be hit).
     """
     n = len(islands)
     parent = list(range(n))
@@ -301,15 +302,19 @@ def _join_islands(islands: list[Polygon], segs_above: np.ndarray) -> list[list[i
             i = parent[i]
         return i
 
-    if 1 < n <= 32 and len(segs_above):
+    if n > 1 and len(segs_above):
         boxes = np.array([poly.bounds for poly in islands], dtype=np.float64)  # minx, miny, maxx, maxy
         sx_lo = np.minimum(segs_above[:, 0], segs_above[:, 2])[:, None]
         sx_hi = np.maximum(segs_above[:, 0], segs_above[:, 2])[:, None]
         sy_lo = np.minimum(segs_above[:, 1], segs_above[:, 3])[:, None]
         sy_hi = np.maximum(segs_above[:, 1], segs_above[:, 3])[:, None]
         hit = (sx_hi >= boxes[:, 0]) & (sx_lo <= boxes[:, 2]) & (sy_hi >= boxes[:, 1]) & (sy_lo <= boxes[:, 3])
-        for row in hit[hit.sum(axis=1) >= 2]:
-            idx = np.nonzero(row)[0]
+        island_arr = np.array(islands, dtype=object)
+        for k in np.nonzero(hit.sum(axis=1) >= 2)[0]:
+            cand = np.nonzero(hit[k])[0]
+            x0, y0, x1, y1 = segs_above[k]
+            line = LineString([(x0, y0), (x1, y1)]) if (x0, y0) != (x1, y1) else shapely.Point(x0, y0)
+            idx = cand[shapely.intersects(island_arr[cand], line)]
             for j in idx[1:]:
                 parent[find(int(j))] = find(int(idx[0]))
     groups: dict[int, list[int]] = {}
@@ -347,14 +352,9 @@ def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list
         sides = sorted(float(np.linalg.norm(coords[(i + 1) % 4] - coords[i])) for i in range(2))
         # Remove the 2 x 0.5 mm union buffer, add back ~0.4 mm for the outer wall's extrusion width.
         short_side, long_side = max(sides[0] - 0.6, 1e-6), sides[1] - 0.6
-        height = 0.0
-        for member in members:
-            minx, miny, maxx, maxy = member.bounds
-            inside = (
-                (mids[:, 0] >= minx - 1) & (mids[:, 0] <= maxx + 1) & (mids[:, 1] >= miny - 1) & (mids[:, 1] <= maxy + 1)
-            )
-            if np.any(inside):
-                height = max(height, float(mids[inside, 2].max()))
+        minx, miny, maxx, maxy = poly.bounds  # group hull, so a top wider than its feet is still measured
+        inside = (mids[:, 0] >= minx - 1) & (mids[:, 0] <= maxx + 1) & (mids[:, 1] >= miny - 1) & (mids[:, 1] <= maxy + 1)
+        height = float(np.max(mids[inside, 2])) if np.any(inside) else 0.0
         ratio = height / short_side
         reasons: list[str] = []
         if height > SLENDER_HEIGHT_MM and ratio > SLENDER_RATIO:

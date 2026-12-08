@@ -538,3 +538,86 @@ def test_mcp_render_rejects_annotate_with_from_check(tmp_path):
     report.write_text(json.dumps(check(src).to_dict()), encoding="utf-8")
     with pytest.raises(ValueError, match="not both"):
         call_tool("printlint_render", {"target": str(src), "annotate": str(report), "from_check": True})
+
+
+# --- review round 2 regressions ----------------------------------------------------
+
+
+def _loops_gcode(height_mm: float, shapes_at) -> str:
+    """Bambu-style G-code: at each 0.2 mm layer, `shapes_at(z)` returns closed polylines [(x, y), ...] to print."""
+    lines = ["G90", "M83", "; EXECUTABLE_BLOCK_START"]
+    for i in range(int(round(height_mm / 0.2))):
+        z = round(0.2 * (i + 1), 2)
+        lines += ["; CHANGE_LAYER", f"; Z_HEIGHT: {z:g}", "; LAYER_HEIGHT: 0.2", "; FEATURE: Outer wall"]
+        for pts in shapes_at(z):
+            lines.append(f"G1 X{pts[0][0]:g} Y{pts[0][1]:g} Z{z:g} F6000")
+            lines += [f"G1 X{x:g} Y{y:g} E1" for x, y in pts[1:] + pts[:1]]
+    return "\n".join(lines) + "\n"
+
+
+def _sq(x0: float, y0: float, w: float) -> list[tuple[float, float]]:
+    return [(x0, y0), (x0 + w, y0), (x0 + w, y0 + w), (x0, y0 + w)]
+
+
+def test_orient_rejects_non_mesh_targets_and_mcp_survives_tool_bugs(tmp_path, monkeypatch, capsys):
+    from printlint import mcp_server
+
+    gc = tmp_path / "job.gcode"
+    gc.write_text("G1 X1 Y1 Z0.2 E1\n", encoding="utf-8")
+    assert cli_main(["orient", str(gc)]) == 2
+    assert "orient error" in capsys.readouterr().err
+    resp = mcp_server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "printlint_orient", "arguments": {"target": str(gc)}}})
+    assert resp["result"]["isError"] is True
+
+    def boom(*_a, **_k):
+        raise RuntimeError("tool bug")
+
+    monkeypatch.setattr(mcp_server, "orient", boom)
+    stl = tmp_path / "b.stl"
+    _box(10, 10, 10).export(stl)
+    resp = mcp_server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "printlint_orient", "arguments": {"target": str(stl)}}})
+    assert resp["result"]["isError"] is True and "RuntimeError" in resp["result"]["content"][0]["text"]
+
+
+def test_g013_tower_in_l_notch_is_not_joined_to_the_l(tmp_path):
+    ell = [(100, 100), (160, 100), (160, 110), (110, 110), (110, 160), (100, 160)]
+    tower = _sq(130, 130, 4)  # inside the L's bounding box, 20 mm clear of the L itself
+    gc = tmp_path / "notch.gcode"
+    gc.write_text(_loops_gcode(40, lambda z: [ell, tower] if z <= 5 else [tower]), encoding="utf-8")
+    bad = [f for f in _findings(check(gc, printer="p2s"), "G013") if not f.ok]
+    assert len(bad) == 1 and bad[0].location[0] == pytest.approx(132.0, abs=1.0)
+
+
+def test_g013_table_stays_grouped_among_many_small_parts(tmp_path):
+    legs = [_sq(100 + x, 100 + y, 4) for x, y in [(0, 0), (56, 0), (0, 56), (56, 56)]]
+    top = [(100, 100), (160, 100), (160, 160), (100, 160)]
+    infill = [[(100, 100 + k * 4), (160, 100 + k * 4)] for k in range(16)]
+    smalls = [_sq(10 + (k % 6) * 12, 10 + (k // 6) * 12, 6) for k in range(30)]
+    gc = tmp_path / "busy.gcode"
+    gc.write_text(_loops_gcode(40, lambda z: (legs if z <= 35 else [top, *infill]) + (smalls if z <= 2 else [])), encoding="utf-8")
+    assert all(f.ok for f in _findings(check(gc, printer="p2s"), "G013"))
+
+
+def test_plate_markers_survive_dedupe_and_cap_across_plates(tmp_path):
+    from printlint.render import render_with_markers
+
+    tower = _bambu_plate(layers=150, box=(100.0, 100.0, 104.0, 104.0))
+    plates = {f"Metadata/plate_{i}.gcode": tower for i in range(1, 6)}
+    job = _write_3mf(tmp_path / "five.gcode.3mf", plates)
+    findings = check(job, printer="p2s").findings
+    assert sum(1 for f in findings if f.rule == "G013" and not f.ok) == 5  # same spot on every plate
+    _, drawn = render_with_markers(job, tmp_path / "p5.png", plate=5, findings=findings)
+    assert drawn == 1
+
+    many = [{"rule": "G013", "ok": False, "severity": "warning", "part": f"x.gcode.3mf:plate_{p}", "location": [float(k), 0.0, 0.0]}
+            for p in range(1, 5) for k in range(8)]
+    assert len(markers_from_findings(many)) == 24 and len(markers_from_findings(many, limit=None)) == 32
+
+
+def test_mcp_render_marker_count_is_what_was_drawn(tmp_path):
+    tower = _bambu_plate(layers=150, box=(100.0, 100.0, 104.0, 104.0))
+    job = _write_3mf(tmp_path / "two.gcode.3mf", {"Metadata/plate_1.gcode": _bambu_plate(), "Metadata/plate_2.gcode": tower})
+    p1 = call_tool("printlint_render", {"target": str(job), "out": str(tmp_path / "a.png"), "from_check": True, "printer": "p2s"})
+    assert p1["markers"] == 0
+    p2 = call_tool("printlint_render", {"target": str(job), "out": str(tmp_path / "b.png"), "from_check": True, "printer": "p2s", "plate": 2})
+    assert p2["markers"] == 1
