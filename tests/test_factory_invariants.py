@@ -8,6 +8,8 @@ import re
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from printlint import check, parse_gcode
 from printlint.geometry import load_mesh_objects_strict
 from printlint.profiles import resolve_profile
@@ -156,7 +158,7 @@ def test_fuzz_3mf_loader_rejects_malformed_archives_cleanly(tmp_path):
         ).encode()
         bad_payloads.append((f"fuzz_{i}.3mf", {"3D/3dmodel.model": xml}))
 
-    for name, payload in bad_payloads:
+    for idx, (name, payload) in enumerate(bad_payloads):
         p = tmp_path / name
         if isinstance(payload, bytes):
             p.write_bytes(payload)
@@ -164,10 +166,15 @@ def test_fuzz_3mf_loader_rejects_malformed_archives_cleanly(tmp_path):
             with zipfile.ZipFile(p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 for member, data in payload.items():
                     zf.writestr(member, data)
-        try:
-            load_mesh_objects_strict(p)
-        except (ValueError, SpecError, OSError):
-            pass
+        if idx < 9:
+            # All 9 named hostile payloads must actively fail validation (never silently accepted)
+            with pytest.raises((ValueError, SpecError)):
+                load_mesh_objects_strict(p)
+        else:
+            try:
+                load_mesh_objects_strict(p)
+            except (ValueError, SpecError, OSError):
+                pass
 
 
 def test_fuzz_gcode_and_3mf_metadata_never_crash(tmp_path):

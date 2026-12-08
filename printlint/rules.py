@@ -57,7 +57,7 @@ class Finding:
     severity: str = "error"  # "error" | "warning"
     tier: int = 1
     location: tuple[float, float, float] | None = None
-    hint: dict[str, Any] | None = None
+    hint: dict[str, Any] | None = field(default=None, hash=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -394,6 +394,14 @@ def fits_bed(ctx: Context) -> Iterator[Finding]:
             )
 
 
+def _tilted_hint(tilted: Any) -> dict[str, Any]:
+    return {
+        "rotate_to_face_normal": list(tilted.normal),
+        "tilt_deg": tilted.tilt_deg,
+        "contact_area_mm2": tilted.area_mm2,
+    }
+
+
 @rule("P003", tier=1, severity="error", scope="universal")
 def seated(ctx: Context) -> Iterator[Finding]:
     """Each mesh sits flat on Z = 0 with adequate bed contact (advises brim on slender/narrow bases)."""
@@ -415,11 +423,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                         f"; nearby planar face tilted {tilted.tilt_deg:.1f}° off Z=0 "
                         f"({tilted.area_mm2:.1f} mm²) — rotating onto that face improves bed contact"
                     )
-                    p003_hint = {
-                        "rotate_to_face_normal": list(tilted.normal),
-                        "tilt_deg": tilted.tilt_deg,
-                        "contact_area_mm2": tilted.area_mm2,
-                    }
+                    p003_hint = _tilted_hint(tilted)
             yield Finding(
                 "P003",
                 ok,
@@ -445,11 +449,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                             f"; nearby planar face tilted {tilted.tilt_deg:.1f}° off Z=0 "
                             f"({tilted.area_mm2:.1f} mm²) — rotating onto that face improves bed contact"
                         )
-                        warn_hint = {
-                            "rotate_to_face_normal": list(tilted.normal),
-                            "tilt_deg": tilted.tilt_deg,
-                            "contact_area_mm2": tilted.area_mm2,
-                        }
+                        warn_hint = _tilted_hint(tilted)
                     yield Finding(
                         "P003",
                         False,

@@ -16,8 +16,8 @@ Every commit must keep all three green. CI runs these plus CLI smoke checks acro
 
 - `printlint/spec.py` — Typed `Brief`, `Part`, `Fastener`, `Instance`, `Submission` dataclasses and strict manifest/brief validation.
 - `printlint/profiles.py` — Built-in printer (`p2s`, `p1s`, `x1c`, `a1`, `a1mini`, `mk4`, `ender3`, `voron24_350`, `generic`) & material profiles and custom TOML resolution.
-- `printlint/geometry/` (or `geometry.py`) — Exact mesh loading, stdlib Core + Production Extension 3MF parser, `manifold3d` topological checks, yaw-invariant bed fit, overhangs/bridges, floating islands, thin-wall ray-casting, slender features, and print-orientation suggestions.
-- `printlint/gcode/` (or `gcode.py`) — Multi-plate `.gcode.3mf` & `.gcode` parser (full G2/G3 arcs, Bambu metadata/AMS manifest), layer connectivity, and `G001–G009` readback checks.
+- `printlint/geometry/` — Exact mesh loading, stdlib Core + Production Extension 3MF parser, `manifold3d` topological checks, yaw-invariant bed fit, overhangs/bridges, floating islands, thin-wall ray-casting, slender features, and print-orientation suggestions.
+- `printlint/gcode/` — Multi-plate `.gcode.3mf` & `.gcode` parser (full G2/G3 arcs, Bambu metadata/AMS manifest), layer connectivity, and `G001–G009` readback checks.
 - `printlint/rules.py` — Tiered mesh/assembly/stability rules (`M001–M003`, `P001–P008`, `S001–S003`, `A001–A002`, `C001`) and the canonical `RULE_CATALOG` (`RULE_META`).
 - `printlint/probes.py` — Typed dimensional probes (`hole_pattern`, `dims`, `top_rest`, `curved_face`, `cavity`, `clearance`, `sweep_clearance`) and `M002` clean rebuild check.
 - `printlint/check.py` — Top-level `check()`, `inspect_target()`, and `Report` scoring/serialization.

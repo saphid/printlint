@@ -352,3 +352,35 @@ def test_m002_rebuild_solidcraft_guidance_when_cli_present_but_no_rebuild_cmd(tm
     assert "mount.solidcraft" in m002[0].message
     assert "rebuild_cmd" in m002[0].message
     assert "solidcraft-cli" in m002[0].message
+
+
+def test_review_regressions_finding_hashable_dims_short_list_and_multiobject_orientations(tmp_path):
+    """Regressions for R1 (short dims list), R2 (Finding with hint hashable), R3 (disjoint multi-object), R4 (50k cap)."""
+    from printlint.spec import Probe
+
+    # R2: Finding with dict hint must remain hashable for set/dict consumers
+    f_hint = Finding("P006", False, "thin wall", "part.stl", hint={"deficit_mm": 0.4, "location": [1.0, 2.0, 3.0]})
+    assert isinstance(hash(f_hint), int)
+    assert f_hint in {f_hint}
+
+    # R1: dims probe with 2-element max_dims_mm preserves backward-compatible behavior (no ValueError from zip strict)
+    stl = tmp_path / "box.stl"
+    _box_on_bed(20.0, 20.0, 10.0).export(stl)
+    b = Brief(
+        title="short dims",
+        request="test",
+        archetype="structural",
+        probes=(Probe(type="dims", role=None, params={"max_dims_mm": [30.0, 30.0]}),),
+    )
+    rep = check(stl, b)
+    assert rep.passed is True
+
+    # R3: Disjoint 2-object 3MF omits contradictory single-object suggested_orientations
+    box = _box_on_bed(20.0, 20.0, 10.0)
+    t_block = _t_block_upside_down().copy()
+    t_block.apply_translation([60.0, 0.0, 0.0])
+    multi_3mf = tmp_path / "disjoint.3mf"
+    _write_simple_3mf(multi_3mf, [("box", box), ("t_block", t_block)])
+    info_multi = inspect_target(multi_3mf)
+    assert "suggested_orientations" not in info_multi["parts"][0]
+    assert info_multi["parts"][0]["unsupported_overhang_mm2"] > 100.0

@@ -279,7 +279,7 @@ def dims(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[
     if "min_dims_mm" in pr.params or "max_dims_mm" in pr.params:
         hi = sorted(float(v) for v in pr.params.get("max_dims_mm", [float("inf")] * 3))
         lo = sorted(float(v) for v in pr.params.get("min_dims_mm", [0.0] * 3))
-        ok_sorted = all(lo_v - 0.05 <= e <= hi_v + 0.05 for e, lo_v, hi_v in zip(ex, lo, hi, strict=True))
+        ok_sorted = all(lo_v - 0.05 <= e <= hi_v + 0.05 for e, lo_v, hi_v in zip(ex, lo, hi, strict=False))
         ok = ok and ok_sorted
         notes.append(f"extents {[round(e, 1) for e in ex]} vs min {lo} max {hi}")
 
@@ -872,12 +872,7 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
         _copy_sources(ctx.sub.root, work)
         cmd = _detect_rebuild_cmd(work, ctx)
         if cmd is None:
-            if (
-                not ctx.brief.rebuild_cmd
-                and not (work / "model.py").exists()
-                and not (work / "model.scad").exists()
-                and ctx.sub.root.is_dir()
-            ):
+            if not (work / "model.scad").exists() and ctx.sub.root.is_dir():
                 sc_files = sorted(
                     p.name
                     for p in ctx.sub.root.iterdir()
@@ -891,14 +886,14 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
                             False,
                             f"SolidCraft design file '{sc_name}' detected, but 'solidcraft-cli' is not installed "
                             f"and no rebuild_cmd is configured — install solidcraft-cli or set rebuild_cmd in the "
-                            f'brief (e.g. ["solidcraft-cli", "export", "{sc_name}", ...])',
+                            f"brief to your solidcraft-cli export command",
                             tier=1,
                         )
                     return Finding(
                         "M002",
                         False,
                         f"SolidCraft design file '{sc_name}' detected, but no rebuild_cmd is set in the brief — "
-                        f'set rebuild_cmd in the brief (e.g. ["solidcraft-cli", "export", "{sc_name}", ...])',
+                        f"set rebuild_cmd in the brief to your solidcraft-cli export command",
                         tier=1,
                     )
             return Finding("M002", False, "no model.py (or rebuild_cmd / model.scad)", tier=1)

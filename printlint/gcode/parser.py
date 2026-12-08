@@ -56,9 +56,11 @@ def _resolve_cap(name: str, local_val: int, default_val: int) -> int:
     pkg = sys.modules.get("printlint.gcode")
     if pkg is not None:
         pkg_val = getattr(pkg, name, None)
-        if isinstance(pkg_val, int) and not isinstance(pkg_val, bool) and pkg_val != default_val:
-            return pkg_val
-    return local_val
+        if isinstance(pkg_val, (int, float)) and not isinstance(pkg_val, bool):
+            coerced = int(pkg_val)
+            if coerced != default_val:
+                return coerced
+    return int(local_val)
 
 
 @dataclass(frozen=True, slots=True)

@@ -334,12 +334,14 @@ def inspect_target(
             part_m["unsupported_overhang_mm2"] = round(unsup_tot, 2)
             part_m["bridged_area_mm2"] = round(bridge_tot, 2)
             part_m["floating_islands"] = isl_tot
-            if targets:
+            if len(targets) == 1 and len(targets[0][1].faces) <= 50_000:
                 orientations = suggest_print_orientations(
                     targets[0][1],
                     overhang_deg=prof.max_overhang_deg,
                     first_layers_mm=prof.first_layers_mm,
                     max_bridge_mm=prof.max_bridge_mm,
+                    current_overhang_mm2=unsup_tot,
+                    current_contact_mm2=part_m["bed_contact_mm2"],
                 )
                 part_m["suggested_orientations"] = [
                     {
