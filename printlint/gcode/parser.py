@@ -41,6 +41,11 @@ from .metadata import (
 )
 
 _NUM_RE = re.compile(r"([XYZEIJRFSP])([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORECASE)
+# Slicer layer markers: Prusa/Orca `;Z:0.4` + `;HEIGHT:0.2`, Bambu Studio `; Z_HEIGHT: 0.4` + `; LAYER_HEIGHT: 0.2`.
+_LAYER_Z_MARKER_RE = re.compile(r"^;\s*(?:Z|Z_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
+_LAYER_H_MARKER_RE = re.compile(r"^;\s*(?:HEIGHT|LAYER_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
+# Z slack above a marker layer (and below its bottom) that still counts as inside that layer.
+_LAYER_BAND_TOL_MM = 0.025
 
 _DEFAULT_MAX_GCODE_META_BYTES = 16 * 1024 * 1024  # 16 MiB cap for XML/JSON metadata inside .gcode.3mf
 _DEFAULT_MAX_GCODE_TOTAL_BYTES = 128 * 1024 * 1024  # 128 MiB total decompressed G-code cap
@@ -426,6 +431,20 @@ def _parse_gcode_text(
     linear_moves = 0
     layer_zs: list[float] = []
     layer_times: dict[float, float] = {}
+    # Current slicer layer marker. Extrusions inside (marker_z - layer height, marker_z] belong to that
+    # layer even when their own Z varies (scarf-joint seams ramp Z within one planar layer).
+    marker_z: float | None = None
+    marker_h: float | None = None
+    prev_marker_z: float | None = None
+
+    def _in_marker_layer(zv: float) -> bool:
+        if marker_z is None:
+            return False
+        band_h = marker_h
+        if band_h is None and prev_marker_z is not None and marker_z - prev_marker_z > 0.01:
+            band_h = marker_z - prev_marker_z
+        band_h = min(band_h if band_h is not None else 0.3, 1.0)
+        return marker_z - band_h - _LAYER_BAND_TOL_MM <= zv <= marker_z + _LAYER_BAND_TOL_MM
     support_interface_zs: set[float] = set()
     segments: list[ToolpathSegment] = []
     seg_stride = 1
@@ -515,14 +534,28 @@ def _parse_gcode_text(
                 if "support interface" in low_lbl and z > 0:
                     support_interface_zs.add(round(z, 2))
             elif (
-                up.startswith(";Z:")
-                or up.startswith("; LAYER_CHANGE")
+                up.startswith("; LAYER_CHANGE")
                 or up.startswith(";LAYER_CHANGE")
                 or up.startswith("; CHANGE_LAYER")
                 or up.startswith(";CHANGE_LAYER")
             ):
+                # The Z marker follows; until then fall back to raw extrusion Z.
+                if marker_z is not None:
+                    prev_marker_z = marker_z
+                marker_z = None
+                marker_h = None
                 in_start_block = False
                 saw_model_marker = True
+            elif m_lz := _LAYER_Z_MARKER_RE.match(line):
+                if marker_z is not None:
+                    prev_marker_z = marker_z
+                marker_z = float(m_lz.group(1))
+                marker_h = None
+                in_start_block = False
+                saw_model_marker = True
+            elif m_lh := _LAYER_H_MARKER_RE.match(line):
+                h_val = float(m_lh.group(1))
+                marker_h = h_val if h_val > 0.0 else None
             elif "EXECUTABLE_BLOCK_START" in up:
                 has_start = True
                 in_start_block = False
@@ -675,7 +708,9 @@ def _parse_gcode_text(
                 segs = [(x, y, nx, ny)]
                 xy_dist = math.hypot(nx - x, ny - y)
 
-            if abs(dz) > 1e-4 and xy_dist > 1e-3 and (nz > 0.0 or z > 0.0):
+            # Ramps that stay inside the current marker layer (scarf seams) are planar-layer moves.
+            in_layer_ramp = _in_marker_layer(z) and _in_marker_layer(nz)
+            if abs(dz) > 1e-4 and xy_dist > 1e-3 and (nz > 0.0 or z > 0.0) and not in_layer_ramp:
                 non_planar_moves += 1
                 abs_dz = abs(dz)
                 if abs_dz > max_non_planar_dz:
@@ -692,7 +727,7 @@ def _parse_gcode_text(
                 else:
                     linear_moves += 1
 
-                rz = round(nz, 2)
+                rz = round(marker_z, 2) if marker_z is not None and _in_marker_layer(nz) else round(nz, 2)
                 if not layer_zs or abs(layer_zs[-1] - rz) > 0.02:
                     layer_zs.append(rz)
 
