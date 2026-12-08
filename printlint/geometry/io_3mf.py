@@ -19,7 +19,7 @@ MAX_3MF_COMPONENT_DEPTH = 32  # guard against deeply nested component trees
 MAX_3MF_COMPONENT_VISITS = 10_000  # guard against empty-node exponential fan-out
 MAX_STEP_BYTES = 16 * 1024 * 1024  # STEP B-rep is far denser to mesh than STL bytes suggest
 MAX_STEP_SECONDS = 120  # wall-clock limit for the isolated STEP import/tessellation child
-MAX_STEP_MEMORY_BYTES = 6 * 1024 * 1024 * 1024  # POSIX RLIMIT_AS (virtual) for the STEP child process
+MAX_STEP_MEMORY_BYTES = 6 * 1024 * 1024 * 1024  # RLIMIT_AS (virtual) for the STEP child process, Linux only
 
 _DEFAULT_CAPS: dict[str, int] = {
     "MAX_MESH_BYTES": MAX_MESH_BYTES,

@@ -385,6 +385,22 @@ def test_M002_rebuild_detects_stale_stl_and_supports_helper_modules(tmp_path):
     assert checks(root_ok, brief(), do_rebuild=True)["M002"] is True
 
 
+def test_M002_declared_output_in_subdir_with_uppercase_suffix_must_be_regenerated(tmp_path):
+    """Behaviour change vs v0.4.0: `out/Body.STL` survived the case-sensitive sandbox filter and was compared
+    against itself; declared outputs are now always cleared, so a no-op model.py fails M002."""
+    root = tmp_path / "proj"
+    (root / "out").mkdir(parents=True)
+    plate(60, 40, 4).export(root / "out" / "Body.STL", file_type="stl")
+    (root / "submission.json").write_text(json.dumps({"parts": [{"file": "out/Body.STL"}]}))
+    (root / "model.py").write_text("print('no-op')\n")
+    assert checks(root, brief(), do_rebuild=True)["M002"] is False
+
+    (root / "model.py").write_text(
+        "import trimesh\nm=trimesh.creation.box(extents=[60,40,4]);m.apply_translation([0,0,2]);m.export('out/Body.STL')\n"
+    )
+    assert checks(root, brief(), do_rebuild=True)["M002"] is True
+
+
 # --- Typed specs & real fixture regressions --------------------------------
 
 
@@ -531,3 +547,19 @@ def test_R17_fastener_word_boundaries(tmp_path):
     ]
     root = write(tmp_path, {"p.stl": plate()}, fasteners=hw)
     assert checks(root, brief(max_fasteners=4, fastener_mode="primary"))["S003"] is True
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid") or __import__("os").geteuid() == 0, reason="needs non-root POSIX")
+def test_M002_unremovable_declared_output_is_a_finding_not_a_crash(tmp_path):
+    root = tmp_path / "proj"
+    (root / "ro").mkdir(parents=True)
+    plate().export(root / "ro" / "part.STL", file_type="stl")
+    (root / "submission.json").write_text(json.dumps({"parts": [{"file": "ro/part.STL"}]}))
+    (root / "model.py").write_text("print('no-op')\n")
+    (root / "ro").chmod(0o555)
+    try:
+        rep = check(root, brief(), do_rebuild=True)
+    finally:
+        (root / "ro").chmod(0o755)
+    m002 = [f for f in rep.findings if f.rule == "M002"]
+    assert len(m002) == 1 and m002[0].ok is False and "cannot clear declared output" in m002[0].message

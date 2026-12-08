@@ -876,7 +876,20 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
             # (_copy_sources keeps .step/.stp so model.py can read vendor CAD inputs).
             declared = (work / part.file).resolve()
             if declared.is_relative_to(work_res) and declared.is_file():
-                declared.unlink()
+                try:
+                    declared.unlink()
+                except OSError as e:
+                    return Finding("M002", False, f"cannot clear declared output {part.file} before rebuild: {e}", tier=1)
+        # Snapshot what was copied in, so the by-name fallback below never mistakes an untouched copied file
+        # (e.g. a same-named vendor/part.step) for a rebuilt output.
+        copied_mtimes = {p: p.stat().st_mtime_ns for p in work.rglob("*") if p.is_file() and not p.is_symlink()}
+
+        def _rebuilt_by_name(name: str) -> Path | None:
+            for cand in work.rglob(name):
+                if cand.is_file() and copied_mtimes.get(cand) != cand.stat().st_mtime_ns:
+                    return cand
+            return None
+
         cmd = _detect_rebuild_cmd(work, ctx)
         if cmd is None:
             if not (work / "model.scad").exists() and ctx.sub.root.is_dir():
@@ -919,7 +932,7 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
         for f, m in ctx.meshes.items():
             out = work / f
             if not out.exists():
-                out = next(work.rglob(Path(f).name), None)  # type: ignore[assignment]
+                out = _rebuilt_by_name(Path(f).name)  # type: ignore[assignment]
             if out is None or not out.exists():
                 return Finding("M002", False, f"rebuild did not produce {f}", tier=1)
             try:

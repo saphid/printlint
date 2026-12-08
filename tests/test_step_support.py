@@ -371,6 +371,13 @@ def test_m002_declared_step_part_must_be_regenerated(tmp_path):
     m002 = [f for f in rep.findings if f.rule == "M002"]
     assert len(m002) == 1 and m002[0].ok is False, m002
 
+    # A same-named copy in a subdirectory must not be picked up by the by-name fallback either.
+    (tmp_path / "vendor").mkdir()
+    bd.export_step(bd.Solid.make_box(20.0, 20.0, 10.0), str(tmp_path / "vendor" / "part.step"))
+    rep_sub = check(tmp_path, do_rebuild=True)
+    m002_sub = [f for f in rep_sub.findings if f.rule == "M002"]
+    assert len(m002_sub) == 1 and m002_sub[0].ok is False, m002_sub
+
 
 def test_step_numpy_tolerance_is_accepted(tmp_path):
     bd = pytest.importorskip("build123d")
