@@ -162,3 +162,37 @@ def test_error_calls_have_no_structured_content(tool_name: str, args: dict[str, 
     assert "structuredContent" not in result
     assert len(result["content"]) == 1
     assert "error" in json.loads(result["content"][0]["text"])
+
+def test_render_unreadable_png_sets_image_omitted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def _boom(self: Path) -> bytes:
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(Path, "read_bytes", _boom)
+    result = _call("printlint_render", {"target": OWL, "out": str(tmp_path / "owl.png")})
+    assert result["isError"] is False and len(result["content"]) == 1
+    assert json.loads(result["content"][0]["text"])["image_omitted"] == "unreadable"
+
+
+def test_inspect_non_finite_mass_is_null_and_still_matches_schema(monkeypatch: pytest.MonkeyPatch):
+    real = mcp_server.inspect_target
+
+    def _nan_mass(*a: Any, **kw: Any) -> dict[str, Any]:
+        out = real(*a, **kw)
+        out["est_total_mass_g"] = float("nan")
+        return out
+
+    monkeypatch.setattr(mcp_server, "inspect_target", _nan_mass)
+    result = _call("printlint_inspect", {"target": OWL})
+    assert result["structuredContent"]["est_total_mass_g"] is None
+    _validate_against_output_schema(result["structuredContent"], next(t for t in TOOLS if t["name"] == "printlint_inspect"))
+
+
+@pytest.mark.parametrize("args", [{"target": 5}, {"target": OWL, "nozzle_mm": "wide"}])
+def test_wrong_typed_arguments_are_tool_errors_not_crashes(args: dict[str, Any]):
+    result = _call("printlint_check", args)
+    assert result["isError"] is True
+
+
+def test_non_string_method_is_invalid_request():
+    resp = handle_message({"jsonrpc": "2.0", "id": 1, "method": 5})
+    assert resp is not None and resp["error"]["code"] == -32600

@@ -261,6 +261,8 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     req_id = msg.get("id")
     if method is None:
         return None
+    if not isinstance(method, str):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "invalid request: method must be a string"}}
     if method.startswith("notifications/"):
         return None
 
@@ -301,7 +303,7 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             return err(-32602, "invalid tools/call params")
         try:
             payload = call_tool(tool_name, tool_args)
-        except (SpecError, ValueError, KeyError, OSError) as e:
+        except (SpecError, ValueError, KeyError, OSError, TypeError) as e:
             return ok({"content": [{"type": "text", "text": json.dumps({"error": str(e)})}], "isError": True})
         # Normalise to strict JSON: tuples -> lists, NaN/Infinity -> null (bare tokens would break the JSON-RPC line).
         payload = json.loads(json.dumps(payload), parse_constant=lambda _c: None)
