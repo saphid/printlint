@@ -135,7 +135,7 @@ def load_step_objects_strict(path: Path, *, tolerance_mm: float = 0.05) -> list[
             continue
         total_faces += len(faces)
         if total_faces > max_mesh_faces:
-            raise ValueError(f"{path.name} exceeds {max_mesh_faces} face cap ({total_faces} faces)")
+            raise ValueError(f"{path.name} exceeds {max_mesh_faces} face cap ({total_faces} faces; raise with --max-faces)")
         if not np.all(np.isfinite(verts)):
             raise ValueError(f"{path.name} contains non-finite (NaN/Inf) vertices")
         if int(np.min(faces)) < 0 or int(np.max(faces)) >= len(verts):

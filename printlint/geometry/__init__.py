@@ -13,6 +13,7 @@ from .io_3mf import (
     MAX_STEP_BYTES,
     MAX_STEP_MEMORY_BYTES,
     MAX_STEP_SECONDS,
+    face_cap,
     load_mesh_objects_strict,
     load_mesh_strict,
 )
@@ -75,6 +76,7 @@ __all__ = [
     "analyze_slender_features",
     "analyze_wall_thickness",
     "count_degenerate_faces",
+    "face_cap",
     "find_floating_islands",
     "find_tilted_base_face",
     "fits_rect_any_yaw",

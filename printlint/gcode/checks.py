@@ -15,6 +15,7 @@ from ..profiles import PrintProfile
 from ..rules import Finding
 from .metadata import _material_family, _normalize_printer_model
 from .parser import GcodeAnalysis, ToolpathSegment, _segment_intersects_box, parse_gcode
+from .preflight import run_preflight
 
 
 def _sample_seg_points(seg: ToolpathSegment, step_mm: float = 1.2) -> list[tuple[float, float]]:
@@ -270,7 +271,7 @@ def _check_single_plate(
     explicit_printer: bool = False,
     explicit_nozzle: bool = False,
 ) -> list[Finding]:
-    """Run G001-G009 readback checks on a single parsed plate."""
+    """Run G001-G013 readback checks on a single parsed plate."""
     src = part_tag
     findings: list[Finding] = []
 
@@ -605,6 +606,8 @@ def _check_single_plate(
                 )
             )
 
+    # G010-G013: AMS materials, flush waste, bed type and brim preflight (only when the slicer data exists)
+    findings.extend(run_preflight(analysis, profile, src))
     return findings
 
 
@@ -616,9 +619,10 @@ def check_gcode(
     multicolor: bool | None = None,
     explicit_printer: bool = False,
     explicit_nozzle: bool = False,
+    plate: int | None = None,
 ) -> tuple[list[Finding], GcodeAnalysis]:
-    """Run G001-G009 readback checks on a sliced .gcode or .gcode.3mf file (every plate)."""
-    analysis = parse_gcode(path)
+    """Run G-code readback checks on a sliced .gcode or .gcode.3mf file (every plate, or only ``plate``)."""
+    analysis = parse_gcode(path, plate=plate)
     findings: list[Finding] = []
 
     if len(analysis.plates) > 1:

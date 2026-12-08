@@ -623,6 +623,52 @@ class PrintOrientation:
     bed_contact_mm2: float
     unsupported_overhang_mm2: float
     improves_current: bool
+    # Ready-to-apply pose: `transform` (4x4, row-major) = rotate `normal` onto -Z, then translate so the part
+    # sits on Z=0 with its XY bounding-box centre unchanged. `rotation_matrix` is the 3x3 rotation alone.
+    transform: tuple[tuple[float, ...], ...] = ()
+    rotation_matrix: tuple[tuple[float, ...], ...] = ()
+    quaternion_wxyz: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
+    # Static-frame (extrinsic) X, then Y, then Z degrees: R = Rz @ Ry @ Rx (trimesh "sxyz", scipy "xyz").
+    euler_xyz_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    translation_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def pose_dict(self) -> dict[str, object]:
+        """JSON-friendly pose fields shared by `inspect` and `orient`."""
+        return {
+            "transform": [list(r) for r in self.transform],
+            "rotation_matrix": [list(r) for r in self.rotation_matrix],
+            "quaternion_wxyz": list(self.quaternion_wxyz),
+            "euler_xyz_deg": list(self.euler_xyz_deg),
+            "translation_mm": list(self.translation_mm),
+        }
+
+
+def _clean(v: float, nd: int) -> float:
+    return round(float(v), nd) + 0.0  # +0.0 folds -0.0
+
+
+def _pose_fields(rmat: np.ndarray, base_verts: np.ndarray) -> dict[str, object]:
+    """4x4 bed-placement transform, quaternion and extrinsic XYZ Euler angles for rotation `rmat`."""
+    rot_verts = base_verts @ rmat.T
+    lo0, hi0 = base_verts.min(axis=0), base_verts.max(axis=0)
+    lo1, hi1 = rot_verts.min(axis=0), rot_verts.max(axis=0)
+    t = np.array(
+        [0.5 * (lo0[0] + hi0[0]) - 0.5 * (lo1[0] + hi1[0]), 0.5 * (lo0[1] + hi0[1]) - 0.5 * (lo1[1] + hi1[1]), -lo1[2]]
+    )
+    m4 = np.eye(4)
+    m4[:3, :3] = rmat
+    m4[:3, 3] = t
+    q = trimesh.transformations.quaternion_from_matrix(m4)
+    if q[0] < 0.0:
+        q = -q
+    eul = trimesh.transformations.euler_from_matrix(m4, "sxyz")
+    return {
+        "transform": tuple(tuple(_clean(v, 6) for v in row) for row in m4),
+        "rotation_matrix": tuple(tuple(_clean(v, 6) for v in row) for row in rmat),
+        "quaternion_wxyz": tuple(_clean(v, 6) for v in q),
+        "euler_xyz_deg": tuple(_clean(math.degrees(a), 3) for a in eul),
+        "translation_mm": tuple(_clean(v, 4) for v in t),
+    }
 
 
 def _rotation_to_neg_z(normal: np.ndarray) -> np.ndarray:
@@ -746,18 +792,19 @@ def suggest_print_orientations(
     faces = mesh.faces
     target_down = np.array([0.0, 0.0, -1.0], dtype=np.float64)
 
-    evaluated: list[tuple[np.ndarray, float, float, float]] = []
+    evaluated: list[tuple[np.ndarray, float, float, float, np.ndarray]] = []
     for n in candidates:
         dot = float(np.clip(np.dot(n, target_down), -1.0, 1.0))
         tilt_deg = math.degrees(math.acos(dot))
         is_current = dot > 1.0 - 1e-8
         if is_current:
+            rmat = np.eye(3, dtype=np.float64)
             rot_mesh = mesh
             zmin = float(rot_mesh.bounds[0][2])
         else:
             rmat = _rotation_to_neg_z(n)
             rot_verts = base_verts @ rmat.T
-            rot_verts[:, 2] -= float(rot_verts[:, 2].min())
+            rot_verts[:, 2] -= float(np.min(rot_verts[:, 2]))
             rot_mesh = trimesh.Trimesh(vertices=rot_verts, faces=faces, process=False)
             zmin = 0.0
 
@@ -776,13 +823,13 @@ def suggest_print_orientations(
                 max_bridge_mm=max_bridge_mm,
             )
             oh_area = float(oh_rep.unsupported_area_mm2)
-        evaluated.append((n, tilt_deg, contact, oh_area))
+        evaluated.append((n, tilt_deg, contact, oh_area, rmat))
 
-    _, _, base_contact, base_oh = evaluated[0]
+    _, _, base_contact, base_oh, _ = evaluated[0]
     min_oh = min(item[3] for item in evaluated)
 
     results: list[PrintOrientation] = []
-    for n, tilt_deg, contact, oh in evaluated:
+    for n, tilt_deg, contact, oh, rmat in evaluated:
         if tilt_deg < 1e-6:
             improves = False
         else:
@@ -806,6 +853,7 @@ def suggest_print_orientations(
                 bed_contact_mm2=round(contact, 1),
                 unsupported_overhang_mm2=round(oh, 2),
                 improves_current=improves,
+                **_pose_fields(rmat, base_verts),  # type: ignore[arg-type]
             )
         )
 

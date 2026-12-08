@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from .gcode import check_gcode, parse_gcode
+from .gcode import check_gcode, parse_gcode, validate_plate
 from .geometry import (
     analyze_overhangs,
     count_degenerate_faces,
@@ -16,7 +16,7 @@ from .geometry import (
 )
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
-from .rules import Context, Finding, estimate_mass_g, eval_targets, load_scene_meshes, run_rules, scene_manifold_status
+from .rules import _ORIENT_FACE_CAP, Context, Finding, estimate_mass_g, eval_targets, load_scene_meshes, run_rules, scene_manifold_status
 from .slicer import find_slicer, slice_stl
 from .spec import MODES, Brief, SpecError, is_cad_path, is_gcode_path, load_brief, load_submission
 
@@ -163,6 +163,15 @@ def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
     }
 
 
+def _check_plate_arg(target: Path, plate: int | None) -> None:
+    """``plate`` only applies to G-code; reject it early (bad arguments, not a lint failure)."""
+    if plate is None:
+        return
+    if not (target.is_file() and is_gcode_path(target)):
+        raise SpecError("plate applies only to .gcode / .gcode.3mf targets")
+    validate_plate(target, plate)
+
+
 def check(
     root: str | Path,
     brief: Brief | str | Path | None = None,
@@ -178,9 +187,14 @@ def check(
     supports: bool = False,
     mode: str | None = None,
     multicolor: bool | None = None,
+    plate: int | None = None,
 ) -> Report:
-    """Check a submission directory, single mesh file (.stl/.3mf/.obj/.step/.stp), or sliced G-code (.gcode/.gcode.3mf)."""
+    """Check a submission directory, single mesh file (.stl/.3mf/.obj/.step/.stp), or sliced G-code (.gcode/.gcode.3mf).
+
+    ``plate`` checks only that plate of a multi-plate .gcode.3mf.
+    """
     target = Path(root)
+    _check_plate_arg(target, plate)
     if isinstance(brief, (str, Path)):
         brief = load_brief(brief)
     eff_mode = str(mode if mode is not None else (brief.mode if brief is not None else "cad")).lower()
@@ -206,6 +220,7 @@ def check(
                 multicolor=multicolor,
                 explicit_printer=(printer is not None),
                 explicit_nozzle=(nozzle_mm is not None),
+                plate=plate,
             )
         except Exception as e:
             return Report([Finding("G000", False, str(e), target.name, tier=1)])
@@ -291,9 +306,11 @@ def inspect_target(
     layer_height_mm: float | None = None,
     bed_mm: tuple[float, float, float] | None = None,
     profile_file: str | Path | None = None,
+    plate: int | None = None,
 ) -> dict[str, Any]:
     """Return structured geometric or G-code measurements for any mesh, directory, or G-code."""
     target = Path(root)
+    _check_plate_arg(target, plate)
     prof = resolve_profile(
         printer=printer if printer is not None else (None if profile_file else "p1s"),
         material=material if material is not None else (None if profile_file else "pla"),
@@ -303,7 +320,7 @@ def inspect_target(
         profile_file=profile_file,
     )
     if target.is_file() and is_gcode_path(target):
-        return {"kind": "gcode", "profile": prof.to_dict(), "gcode": parse_gcode(target).to_metrics()}
+        return {"kind": "gcode", "profile": prof.to_dict(), "gcode": parse_gcode(target, plate=plate).to_metrics()}
 
     sub = load_submission(target, require_manifest=False)
     meshes, scene_objects, load_errors = load_scene_meshes(sub)
@@ -338,7 +355,7 @@ def inspect_target(
             part_m["unsupported_overhang_mm2"] = round(unsup_tot, 2)
             part_m["bridged_area_mm2"] = round(bridge_tot, 2)
             part_m["floating_islands"] = isl_tot
-            if len(targets) == 1 and len(targets[0][1].faces) <= 50_000:
+            if len(targets) == 1 and len(targets[0][1].faces) <= _ORIENT_FACE_CAP:
                 orientations = suggest_print_orientations(
                     targets[0][1],
                     overhang_deg=prof.max_overhang_deg,
@@ -353,6 +370,7 @@ def inspect_target(
                         "bed_contact_mm2": o.bed_contact_mm2,
                         "unsupported_overhang_mm2": o.unsupported_overhang_mm2,
                         "improves_current": o.improves_current,
+                        **o.pose_dict(),
                     }
                     for o in orientations
                 ]

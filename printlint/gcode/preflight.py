@@ -1,0 +1,342 @@
+"""G010-G013 Bambu/Orca AMS and plate preflight checks (materials, flush waste, bed type, brim)."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+import shapely
+from shapely.geometry import LineString, MultiLineString, Polygon
+from shapely.ops import unary_union
+
+from ..profiles import PrintProfile
+from ..rules import Finding
+from .metadata import _is_filament_used, _material_family
+from .parser import GcodeAnalysis
+
+# Different families that still bond well enough to share printed (model) regions on one plate.
+_BONDING_PAIRS = frozenset(
+    {
+        frozenset({"pla", "tpu"}),
+        frozenset({"petg", "tpu"}),
+        frozenset({"abs_asa", "pc"}),
+    }
+)
+_FAMILY_LABEL = {"pla": "PLA", "petg": "PETG", "abs_asa": "ABS/ASA", "tpu": "TPU", "pa": "PA", "pc": "PC"}
+
+# Smooth plates where these families bond too hard and can tear the surface without a release agent.
+_RELEASE_AGENT = {
+    "petg": ("cool", "smooth", "engineering", "supertack"),
+    "tpu": ("cool", "smooth", "supertack"),
+}
+_WARP_PRONE = frozenset({"abs_asa", "pa", "pc"})
+
+WASTE_RATIO_LIMIT = 1.0  # flush + prime tower mass vs model mass
+SLENDER_HEIGHT_MM = 25.0
+SLENDER_RATIO = 6.0
+AUX_FAN_SLENDER_RATIO = 4.0
+WARP_LONG_SIDE_MM = 100.0
+BED_TEMP_TOL_C = 5.0
+
+
+def _bed_kind(bed_type: str) -> str | None:
+    low = bed_type.lower()
+    for key in ("supertack", "cool", "engineering", "textured", "smooth", "high temp"):
+        if key in low:
+            return "smooth" if key == "high temp" else key
+    return None
+
+
+_BED_TEMP_KEY = {
+    "supertack": "supertack_plate_temp",
+    "cool": "cool_plate_temp",
+    "engineering": "eng_plate_temp",
+    "textured": "textured_plate_temp",
+    "smooth": "hot_plate_temp",
+}
+
+
+def _used_filaments(analysis: GcodeAnalysis) -> list[tuple[int | None, str, str | None, dict[str, Any]]]:
+    """(0-based slot, type, family, raw) for every used filament on this plate."""
+    out = []
+    for f in analysis.filaments:
+        if not _is_filament_used(f) or not f.get("type"):
+            continue
+        slot: int | None = None
+        try:
+            slot = int(str(f.get("id"))) - 1
+        except (TypeError, ValueError):
+            slot = None
+        out.append((slot, str(f["type"]), _material_family(str(f["type"])), f))
+    return out
+
+
+def _cfg_values(analysis: GcodeAnalysis, key: str) -> list[float | None]:
+    raw = analysis.slicer_config.get(key)
+    if raw is None:
+        return []
+    vals: list[float | None] = []
+    for part in raw.strip().strip('"').split(","):
+        try:
+            vals.append(float(part.strip()))
+        except ValueError:
+            vals.append(None)
+    return vals
+
+
+def _slot_value(vals: list[float | None], slot: int | None) -> float | None:
+    if not vals:
+        return None
+    if slot is not None and 0 <= slot < len(vals):
+        return vals[slot]
+    return vals[0] if len(vals) == 1 else None
+
+
+def check_mixed_materials(analysis: GcodeAnalysis, src: str) -> list[Finding]:
+    """G010: incompatible material families both printing model regions on one plate."""
+    used = _used_filaments(analysis)
+    if len(used) < 2:
+        return []
+    obj_fams: dict[str, list[str]] = {}
+    support_only: list[str] = []
+    for _, ftype, fam, raw in used:
+        if fam is None:
+            continue
+        if raw.get("used_for_object") is False and raw.get("used_for_support"):
+            support_only.append(ftype)
+            continue
+        obj_fams.setdefault(fam, []).append(ftype)
+    fams = sorted(obj_fams)
+    if len(fams) < 2:
+        if support_only and fams:
+            return [
+                Finding(
+                    "G010",
+                    True,
+                    f"{'/'.join(support_only)} used only for support with {_FAMILY_LABEL[fams[0]]} model",
+                    src,
+                    severity="warning",
+                    tier=3,
+                )
+            ]
+        return []
+    bad = [
+        (a, b)
+        for i, a in enumerate(fams)
+        for b in fams[i + 1 :]
+        if frozenset({a, b}) not in _BONDING_PAIRS
+    ]
+    hint = {
+        "object_materials": [t for fam in fams for t in obj_fams[fam]],
+        "support_only_materials": support_only,
+        "incompatible_pairs": [[_FAMILY_LABEL[a], _FAMILY_LABEL[b]] for a, b in bad],
+    }
+    if not bad:
+        return [
+            Finding(
+                "G010",
+                True,
+                f"model materials {' + '.join(_FAMILY_LABEL[f] for f in fams)} bond together",
+                src,
+                severity="warning",
+                tier=3,
+                hint=hint,
+            )
+        ]
+    pairs = ", ".join(f"{_FAMILY_LABEL[a]} + {_FAMILY_LABEL[b]}" for a, b in bad)
+    return [
+        Finding(
+            "G010",
+            False,
+            f"{pairs} both print model regions on this plate and bond poorly between layers/regions — "
+            f"use one material family for the part (a second material is fine as a support interface only)",
+            src,
+            float(len(fams)),
+            1.0,
+            severity="warning",
+            tier=3,
+            hint=hint,
+        )
+    ]
+
+
+def check_flush_waste(analysis: GcodeAnalysis, src: str) -> list[Finding]:
+    """G011: AMS flush + prime tower mass exceeds the printed model mass."""
+    if analysis.tool_changes <= 0:
+        return []
+    waste_g = round(analysis.flush_g + analysis.prime_tower_g, 2)
+    if waste_g <= 0.0 or analysis.filament_g is None:
+        return []
+    model_g = max(round(analysis.filament_g - waste_g, 2), 0.0)
+    ratio = waste_g / model_g if model_g > 0 else math.inf
+    per_layer = analysis.tool_changes / max(analysis.layer_count, 1)
+    hint = {
+        "flush_g": analysis.flush_g,
+        "prime_tower_g": analysis.prime_tower_g,
+        "model_g": model_g,
+        "waste_ratio": round(ratio, 2) if math.isfinite(ratio) else None,
+        "tool_changes": analysis.tool_changes,
+        "tool_changes_per_layer": round(per_layer, 2),
+    }
+    ok = ratio < WASTE_RATIO_LIMIT
+    msg = (
+        f"flush {analysis.flush_g:.1f} g + prime tower {analysis.prime_tower_g:.1f} g = {waste_g:.1f} g waste "
+        f"vs {model_g:.1f} g model ({analysis.tool_changes} tool changes, {per_layer:.1f}/layer)"
+    )
+    if not ok:
+        msg += (
+            " — keep each colour to fewer layers (orient colour boundaries horizontally), flush into infill/objects, "
+            "or print colours as separate parts"
+        )
+    return [
+        Finding(
+            "G011",
+            ok,
+            msg,
+            src,
+            round(ratio, 2) if math.isfinite(ratio) else None,
+            WASTE_RATIO_LIMIT,
+            severity="warning",
+            tier=3,
+            hint=hint,
+        )
+    ]
+
+
+def check_bed_type(analysis: GcodeAnalysis, src: str) -> list[Finding]:
+    """G012: bed plate type vs filament (release agent, slicer-rated plate, bed temperature)."""
+    if not analysis.bed_type:
+        return []
+    kind = _bed_kind(analysis.bed_type)
+    used = _used_filaments(analysis)
+    if kind is None or not used:
+        return []
+    problems: list[str] = []
+    hint: dict[str, Any] = {"bed_type": analysis.bed_type, "bed_temp_c": analysis.bed_temp_c}
+    temp_key = _BED_TEMP_KEY[kind]
+    first_vals = _cfg_values(analysis, f"{temp_key}_initial_layer")
+    other_vals = _cfg_values(analysis, temp_key)
+    expected: list[float] = []
+    for slot, ftype, fam, _ in used:
+        rated = _slot_value(other_vals, slot)
+        if rated is not None and rated <= 0.0:
+            problems.append(f"{ftype} is not rated for {analysis.bed_type} in the slicer profile (plate temp 0)")
+            hint.setdefault("unrated_materials", []).append(ftype)
+        else:
+            want = _slot_value(first_vals, slot)
+            want = want if want is not None and want > 0 else rated
+            if want is not None:
+                expected.append(want)
+        if fam is not None and kind in _RELEASE_AGENT.get(fam, ()):
+            problems.append(f"{ftype} on {analysis.bed_type} bonds too strongly — apply glue stick as a release agent")
+            hint["release_agent"] = "glue stick"
+    if expected and analysis.bed_temp_c is not None:
+        lo, hi = min(expected), max(expected)
+        hint["expected_bed_temp_c"] = [lo, hi] if lo != hi else lo
+        if not (lo - BED_TEMP_TOL_C <= analysis.bed_temp_c <= hi + BED_TEMP_TOL_C):
+            exp_s = f"{lo:g}" if lo == hi else f"{lo:g}-{hi:g}"
+            problems.append(f"bed set to {analysis.bed_temp_c:g} C but {analysis.bed_type} expects {exp_s} C for this filament")
+    types = "/".join(dict.fromkeys(t for _, t, _, _ in used))
+    if not problems:
+        return [Finding("G012", True, f"{analysis.bed_type} suits {types}", src, severity="warning", tier=3, hint=hint)]
+    return [
+        Finding("G012", False, "; ".join(problems), src, float(len(problems)), 0.0, severity="warning", tier=3, hint=hint)
+    ]
+
+
+def _first_layer_islands(analysis: GcodeAnalysis) -> list[Polygon]:
+    model = [s for s in analysis.segments if s.feature == "model" and s.z > 0.0]
+    if analysis.has_model_markers:
+        model = [s for s in model if s.in_model_block]
+    if not model:
+        return []
+    z0 = min(s.z for s in model)
+    first = [s for s in model if s.z <= z0 + 0.05 and s.role in ("outer_wall", "perimeter")] or [
+        s for s in model if s.z <= z0 + 0.05
+    ]
+    if len(first) > 20_000:
+        first = first[:: math.ceil(len(first) / 20_000)]
+    lines = [LineString([(s.x0, s.y0), (s.x1, s.y1)]) for s in first if (s.x0, s.y0) != (s.x1, s.y1)]
+    if not lines:
+        return []
+    merged = unary_union([ln.buffer(0.5, cap_style="flat") for ln in lines])
+    geoms = list(getattr(merged, "geoms", [merged]))
+    return [Polygon(g.exterior) for g in geoms if isinstance(g, Polygon) and g.area >= 4.0]
+
+
+def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list[Finding]:
+    """G013: a brim is missing where the first-layer footprint, material or aux fan says it needs one."""
+    islands = _first_layer_islands(analysis)
+    if not islands:
+        return []
+    model = [s for s in analysis.segments if s.feature == "model" and s.z > 0.0]
+    mids = np.array([[0.5 * (s.x0 + s.x1), 0.5 * (s.y0 + s.y1), s.z] for s in model], dtype=np.float64)
+    fams = {fam for _, _, fam, _ in _used_filaments(analysis) if fam is not None}
+    if not fams and (pf := _material_family(profile.material.name)) is not None:
+        fams = {pf}
+    brim_geom = (
+        MultiLineString([[(x0, y0), (x1, y1)] for x0, y0, x1, y1 in analysis.brim_segments])
+        if analysis.brim_segments
+        else None
+    )
+    findings: list[Finding] = []
+    for poly in islands:
+        rect = poly.minimum_rotated_rectangle
+        coords = np.asarray(rect.exterior.coords)[:4]
+        sides = sorted(float(np.linalg.norm(coords[(i + 1) % 4] - coords[i])) for i in range(2))
+        # Remove the 2 x 0.5 mm union buffer, add back ~0.4 mm for the outer wall's extrusion width.
+        short_side, long_side = max(sides[0] - 0.6, 1e-6), sides[1] - 0.6
+        minx, miny, maxx, maxy = poly.bounds
+        inside = (mids[:, 0] >= minx - 1) & (mids[:, 0] <= maxx + 1) & (mids[:, 1] >= miny - 1) & (mids[:, 1] <= maxy + 1)
+        height = float(mids[inside, 2].max()) if np.any(inside) else 0.0
+        ratio = height / short_side
+        reasons: list[str] = []
+        if height > SLENDER_HEIGHT_MM and ratio > SLENDER_RATIO:
+            reasons.append(f"slender base (height/width {ratio:.1f})")
+        if fams & _WARP_PRONE and long_side > WARP_LONG_SIDE_MM:
+            reasons.append(f"warp-prone {'/'.join(sorted(_FAMILY_LABEL[f] for f in fams & _WARP_PRONE))} over {long_side:.0f} mm")
+        if ratio > AUX_FAN_SLENDER_RATIO and height > 10.0:
+            for zone in profile.aux_fan_zones_mm:
+                if poly.intersects(shapely.box(*zone).buffer(10.0)):
+                    reasons.append("tall narrow part next to the aux fan")
+                    break
+        if not reasons:
+            continue
+        has_brim = brim_geom is not None and brim_geom.intersects(poly.buffer(3.0))
+        c = poly.centroid
+        loc = (round(float(c.x), 1), round(float(c.y), 1), 0.0)
+        hint = {
+            "reasons": reasons,
+            "height_mm": round(height, 1),
+            "base_min_width_mm": round(short_side, 1),
+            "base_max_length_mm": round(long_side, 1),
+            "brim_type": analysis.slicer_config.get("brim_type"),
+        }
+        findings.append(
+            Finding(
+                "G013",
+                has_brim,
+                ("brim present for " if has_brim else "no brim on ") + "; ".join(reasons)
+                + ("" if has_brim else " — enable a brim (outer only, 5-8 mm) for this object"),
+                src,
+                round(ratio, 1),
+                SLENDER_RATIO,
+                severity="warning",
+                tier=3,
+                location=None if has_brim else loc,
+                hint=None if has_brim else hint,
+            )
+        )
+        if len(findings) >= 8:
+            break
+    return findings
+
+
+def run_preflight(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list[Finding]:
+    return (
+        check_mixed_materials(analysis, src)
+        + check_flush_waste(analysis, src)
+        + check_bed_type(analysis, src)
+        + check_brim(analysis, profile, src)
+    )

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import math
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -44,8 +47,37 @@ _3MF_UNIT_SCALE_MM: dict[str, float] = {
 }
 
 
+# Per-call cap overrides (e.g. ``--max-faces``); scoped so library callers and threads never leak raised caps.
+_CAP_OVERRIDES: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar("printlint_cap_overrides", default=None)
+
+
+@contextlib.contextmanager
+def face_cap(max_faces: int | None) -> Iterator[None]:
+    """Temporarily raise or lower ``MAX_MESH_FACES`` (and the XML caps that scale with it) for this call."""
+    if max_faces is None:
+        yield
+        return
+    if isinstance(max_faces, bool) or not isinstance(max_faces, int) or max_faces <= 0:
+        raise ValueError(f"max_faces must be a positive integer, got {max_faces!r}")
+    overrides = {
+        "MAX_MESH_FACES": max_faces,
+        # ~8 XML elements and ~160 bytes of XML per triangle (vertices included) in typical 3MF exports
+        "MAX_3MF_XML_ELEMENTS": max(_DEFAULT_CAPS["MAX_3MF_XML_ELEMENTS"], 8 * max_faces),
+        "MAX_3MF_XML_BYTES": max(_DEFAULT_CAPS["MAX_3MF_XML_BYTES"], 160 * max_faces),
+        "MAX_MESH_BYTES": max(_DEFAULT_CAPS["MAX_MESH_BYTES"], 128 * max_faces),
+    }
+    token = _CAP_OVERRIDES.set(overrides)
+    try:
+        yield
+    finally:
+        _CAP_OVERRIDES.reset(token)
+
+
 def _get_cap(name: str) -> int:
     """Resolve a safety cap via ``printlint.geometry`` so package-level monkeypatches take effect."""
+    overrides = _CAP_OVERRIDES.get()
+    if overrides is not None and name in overrides:
+        return overrides[name]
     pkg = sys.modules.get("printlint.geometry")
     default = _DEFAULT_CAPS[name]
     if pkg is not None:
@@ -188,7 +220,7 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
                                                     tri_count += 1
                                                     if tri_count > max_mesh_faces:
                                                         raise ValueError(
-                                                            f"{path.name} exceeds {max_mesh_faces} face cap"
+                                                            f"{path.name} exceeds {max_mesh_faces} face cap (raise with --max-faces)"
                                                         )
                                                     f_idx.append(int(t.attrib["v1"]))
                                                     f_idx.append(int(t.attrib["v2"]))
@@ -284,7 +316,7 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
                     verts, faces = mesh_data
                     emitted_faces += len(faces)
                     if emitted_faces > max_mesh_faces:
-                        raise ValueError(f"{path.name} exceeds {max_mesh_faces} face cap ({emitted_faces} faces)")
+                        raise ValueError(f"{path.name} exceeds {max_mesh_faces} face cap ({emitted_faces} faces; raise with --max-faces)")
                     v_arr = verts.copy()
                     if abs(m_scale - root_scale) > 1e-12:
                         v_arr *= m_scale / root_scale
@@ -364,7 +396,7 @@ def load_mesh_objects_strict(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
             continue
         total_faces += len(mesh.faces)
         if total_faces > max_mesh_faces:
-            raise ValueError(f"{path.name} exceeds {max_mesh_faces} face cap ({total_faces} faces)")
+            raise ValueError(f"{path.name} exceeds {max_mesh_faces} face cap ({total_faces} faces; raise with --max-faces)")
         if not np.all(np.isfinite(mesh.vertices)):
             raise ValueError(f"{path.name} contains non-finite (NaN/Inf) vertices")
         mesh.merge_vertices(merge_tex=False, merge_norm=False)

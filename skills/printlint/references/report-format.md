@@ -1,6 +1,6 @@
 # printlint JSON report reference
 
-Shapes produced by printlint v0.5.2. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. Over MCP, when `tools/list` shows an `outputSchema` for a tool, its successful results also include this JSON as `structuredContent` (check, inspect, rules, profiles), and `printlint_render` returns the rendered PNG as an inline image block.
+Shapes produced by printlint v0.6.0. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. Over MCP, when `tools/list` shows an `outputSchema` for a tool, its successful results also include this JSON as `structuredContent` (check, inspect, rules, profiles), and `printlint_render` returns the rendered PNG as an inline image block (`printlint render part.stl --from-check` or MCP `from_check: true` draws each failing finding's `location` on it as a red error or yellow warning marker; `--annotate report.json` uses a saved report).
 
 ## `printlint check <target> --json`
 
@@ -42,10 +42,15 @@ Shapes produced by printlint v0.5.2. Run `printlint rules --json` for the full r
 | Rule | Keys | Use |
 |---|---|---|
 | P001 (object overlap in a 3MF) | `overlap_objects`, `overlap_mm3` | Separate or union the two named objects. |
-| P003 (bed contact / slender footprint) | `rotate_to_face_normal`, `tilt_deg`, `contact_area_mm2` | Re-orient so the face with this normal lies on the bed. |
+| P003 (bed contact / slender footprint) | `z_min_mm`, `translate_z_mm`, `bed_contact_mm2`, `min_contact_mm2`, and when found `rotate_to_face_normal`, `tilt_deg`, `contact_area_mm2`, `suggested_orientation` | Move the part by `translate_z_mm` so it sits on Z=0. For low contact, apply `suggested_orientation.transform` (same pose keys as `suggested_orientations[]`) or re-orient onto `rotate_to_face_normal`. |
 | P005 (overhang) | `worst_kind`, `worst_angle_deg`, `max_overhang_deg`, `unsupported_area_mm2`, `location` | Chamfer/fillet to at most `max_overhang_deg`, shorten the cantilever, or re-orient. |
 | P006 (thin wall) | `min_thickness_mm`, `required_mm`, `deficit_mm`, `location` | Raise thin walls to `required_mm`, starting at `location` (may be `null`). `deficit_mm` is only the gap at the thinnest point; the rule passes when the thin share of the surface (`value`) is at most `0.02`. |
+| P009 (bodies too close) | `bodies`, `gap_mm`, `min_clearance_mm`, `widen_by_mm` | Widen the gap between the two named bodies by `widen_by_mm`, or join them. |
 | A001 (assembly overlap) | `overlap_instances`, `overlap_mm3` | Add clearance between the two named instances. |
+| G010 (mixed materials) | `object_materials`, `support_only_materials`, `incompatible_pairs` | Print the part in one material family; keep a second material for support interfaces only. |
+| G011 (flush waste) | `flush_g`, `prime_tower_g`, `model_g`, `waste_ratio`, `tool_changes`, `tool_changes_per_layer` | Cut colour changes per layer (orient colour boundaries horizontally), flush into infill, or split colours into parts. |
+| G012 (bed type) | `bed_type`, `bed_temp_c`, `expected_bed_temp_c`, `unrated_materials`, `release_agent` | Change plate, apply the release agent, or fix the bed temperature. |
+| G013 (brim missing) | `reasons`, `height_mm`, `base_min_width_mm`, `base_max_length_mm`, `brim_type` | Enable a brim for the object at `location`. |
 
 ## `printlint inspect <target> --json`
 
@@ -54,13 +59,21 @@ Mesh targets (`kind: "mesh"`): top-level `profile`, `mode`, `pieces`, `est_total
 `suggested_orientations[]` (single-body parts and touching multicolor composites up to 50k triangles):
 
 ```json
-{"normal": [1.0, 0.0, 0.0], "tilt_from_current_deg": 90.0, "bed_contact_mm2": 1584.0,
- "unsupported_overhang_mm2": 842.0, "improves_current": true}
+{"normal": [0.0, 0.0, 1.0], "tilt_from_current_deg": 180.0, "bed_contact_mm2": 400.0,
+ "unsupported_overhang_mm2": 0.0, "improves_current": true,
+ "transform": [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 25.0], [0.0, 0.0, 0.0, 1.0]],
+ "rotation_matrix": [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+ "quaternion_wxyz": [0.0, 1.0, 0.0, 0.0], "euler_xyz_deg": [180.0, 0.0, 0.0], "translation_mm": [0.0, 0.0, 25.0]}
 ```
 
 `normal` is the current-model face normal to place down on the bed. Re-export in that orientation only when `improves_current` is `true`.
 
-G-code targets (`kind: "gcode"`): `gcode` includes `source`, `layer_count`, `plate_count`, `extents_mm`, `filament_g`, `print_time_s`, `support_fraction`, `min_layer_time_s`, `tool_changes`, `arc_moves`, `linear_moves`, plus slicer metadata (`printer_model`, `nozzle_diameter_mm`, `bed_temp_c`, `filaments`).
+- `transform`: row-major 4x4 matrix for the current model's coordinates. It rotates `normal` onto -Z, then translates the part so it sits on Z=0 with its XY bounding-box centre unchanged (trimesh: `mesh.apply_transform(transform)`).
+- `rotation_matrix`, `quaternion_wxyz`: the same rotation without the translation.
+- `euler_xyz_deg`: static-frame (extrinsic) rotations about X, then Y, then Z, so R = Rz·Ry·Rx (trimesh `"sxyz"`, SciPy `"xyz"`; build123d `Rotation(*euler_xyz_deg, ordering=Extrinsic.XYZ)`). Apply the rotation first, then `translation_mm`.
+- `printlint orient <file> -o out.stl` writes the re-oriented mesh for you (`--index N` picks a lower-ranked suggestion).
+
+G-code targets (`kind: "gcode"`): `gcode` includes `source`, `layer_count`, `plate_count`, `extents_mm`, `filament_g`, `print_time_s`, `support_fraction`, `min_layer_time_s`, `tool_changes`, `arc_moves`, `linear_moves`, `object_names`, `bed_type`, `flush_g`, `prime_tower_g`, `brim_present`, plus slicer metadata (`printer_model`, `nozzle_diameter_mm`, `bed_temp_c`, `filaments`). Each `filaments[]` entry from a Bambu `.gcode.3mf` includes `used_for_object` and `used_for_support`. `--plate N` (MCP `plate`) limits a multi-plate `.gcode.3mf` to plate N.
 
 ## Exit codes (CLI)
 

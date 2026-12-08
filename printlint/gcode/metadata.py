@@ -49,6 +49,8 @@ class _SlicePlateMeta:
     weight_g: float | None = None
     filaments: tuple[dict[str, Any], ...] = ()
     dropped_printer_model_id: bool = False
+    # Bambu `<object identify_id=".." name="..">`: label id -> object name for M624/label-id G-code markers
+    object_names_by_id: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -194,6 +196,17 @@ def _is_filament_used(fil: dict[str, Any]) -> bool:
     return (ug is not None and ug > 0.0) or (um is not None and um > 0.0)
 
 
+def _parse_bool_attr(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    low = raw.strip().lower()
+    if low in ("true", "1", "yes"):
+        return True
+    if low in ("false", "0", "no"):
+        return False
+    return None
+
+
 def _parse_slice_info_xml(raw_bytes: bytes) -> tuple[dict[int, _SlicePlateMeta], list[_SlicePlateMeta]]:
     by_index: dict[int, _SlicePlateMeta] = {}
     ordered: list[_SlicePlateMeta] = []
@@ -238,6 +251,16 @@ def _parse_slice_info_xml(raw_bytes: bytes) -> tuple[dict[int, _SlicePlateMeta],
                     "tray_info_idx": _clean_meta_str(f_el.attrib.get("tray_info_idx")),
                 }
             )
+            for usage_key in ("used_for_object", "used_for_support"):
+                usage = _parse_bool_attr(f_el.attrib.get(usage_key))
+                if usage is not None:
+                    fils[-1][usage_key] = usage
+        objs: list[tuple[str, str]] = []
+        for o_el in plate_el.findall("object"):
+            oid = _clean_meta_str(o_el.attrib.get("identify_id"))
+            oname = _clean_meta_str(o_el.attrib.get("name"))
+            if oid is not None and oname is not None:
+                objs.append((oid, oname))
 
         pm = _SlicePlateMeta(
             index=plate_idx,
@@ -248,6 +271,7 @@ def _parse_slice_info_xml(raw_bytes: bytes) -> tuple[dict[int, _SlicePlateMeta],
             weight_g=weight_g if (weight_g is not None and weight_g >= 0) else None,
             filaments=tuple(fils),
             dropped_printer_model_id=dropped_id,
+            object_names_by_id=tuple(objs),
         )
         ordered.append(pm)
         if plate_idx is not None:

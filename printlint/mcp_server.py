@@ -18,10 +18,13 @@ import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+from ._version import __version__
 from .check import check, inspect_target
+from .geometry import face_cap
+from .orient import orient
 from .probes import PROBES
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
-from .render import render
+from .render import markers_from_findings, render
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
@@ -29,7 +32,7 @@ PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
 MAX_RENDER_IMAGE_BYTES = 4 * 1024 * 1024  # raw PNG bytes (base64 adds ~33%)
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-SERVER_INFO = {"name": "printlint", "version": "0.5.2"}
+SERVER_INFO = {"name": "printlint", "version": __version__}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -60,6 +63,8 @@ TOOLS: list[dict[str, Any]] = [
                 "advisory": {"type": "boolean", "default": False, "description": "Shorthand for mode='advisory'"},
                 "multicolor": {"type": "boolean", "description": "Allow intentional AMS/multicolor filament changes (G006); auto-detected when omitted"},
                 "strict": {"type": "boolean", "default": False, "description": "Treat warnings as failures"},
+                "plate": {"type": "integer", "minimum": 1, "description": "Only this plate of a multi-plate .gcode.3mf (plate_N)"},
+                "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
             },
             "required": ["target"],
         },
@@ -90,6 +95,8 @@ TOOLS: list[dict[str, Any]] = [
                 "layer_height_mm": {"type": "number"},
                 "bed": {"type": "string"},
                 "profile": {"type": "string"},
+                "plate": {"type": "integer", "minimum": 1, "description": "Only this plate of a multi-plate .gcode.3mf (plate_N)"},
+                "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
             },
             "required": ["target"],
         },
@@ -117,8 +124,49 @@ TOOLS: list[dict[str, Any]] = [
                 "out": {"type": "string", "default": "preview.png", "description": "Output PNG file path"},
                 "blind": {"type": "boolean", "default": False},
                 "explode": {"type": "boolean", "default": False},
+                "from_check": {"type": "boolean", "default": False, "description": "Run check first and mark every failing finding's location"},
+                "annotate": {"type": "string", "description": "Path to a saved `check --json` report whose failing locations to mark"},
+                "printer": {"type": "string", "description": "Printer profile for from_check"},
+                "material": {"type": "string", "description": "Material profile for from_check"},
+                "profile": {"type": "string", "description": "Custom TOML profile for from_check"},
+                "advisory": {"type": "boolean", "default": False, "description": "from_check in advisory mode"},
+                "supports": {"type": "boolean", "default": False, "description": "from_check with intentional supports"},
+                "plate": {"type": "integer", "minimum": 1, "description": "Only this plate of a multi-plate .gcode.3mf (plate_N)"},
+                "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
             },
             "required": ["target"],
+        },
+    },
+    {
+        "name": "printlint_orient",
+        "description": (
+            "Rank print orientations for a mesh/STEP file and optionally write it re-oriented onto the bed. "
+            "Each suggestion carries a ready-to-apply 4x4 transform, rotation matrix, quaternion and Euler angles."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Path to .stl/.3mf/.obj (or .step/.stp with printlint[cad])"},
+                "out": {"type": "string", "description": "Write the re-oriented mesh here (.stl/.3mf/.obj/.ply); omit to only report"},
+                "index": {"type": "integer", "minimum": 0, "default": 0, "description": "Ranked suggestion to apply (0 = best)"},
+                "printer": {"type": "string"},
+                "material": {"type": "string"},
+                "profile": {"type": "string"},
+                "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
+            },
+            "required": ["target"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "Input file name"},
+                "out": {"type": ["string", "null"], "description": "Absolute path of the written mesh, or null"},
+                "index": {"type": "integer", "description": "Applied suggestion rank"},
+                "chosen": {"type": "object", "description": "Applied orientation with transform, rotation_matrix, quaternion_wxyz, euler_xyz_deg, translation_mm"},
+                "suggestions": {"type": "array", "description": "All ranked orientation suggestions"},
+            },
+            "required": ["source", "out", "index", "chosen", "suggestions"],
+            "additionalProperties": True,
         },
     },
     {
@@ -152,8 +200,22 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _opt_int(args: dict[str, Any], key: str) -> int | None:
+    val = args.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{key} must be an integer, got {val!r}")
+    return val
+
+
 def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Execute one printlint MCP tool and return a JSON-serializable payload."""
+    with face_cap(_opt_int(args, "max_faces")):
+        return _call_tool(name, args)
+
+
+def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "printlint_rules":
         return {
             "rules": describe_detailed(),
@@ -188,13 +250,45 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             },
         }
     if name == "printlint_render":
+        findings: list[Any] | None = None
+        if args.get("annotate"):
+            data = json.loads(Path(str(args["annotate"])).read_text(encoding="utf-8"))
+            raw = data.get("findings") if isinstance(data, dict) else data
+            if not isinstance(raw, list):
+                raise ValueError("annotate must point to a `check --json` report with a findings list")
+            findings = [f for f in raw if isinstance(f, dict)]
+        elif args.get("from_check"):
+            findings = check(
+                args["target"],
+                printer=args.get("printer"),
+                material=args.get("material"),
+                profile_file=args.get("profile"),
+                mode="advisory" if args.get("advisory") else None,
+                supports=bool(args.get("supports", False)),
+                plate=_opt_int(args, "plate"),
+            ).findings
         out = render(
             args["target"],
             args.get("out", "preview.png"),
             blind=bool(args.get("blind", False)),
             explode=bool(args.get("explode", False)),
+            plate=_opt_int(args, "plate"),
+            findings=findings,
         )
-        return {"path": str(Path(out).resolve())}
+        payload: dict[str, Any] = {"path": str(Path(out).resolve())}
+        if findings is not None:
+            payload["markers"] = len(markers_from_findings(findings))
+        return payload
+    if name == "printlint_orient":
+        idx = _opt_int(args, "index")
+        return orient(
+            args["target"],
+            args.get("out"),
+            index=0 if idx is None else idx,
+            printer=args.get("printer"),
+            material=args.get("material"),
+            profile_file=args.get("profile"),
+        )
     if name == "printlint_inspect":
         bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
         return inspect_target(
@@ -205,6 +299,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             layer_height_mm=args.get("layer_height_mm"),
             bed_mm=bed_tuple,
             profile_file=args.get("profile"),
+            plate=_opt_int(args, "plate"),
         )
     if name == "printlint_check":
         bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
@@ -228,6 +323,7 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             supports=bool(args.get("supports", False)),
             mode=str(req_mode) if req_mode is not None else None,
             multicolor=args.get("multicolor"),
+            plate=_opt_int(args, "plate"),
         )
         data = rep.to_dict()
         if args.get("strict"):

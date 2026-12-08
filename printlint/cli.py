@@ -1,12 +1,15 @@
-"""printlint check | inspect | render | rules | profiles"""
+"""printlint check | inspect | render | orient | rules | profiles | mcp"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from typing import Any
 
+from ._version import __version__
 from .check import check, inspect_target
+from .geometry import face_cap
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
@@ -92,12 +95,27 @@ def _cmd_profiles(as_json: bool) -> int:
     return 0
 
 
+def _add_plate_and_faces(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--plate", type=int, default=None, help="only this plate of a multi-plate .gcode.3mf (plate_N)")
+    sp.add_argument("--max-faces", type=int, default=None, help="raise the 500000 face safety cap for trusted high-poly files")
+
+
+def _load_report_findings(path: str) -> list[Any]:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    findings = data.get("findings") if isinstance(data, dict) else data
+    if not isinstance(findings, list):
+        raise ValueError(f"{path}: expected a `check --json` report with a findings list")
+    return [f for f in findings if isinstance(f, dict)]
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``printlint`` argument parser (shared by :func:`main` and drift tests)."""
     ap = argparse.ArgumentParser(
         prog="printlint",
         description="Universal executable linter for 3D-printable STLs, 3MFs, OBJs, optional STEP/STP B-reps, CAD submissions, and sliced G-code.",
     )
+    ap.add_argument("--version", action="version", version=f"printlint {__version__}")
     sp = ap.add_subparsers(dest="cmd", required=True)
 
     c = sp.add_parser("check", help="lint a mesh/STEP file, submission directory, or .gcode/.gcode.3mf")
@@ -124,6 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="shorthand for --mode advisory (decorative/supported models)",
     )
     c.add_argument("--multicolor", action="store_true", default=None, help="allow intentional AMS/multicolor filament changes (G006)")
+    _add_plate_and_faces(c)
     c.add_argument("--strict", action="store_true", help="treat warnings as failures (exit non-zero)")
     c.add_argument("--json", action="store_true", help="emit structured JSON report")
 
@@ -135,6 +154,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--layer-height", type=float, default=None)
     i.add_argument("--bed", default=None)
     i.add_argument("--profile", default=None)
+    _add_plate_and_faces(i)
     i.add_argument("--json", action="store_true")
 
     r = sp.add_parser("render", help="render an 8-view Z-buffered PNG contact sheet (or 4-view G-code toolpath)")
@@ -142,6 +162,25 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("-o", "--out", default="preview.png")
     r.add_argument("--blind", action="store_true", help="omit filenames from header for blind judging")
     r.add_argument("--explode", action="store_true", help="explode multi-part assembled views")
+    ann = r.add_mutually_exclusive_group()
+    ann.add_argument("--from-check", action="store_true", help="run check first and mark every failing finding's location")
+    ann.add_argument("--annotate", default=None, metavar="REPORT_JSON", help="mark failing locations from a saved `check --json` report")
+    r.add_argument("--printer", default=None, help="printer profile for --from-check")
+    r.add_argument("--material", default=None, help="material profile for --from-check")
+    r.add_argument("--profile", default=None, help="custom TOML profile for --from-check")
+    r.add_argument("--advisory", action="store_true", help="--from-check in advisory mode")
+    r.add_argument("--supports", action="store_true", help="--from-check with intentional supports")
+    _add_plate_and_faces(r)
+
+    o = sp.add_parser("orient", help="rank print orientations and write the mesh re-oriented onto the bed")
+    o.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad])")
+    o.add_argument("-o", "--out", default=None, help="write the re-oriented mesh here (.stl/.3mf/.obj/.ply); omit to only report")
+    o.add_argument("--index", type=int, default=0, help="which ranked suggestion to apply (0 = best)")
+    o.add_argument("--printer", default=None)
+    o.add_argument("--material", default=None)
+    o.add_argument("--profile", default=None)
+    o.add_argument("--max-faces", type=int, default=None, help="raise the 500000 face safety cap for trusted high-poly files")
+    o.add_argument("--json", action="store_true")
 
     ru = sp.add_parser("rules", help="list every enforced rule with its epistemic tier")
     ru.add_argument("--json", action="store_true")
@@ -155,6 +194,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
+    max_faces = getattr(a, "max_faces", None)
+    if max_faces is not None and max_faces <= 0:
+        print("config error: --max-faces must be a positive integer", file=sys.stderr)
+        return 2
+    with face_cap(max_faces):
+        return _main(a)
+
+
+def _main(a: argparse.Namespace) -> int:
 
     if a.cmd == "rules":
         return _cmd_rules(a.json)
@@ -168,10 +216,43 @@ def main(argv: list[str] | None = None) -> int:
         from .render import render
 
         try:
-            print(render(a.target, a.out, blind=a.blind, explode=a.explode))
+            findings: list[Any] | None = None
+            if a.annotate:
+                findings = _load_report_findings(a.annotate)
+            elif a.from_check:
+                findings = check(
+                    a.target,
+                    printer=a.printer,
+                    material=a.material,
+                    profile_file=a.profile,
+                    mode="advisory" if a.advisory else None,
+                    supports=a.supports,
+                    plate=a.plate,
+                ).findings
+            print(render(a.target, a.out, blind=a.blind, explode=a.explode, plate=a.plate, findings=findings))
         except (SpecError, ValueError, OSError) as e:
             print(f"render error: {e}", file=sys.stderr)
             return 2
+        return 0
+    if a.cmd == "orient":
+        from .orient import orient
+
+        try:
+            res = orient(a.target, a.out, index=a.index, printer=a.printer, material=a.material, profile_file=a.profile)
+        except (SpecError, ValueError, OSError) as e:
+            print(f"orient error: {e}", file=sys.stderr)
+            return 2
+        if a.json:
+            print(json.dumps(res, indent=2))
+        else:
+            ch = res["chosen"]
+            print(
+                f"{res['source']}: suggestion {res['index']} normal {ch['normal']} -> "
+                f"bed contact {ch['bed_contact_mm2']} mm^2, overhang {ch['unsupported_overhang_mm2']} mm^2, "
+                f"euler_xyz_deg {ch['euler_xyz_deg']}, translation_mm {ch['translation_mm']}"
+            )
+            if res["out"]:
+                print(res["out"])
         return 0
 
     bed_tuple = None
@@ -192,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
                 layer_height_mm=a.layer_height,
                 bed_mm=bed_tuple,
                 profile_file=a.profile,
+                plate=a.plate,
             )
         except (SpecError, ValueError, OSError) as e:
             print(f"inspect error: {e}", file=sys.stderr)
@@ -245,6 +327,7 @@ def main(argv: list[str] | None = None) -> int:
             supports=a.supports,
             mode=eff_mode,
             multicolor=a.multicolor,
+            plate=a.plate,
         )
     except (SpecError, ValueError, OSError) as e:
         print(f"config error: {e}", file=sys.stderr)

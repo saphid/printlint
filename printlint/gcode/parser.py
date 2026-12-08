@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import math
 import re
 import sys
 import zipfile
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,31 @@ _NUM_RE = re.compile(r"([XYZEIJRFSP])([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNOREC
 # Slicer layer markers: Prusa/Orca `;Z:0.4` + `;HEIGHT:0.2`, Bambu Studio `; Z_HEIGHT: 0.4` + `; LAYER_HEIGHT: 0.2`.
 _LAYER_Z_MARKER_RE = re.compile(r"^;\s*(?:Z|Z_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
 _LAYER_H_MARKER_RE = re.compile(r"^;\s*(?:HEIGHT|LAYER_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
+# Bambu/Orca per-object label ids ("; start printing object, unique label id: 16") and CONFIG_BLOCK settings
+_LABEL_ID_RE = re.compile(r"^;\s*start printing object, unique label id:\s*(\d+)", re.IGNORECASE)
+_CONFIG_KV_RE = re.compile(r"^;\s*([a-z_][a-z0-9_]*)\s*=\s*(.*?)\s*$")
+SLICER_CONFIG_KEYS = frozenset(
+    {
+        "curr_bed_type",
+        "brim_type",
+        "brim_width",
+        "cool_plate_temp",
+        "eng_plate_temp",
+        "hot_plate_temp",
+        "textured_plate_temp",
+        "supertack_plate_temp",
+        "cool_plate_temp_initial_layer",
+        "eng_plate_temp_initial_layer",
+        "hot_plate_temp_initial_layer",
+        "textured_plate_temp_initial_layer",
+        "supertack_plate_temp_initial_layer",
+        "filament_density",
+        "filament_diameter",
+        "filament_type",
+        "enable_prime_tower",
+        "first_layer_bed_temperature",
+    }
+)
 # Z slack above a marker layer (and below its bottom) that still counts as inside that layer.
 _LAYER_BAND_TOL_MM = 0.025
 
@@ -125,6 +152,28 @@ class GcodeAnalysis:
     plate_label: str | None = None
     plate_count: int = 1
     plates: tuple[GcodeAnalysis, ...] = ()
+    # Whitelisted slicer CONFIG_BLOCK settings (raw strings; per-filament values stay comma-separated)
+    slicer_config: dict[str, str] = field(default_factory=dict)
+    flush_mm: float = 0.0  # filament fed through AMS tool-change flushes (FLUSH_START..FLUSH_END) after layer 1 starts
+    prime_tower_mm: float = 0.0  # filament fed into the prime/wipe tower
+    brim_segments: tuple[tuple[float, float, float, float], ...] = ()  # first-layer brim moves (x0, y0, x1, y1)
+
+    def _filament_g_per_mm(self) -> float:
+        dens = _first_cfg_float(self.slicer_config.get("filament_density")) or 1.24
+        dia = _first_cfg_float(self.slicer_config.get("filament_diameter")) or 1.75
+        return math.pi * (0.5 * dia) ** 2 * dens / 1000.0
+
+    @property
+    def flush_g(self) -> float:
+        return round(self.flush_mm * self._filament_g_per_mm(), 2)
+
+    @property
+    def prime_tower_g(self) -> float:
+        return round(self.prime_tower_mm * self._filament_g_per_mm(), 2)
+
+    @property
+    def brim_present(self) -> bool:
+        return bool(self.brim_segments)
 
     @property
     def multi_object(self) -> bool:
@@ -165,6 +214,10 @@ class GcodeAnalysis:
             "printer_model": self.printer_model,
             "printer_model_id": self.printer_model_id,
             "nozzle_diameter_mm": self.nozzle_diameter_mm,
+            "bed_type": self.bed_type,
+            "flush_g": self.flush_g,
+            "prime_tower_g": self.prime_tower_g,
+            "brim_present": self.brim_present,
             "filaments": [dict(f) for f in self.filaments],
         }
 
@@ -191,10 +244,33 @@ class GcodeAnalysis:
             "printer_model_id": self.printer_model_id,
             "nozzle_diameter_mm": self.nozzle_diameter_mm,
             "bed_type": self.bed_type,
+            "flush_g": self.flush_g,
+            "prime_tower_g": self.prime_tower_g,
+            "brim_present": self.brim_present,
             "filaments": [dict(f) for f in self.filaments],
             "plate_count": len(plate_objs),
             "plates": [pl._plate_metrics() for pl in plate_objs],
         }
+
+
+def _first_cfg_float(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    for part in re.split(r"[,;\s]+", raw.strip().strip('"')):
+        if (v := _try_float(part)) is not None and v > 0:
+            return v
+    return None
+
+
+def _decode_m624_mask(payload: str) -> int | None:
+    """Bambu M624 payloads are base64 little-endian object bitmasks (e.g. ``BAAAAAAAAAA=`` -> 4)."""
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw or len(raw) > 16:
+        return None
+    return int.from_bytes(raw, "little")
 
 
 def _read_zip_member_limited(
@@ -436,6 +512,15 @@ def _parse_gcode_text(
     marker_z: float | None = None
     marker_h: float | None = None
     prev_marker_z: float | None = None
+    layer_seen = False
+    label_ids: list[str] = []
+    label_ids_seen: set[str] = set()
+    slicer_cfg: dict[str, str] = {}
+    in_flush = False
+    flush_e = 0.0
+    prime_e = 0.0
+    feature_label_low = ""
+    brim_segs: list[tuple[float, float, float, float]] = []
 
     def _in_marker_layer(zv: float) -> bool:
         if marker_z is None:
@@ -512,7 +597,19 @@ def _parse_gcode_text(
                         header_filament_types = list(_parse_str_list(m_ft.group(1)))
                 if not spiral_vase and _SPIRAL_VASE_RE.match(line):
                     spiral_vase = True
+                if "=" in line:
+                    m_kv = _CONFIG_KV_RE.match(line)
+                    if m_kv and m_kv.group(1) in SLICER_CONFIG_KEYS and m_kv.group(1) not in slicer_cfg:
+                        slicer_cfg[m_kv.group(1)] = m_kv.group(2)
             if "printing" in line.lower():
+                m_lid = _LABEL_ID_RE.match(line)
+                if m_lid:
+                    if m_lid.group(1) not in label_ids_seen:
+                        label_ids_seen.add(m_lid.group(1))
+                        label_ids.append(m_lid.group(1))
+                    in_start_block = False
+                    saw_model_marker = True
+                    continue
                 m_obj = _PRINTING_OBJ_RE.match(line)
                 if m_obj:
                     obj_label = m_obj.group(1).strip()
@@ -523,11 +620,18 @@ def _parse_gcode_text(
                     saw_model_marker = True
                     continue
             up = line.upper()
+            if "FLUSH_START" in up:
+                in_flush = True
+                continue
+            if "FLUSH_END" in up:
+                in_flush = False
+                continue
             if up.startswith(";TYPE:") or up.startswith("; FEATURE:") or up.startswith(";FEATURE:"):
                 label = line.split(":", 1)[1].strip()
                 feature = _classify_feature(label)
                 role = _classify_role(label)
                 low_lbl = label.lower()
+                feature_label_low = low_lbl
                 if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
                     in_start_block = False
                     saw_model_marker = True
@@ -540,6 +644,7 @@ def _parse_gcode_text(
                 or up.startswith(";CHANGE_LAYER")
             ):
                 # The Z marker follows; until then fall back to raw extrusion Z.
+                in_flush = False  # a flush never spans a layer change; guards against an unclosed FLUSH_START
                 if marker_z is not None:
                     prev_marker_z = marker_z
                 marker_z = None
@@ -550,6 +655,7 @@ def _parse_gcode_text(
                 if marker_z is not None:
                     prev_marker_z = marker_z
                 marker_z = float(m_lz.group(1))
+                layer_seen = True
                 marker_h = None
                 in_start_block = False
                 saw_model_marker = True
@@ -685,6 +791,16 @@ def _parse_gcode_text(
             if de > 1e-6:
                 extruding = True
                 total_e += de
+                if in_flush:
+                    if layer_seen:
+                        flush_e += de
+                elif "prime tower" in feature_label_low or "wipe tower" in feature_label_low:
+                    prime_e += de
+
+        if in_flush:
+            # AMS flush/purge moves go to the purge chute; they are not part of any printed layer.
+            x, y, z = nx, ny, nz
+            continue
 
         if extruding:
             dz = nz - z
@@ -732,6 +848,14 @@ def _parse_gcode_text(
                     layer_zs.append(rz)
 
                 seg_in_model = (not in_start_block) and saw_model_marker
+                if (
+                    "brim" in feature_label_low
+                    and "prime" not in feature_label_low
+                    and "tower" not in feature_label_low
+                    and nz <= 0.65
+                    and len(brim_segs) < 20_000
+                ):
+                    brim_segs.extend(segs)
                 for sx0, sy0, sx1, sy1 in segs:
                     seg_len = math.hypot(sx1 - sx0, sy1 - sy0)
                     if seg_len < 1e-5:
@@ -803,7 +927,7 @@ def _parse_gcode_text(
         or header_nozzle_mm
         or (project_meta.nozzle_diameter_mm if project_meta else None)
     )
-    eff_bed_type = project_meta.curr_bed_type if project_meta else None
+    eff_bed_type = (project_meta.curr_bed_type if project_meta else None) or _clean_meta_str(slicer_cfg.get("curr_bed_type"))
 
     filaments: list[dict[str, Any]] = []
     used_filament_count = 0
@@ -862,7 +986,21 @@ def _parse_gcode_text(
         min_x = min_y = min_z = max_x = max_y = max_z = 0.0
 
     actual_changes = tool_changes
-    object_names = tuple(named_objects if named_objects else m624_objects)
+    id_to_name = dict(plate_meta.object_names_by_id) if plate_meta is not None else {}
+    if named_objects:
+        object_names = tuple(named_objects)
+    elif label_ids:
+        object_names = tuple(id_to_name.get(lid, f"label_id {lid}") for lid in label_ids)
+    elif id_to_name:
+        object_names = tuple(id_to_name.values())
+    else:
+        # Raw M624 payloads are bitmasks; keep single-object masks only (multi-bit masks select every object on a layer).
+        bits: list[int] = []
+        for payload in m624_objects:
+            mask = _decode_m624_mask(payload)
+            if mask and mask & (mask - 1) == 0 and mask.bit_length() - 1 not in bits:
+                bits.append(mask.bit_length() - 1)
+        object_names = tuple(f"object_{b}" for b in bits)
 
     return GcodeAnalysis(
         source=source,
@@ -885,6 +1023,10 @@ def _parse_gcode_text(
         linear_moves=linear_moves,
         segments=segments,
         object_names=object_names,
+        slicer_config=dict(slicer_cfg),
+        flush_mm=round(flush_e, 2),
+        prime_tower_mm=round(prime_e, 2),
+        brim_segments=tuple(brim_segs),
         has_model_markers=saw_model_marker,
         spiral_vase=spiral_vase,
         non_planar_moves=non_planar_moves,
@@ -906,8 +1048,53 @@ def _parse_gcode_text(
     )
 
 
-def parse_gcode_plates(path: str | Path, *, max_segments: int = 1_000_000) -> list[GcodeAnalysis]:
-    """Parse every plate in a .gcode.3mf archive (sorted numerically) or a single plain .gcode file."""
+def _gcode_members(names: list[str]) -> list[str]:
+    return sorted(
+        (
+            n
+            for n in names
+            if n.lower().endswith(".gcode") and "__macosx/" not in n.lower() and not Path(n).name.startswith("._")
+        ),
+        key=_plate_sort_key,
+    )
+
+
+def _member_plate_numbers(members: list[str]) -> list[int]:
+    """Plate number per member: the `plate_N` index from its name, else its 1-based position."""
+    return [idx if (idx := _plate_index_from_name(m)) is not None else pos for pos, m in enumerate(members, start=1)]
+
+
+def gcode_plate_numbers(path: str | Path) -> list[int]:
+    """List the plate numbers in a .gcode.3mf archive (``[1]`` for a plain .gcode file)."""
+    p = Path(path)
+    if not p.name.lower().endswith(".gcode.3mf"):
+        return [1]
+    try:
+        with zipfile.ZipFile(p, "r") as zf:
+            return _member_plate_numbers(_gcode_members(zf.namelist()))
+    except zipfile.BadZipFile as e:
+        raise ValueError(f"{p.name}: invalid .gcode.3mf archive: {e}") from e
+
+
+def validate_plate(path: str | Path, plate: int | None) -> None:
+    """Raise ValueError when `plate` is not a plate in the G-code target (no-op for ``None``)."""
+    if plate is None:
+        return
+    if isinstance(plate, bool) or not isinstance(plate, int) or plate < 1:
+        raise ValueError(f"plate must be a positive integer, got {plate!r}")
+    available = gcode_plate_numbers(path)
+    if plate not in available:
+        raise ValueError(f"{Path(path).name}: no plate {plate} (plates: {', '.join(map(str, available)) or 'none'})")
+
+
+def parse_gcode_plates(
+    path: str | Path, *, max_segments: int = 1_000_000, plate: int | None = None
+) -> list[GcodeAnalysis]:
+    """Parse every plate in a .gcode.3mf archive (sorted numerically) or a single plain .gcode file.
+
+    ``plate`` keeps only that plate number (``plate_N`` in the archive member name).
+    """
+    validate_plate(path, plate)
     max_total_bytes = _resolve_cap("MAX_GCODE_TOTAL_BYTES", MAX_GCODE_TOTAL_BYTES, _DEFAULT_MAX_GCODE_TOTAL_BYTES)
     max_meta_bytes = _resolve_cap("MAX_GCODE_META_BYTES", MAX_GCODE_META_BYTES, _DEFAULT_MAX_GCODE_META_BYTES)
     p = Path(path)
@@ -921,18 +1108,12 @@ def parse_gcode_plates(path: str | Path, *, max_segments: int = 1_000_000) -> li
     try:
         with zipfile.ZipFile(p, "r") as zf:
             names = zf.namelist()
-            gcode_members = sorted(
-                (
-                    n
-                    for n in names
-                    if n.lower().endswith(".gcode")
-                    and "__macosx/" not in n.lower()
-                    and not Path(n).name.startswith("._")
-                ),
-                key=_plate_sort_key,
-            )
+            gcode_members = _gcode_members(names)
             if not gcode_members:
                 raise ValueError(f"{p.name}: no .gcode entry inside .gcode.3mf archive")
+            all_members = gcode_members
+            if plate is not None:
+                gcode_members = [m for m, n in zip(all_members, _member_plate_numbers(all_members), strict=True) if n == plate]
 
             declared_total = sum(zf.getinfo(m).file_size for m in gcode_members)
             if declared_total > max_total_bytes:
@@ -961,7 +1142,8 @@ def parse_gcode_plates(path: str | Path, *, max_segments: int = 1_000_000) -> li
 
             gcode_budget = max_total_bytes
             plates: list[GcodeAnalysis] = []
-            for pos, member in enumerate(gcode_members):
+            for member in gcode_members:
+                pos = all_members.index(member)
                 plate_label = Path(member).stem
                 p_idx = _plate_index_from_name(member)
                 p_meta: _SlicePlateMeta | None = None
@@ -992,10 +1174,13 @@ def parse_gcode_plates(path: str | Path, *, max_segments: int = 1_000_000) -> li
         raise ValueError(f"{p.name}: invalid .gcode.3mf archive: {e}") from e
 
 
-def parse_gcode(path: str | Path, *, max_segments: int = 1_000_000) -> GcodeAnalysis:
-    """Parse .gcode or .gcode.3mf (including multi-plate archives) with full G0/G1/G2/G3 arc support."""
+def parse_gcode(path: str | Path, *, max_segments: int = 1_000_000, plate: int | None = None) -> GcodeAnalysis:
+    """Parse .gcode or .gcode.3mf (including multi-plate archives) with full G0/G1/G2/G3 arc support.
+
+    ``plate`` analyses only that plate of a multi-plate .gcode.3mf.
+    """
     p = Path(path)
-    plates = parse_gcode_plates(p, max_segments=max_segments)
+    plates = parse_gcode_plates(p, max_segments=max_segments, plate=plate)
     if len(plates) == 1:
         return plates[0]
 
@@ -1080,4 +1265,8 @@ def parse_gcode(path: str | Path, *, max_segments: int = 1_000_000) -> GcodeAnal
         plate_label=None,
         plate_count=len(plates),
         plates=tuple(plates),
+        slicer_config=next((dict(pl.slicer_config) for pl in plates if pl.slicer_config), {}),
+        flush_mm=round(sum(pl.flush_mm for pl in plates), 2),
+        prime_tower_mm=round(sum(pl.prime_tower_mm for pl in plates), 2),
+        brim_segments=tuple(seg for pl in plates for seg in pl.brim_segments),
     )

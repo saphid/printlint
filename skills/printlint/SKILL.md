@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs Python 3.11+ and the printlint CLI (pip). STEP needs printlint[cad]. MCP server optional.
 metadata:
   author: SAPHID (saphid)
-  version: "0.5.2"
+  version: "0.6.0"
   hermes:
     category: 3d-printing
     tags: [3d-printing, cad, stl, 3mf, step, gcode, mcp, linting]
@@ -27,11 +27,11 @@ printlint is an executable linter for 3D-printable meshes (`.stl`, `.3mf`, `.obj
 Install the CLI pinned to a release (STEP support is the optional `cad` extra):
 
 ```sh
-pip install "git+https://github.com/saphid/printlint@v0.5.2"
-pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.5.2"  # adds .step/.stp
+pip install "git+https://github.com/saphid/printlint@v0.6.0"
+pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.6.0"  # adds .step/.stp
 ```
 
-Optional MCP server (same checks as tools instead of shell calls): run `printlint mcp` as a stdio server named `printlint`. It exposes `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_rules` and `printlint_profiles`. Hermes registers them as `mcp_printlint_printlint_check` and so on. Setup snippets for Hermes, Claude Code and Codex are in the printlint README, section "Agent Skill and MCP Setup".
+Optional MCP server (same checks as tools instead of shell calls): run `printlint mcp` as a stdio server named `printlint`. It exposes `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_orient`, `printlint_rules` and `printlint_profiles`. Hermes registers them as `mcp_printlint_printlint_check` and so on. Setup snippets for Hermes, Claude Code and Codex are in the printlint README, section "Agent Skill and MCP Setup".
 
 ## How to Run
 
@@ -41,7 +41,7 @@ Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` 
 printlint check part.stl --json
 ```
 
-If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Successful `printlint_check`, `printlint_inspect`, `printlint_rules` and `printlint_profiles` results also include the same JSON as `structuredContent`; `printlint_render` returns the PNG as an inline image block (no `structuredContent`). Pass absolute paths for `target`, `brief`, `profile` and `out`; relative paths resolve against the MCP server's working directory, not yours.
+If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`, `plate`, `max_faces`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Successful `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules` and `printlint_profiles` results also include the same JSON as `structuredContent`; `printlint_render` returns the PNG as an inline image block (no `structuredContent`). Pass absolute paths for `target`, `brief`, `profile` and `out`; relative paths resolve against the MCP server's working directory, not yours.
 
 ## Quick Reference
 
@@ -55,8 +55,12 @@ If the `printlint` MCP tools are available, prefer them: `printlint_check` takes
 | Warnings fail too | `printlint check part.stl --strict --json` |
 | STEP B-rep (needs `[cad]`) | `printlint check bracket.step --json` |
 | Sliced G-code readback | `printlint check plate.gcode.3mf --printer p2s --material pla_silk --json` |
+| One plate of a multi-plate job | `printlint check job.gcode.3mf --plate 2 --printer p2s --json` |
+| Trusted high-poly file over 500k faces | `printlint check cup.3mf --max-faces 1500000 --json` |
 | Geometry metrics + orientation ideas | `printlint inspect part.stl --json` |
+| Write the best print orientation | `printlint orient part.stl -o part_oriented.stl --json` |
 | Visual check (8-view PNG) | `printlint render ./my_part -o preview.png --explode` |
+| Failing spots marked on the PNG | `printlint render part.stl --from-check -o issues.png` |
 | Rule catalog / profiles | `printlint rules --json` · `printlint profiles --json` |
 
 Built-in printers: `p2s`, `p1s` (default), `x1c`, `a1`, `a1mini`, `mk4`, `ender3`, `voron24_350`, `generic`. Run `printlint profiles` for materials (default `pla`).
@@ -70,21 +74,21 @@ Built-in printers: `p2s`, `p1s` (default), `x1c`, `a1`, `a1mini`, `mk4`, `ender3
    - `tier` says how the rule knows: `1` = `T1:math` (geometric fact, fix it), `2` = `T2:slice` (layer/slicer evidence, fix it or justify supports), `3` = `T3:empirical` (printer/material advice, usually a warning).
    - `hint`, when present, gives exact numbers to change. For example `required_mm` (P006: raise thin walls to this thickness, starting at `location` when it is not `null`; `deficit_mm` is the gap at the thinnest point, and P006 passes once at most 2% of the surface is thin), `rotate_to_face_normal` (P003: put this face on the bed), `worst_angle_deg` vs `max_overhang_deg` (P005), `overlap_mm3` (A001, P001 object overlap).
    - Field-by-field details: [references/report-format.md](references/report-format.md).
-4. For overhang or bed-contact failures, run `printlint inspect <target> --json` and check `parts[].suggested_orientations`. A candidate with `improves_current: true` names a face `normal` to put down on the bed.
+4. For overhang or bed-contact failures, run `printlint inspect <target> --json` and check `parts[].suggested_orientations`. A candidate with `improves_current: true` names a face `normal` to put down on the bed and carries a ready-to-apply `transform` (4x4), `quaternion_wxyz` and `euler_xyz_deg`. Apply that pose in your CAD source, or run `printlint orient <target> -o oriented.stl` for a re-oriented mesh.
 5. Change the CAD source (parameters, wall thickness, fillets/chamfers, orientation), re-export, and re-run `check`. Repeat until the exit code is `0` (MCP: `passed: true`). Do not mute rules with `--advisory` or `--supports` unless the user really intends a supported or decorative print. If passing would need a design change the user may not want (a different shape, orientation or a split part), stop and ask, including whether supports are acceptable, before you use `--supports`.
-6. For assemblies and internal features, render `printlint render <target> -o preview.png` and look at the image before you hand off.
-7. After slicing, run `check` on the `.gcode` / `.gcode.3mf` with the same `--printer` and `--material` (G001–G009 readback rules). Add `--multicolor` for intentional AMS/filament changes.
+6. For assemblies and internal features, render `printlint render <target> -o preview.png` and look at the image before you hand off. Add `--from-check` to mark every failing finding's `location` on the image.
+7. After slicing, run `check` on the `.gcode` / `.gcode.3mf` with the same `--printer` and `--material` (G001–G013 readback rules, including AMS material mixes, flush waste, bed plate type and missing brims). Add `--multicolor` for intentional AMS/filament changes, and `--plate N` to check one plate.
 
-For full CAD submissions (`submission.json`, parametric source, `--rebuild`), follow the [CAD agent prompt template](https://github.com/saphid/printlint/blob/v0.5.2/docs/cad-agent-prompt.md). For a SolidCraft MCP + printlint MCP edit loop, see the [README section](https://github.com/saphid/printlint/blob/v0.5.2/README.md#solidcraft-mcp--printlint-mcp).
+For full CAD submissions (`submission.json`, parametric source, `--rebuild`), follow the [CAD agent prompt template](https://github.com/saphid/printlint/blob/v0.6.0/docs/cad-agent-prompt.md). For a SolidCraft MCP + printlint MCP edit loop, see the [README section](https://github.com/saphid/printlint/blob/v0.6.0/README.md#solidcraft-mcp--printlint-mcp).
 
 ## Pitfalls
 
 - **Exit code vs JSON with `--strict`:** the CLI's JSON `passed` ignores `--strict`; the exit code honours it. The MCP `printlint_check` sets `passed` to the strict result when `strict` is true.
 - **STEP without `[cad]`:** the check fails `M001` with "STEP/STP support requires optional 'cad' dependencies". Install the extra; do not convert by hand.
 - **Directories:** a directory target uses its `submission.json`, else it auto-discovers mesh files. With `--brief`, `submission.json` is required. STEP files are never auto-discovered: pass them directly or declare them in `submission.json`.
-- **Print-in-place and multi-body parts:** `P004` expects one body per file, so a single STL of a print-in-place hinge fails with "2 bodies". Do not fuse the parts to pass: declare the body count in `submission.json` (for example `{"parts": [{"file": "hinge.stl", "bodies": 2}]}`) and check the directory instead.
+- **Print-in-place and multi-body parts:** `P004` expects one body per file, so a single STL of a print-in-place hinge fails with "2 bodies". Do not fuse the parts to pass: declare the body count in `submission.json` (for example `{"parts": [{"file": "hinge.stl", "bodies": 2}]}`) and check the directory instead. `P009` then checks that separate bodies keep the material's `min_clearance_mm` gap so they do not fuse.
 - **Wrong printer:** the default profile is `p1s` + `pla`. Bed fit (`P002`), overhang limits and G-code drift rules depend on `--printer`, `--material` and `--nozzle`, so set them.
-- **Slow or large meshes:** inputs are capped (about 50 MiB, 500k faces). Decimate huge scans before you check them.
+- **Slow or large meshes:** inputs are capped (about 50 MiB, 500k faces). For a trusted high-poly file, raise the cap with `--max-faces` (MCP `max_faces`); otherwise decimate huge scans before you check them.
 - **Do not edit the mesh to pass:** fix the parametric source and re-export, or `--rebuild` (M002) will fail.
 
 ## Verification

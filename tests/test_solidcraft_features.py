@@ -304,6 +304,11 @@ def test_inspect_target_includes_suggested_orientations(tmp_path):
         "bed_contact_mm2",
         "unsupported_overhang_mm2",
         "improves_current",
+        "transform",
+        "rotation_matrix",
+        "quaternion_wxyz",
+        "euler_xyz_deg",
+        "translation_mm",
     }
     assert first["improves_current"] is True
     assert first["unsupported_overhang_mm2"] == 0.0

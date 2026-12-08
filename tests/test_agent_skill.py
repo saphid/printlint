@@ -190,13 +190,14 @@ def test_report_reference_keys_match_real_output():
         for key in orient:
             assert f'"{key}"' in text, f"orientation key {key} undocumented"
 
-    # Every hint key in the per-rule table must be a literal emitted by the rules module.
-    rules_src = (ROOT / "printlint" / "rules.py").read_text(encoding="utf-8")
+    # Every hint key in the per-rule table must be a literal emitted by the rules or G-code rule modules.
+    rule_files = [ROOT / "printlint" / "rules.py", *sorted((ROOT / "printlint" / "gcode").glob("*.py"))]
+    rules_src = "\n".join(f.read_text(encoding="utf-8") for f in rule_files)
     table = text.split("### `hint` keys by rule", 1)[1].split("## ", 1)[0]
     for line in table.splitlines():
         if line.startswith("| ") and not line.startswith(("| Rule", "|---")):
             for key in re.findall(r"`([a-z0-9_]+)`", line.split("|")[2]):
-                assert f'"{key}"' in rules_src, f"hint key {key} is not emitted by printlint/rules.py"
+                assert f'"{key}"' in rules_src, f"hint key {key} is not emitted by printlint/rules.py or printlint/gcode/"
 
 
 def test_skill_tier_labels_match_code():

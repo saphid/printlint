@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 import trimesh
+from scipy.spatial import cKDTree
 
 from .geometry import (
     aabb_distance,
@@ -32,6 +33,8 @@ from .geometry import (
     load_mesh_strict,
     min_footprint_rect,
     min_surface_distance,
+    suggest_print_orientations,
+    surface_points,
     trimesh_to_manifold,
     union_meshes,
 )
@@ -42,6 +45,7 @@ BED_TOL_MM = 0.05
 FIRST_LAYERS_MM = 1.0  # legacy constant retained for backwards compatibility
 BRIDGE_MM = 5.0
 OVERHANG_DEG = 46.0
+_ORIENT_FACE_CAP = 50_000  # orientation search re-runs overhang analysis per candidate; skip on dense meshes
 
 TIER_LABELS = {1: "T1:math", 2: "T2:slice", 3: "T3:empirical"}
 
@@ -417,13 +421,41 @@ def seated(ctx: Context) -> Iterator[Finding]:
             msg = f"z_min={zmin:.3f} mm, bed contact {contact:.0f} mm^2"
             p003_hint: dict[str, Any] | None = None
             if not ok:
+                p003_hint = {
+                    "z_min_mm": round(zmin, 3),
+                    "translate_z_mm": round(-zmin, 3) + 0.0,
+                    "bed_contact_mm2": round(contact, 1),
+                    "min_contact_mm2": round(min_req, 1),
+                }
                 tilted = find_tilted_base_face(m, contact)
                 if tilted is not None:
                     msg += (
                         f"; nearby planar face tilted {tilted.tilt_deg:.1f}° off Z=0 "
                         f"({tilted.area_mm2:.1f} mm²) — rotating onto that face improves bed contact"
                     )
-                    p003_hint = _tilted_hint(tilted)
+                    p003_hint.update(_tilted_hint(tilted))
+                if contact < min_req and len(m.faces) <= _ORIENT_FACE_CAP:
+                    best = next(
+                        (
+                            o
+                            for o in suggest_print_orientations(
+                                m,
+                                overhang_deg=ctx.profile.max_overhang_deg,
+                                first_layers_mm=ctx.profile.first_layers_mm,
+                                max_bridge_mm=ctx.profile.max_bridge_mm,
+                            )
+                            if o.bed_contact_mm2 >= min_req and o.tilt_from_current_deg > 0.0
+                        ),
+                        None,
+                    )
+                    if best is not None:
+                        msg += f"; re-orienting onto normal {list(best.normal)} gives {best.bed_contact_mm2:.0f} mm^2 contact"
+                        p003_hint["suggested_orientation"] = {
+                            "normal": list(best.normal),
+                            "bed_contact_mm2": best.bed_contact_mm2,
+                            "unsupported_overhang_mm2": best.unsupported_overhang_mm2,
+                            **best.pose_dict(),
+                        }
             yield Finding(
                 "P003",
                 ok,
@@ -736,6 +768,86 @@ def slender_features(ctx: Context) -> Iterator[Finding]:
 
 
 # --- Right-sizing ----------------------------------------------------------
+
+
+_MAX_CLEARANCE_BODIES = 64
+_MAX_CLEARANCE_PAIRS = 200
+_TOUCH_GAP_MM = 0.01  # at or below this, bodies are joined/overlapping on purpose (A001/P004 cover those)
+
+
+def _clearance_bodies(ctx: Context, f: str, m: trimesh.Trimesh) -> list[tuple[str, trimesh.Trimesh]]:
+    """Separate printed bodies in one file: every connected shell of every scene object."""
+    objs = ctx.scene_objects.get(f) or [(f, m)]
+    out: list[tuple[str, trimesh.Trimesh]] = []
+    for name, om in objs:
+        shells = om.split(only_watertight=False) if len(om.faces) else []
+        label = name if len(objs) > 1 else f
+        if len(shells) <= 1:
+            out.append((label, om))
+        else:
+            out.extend((f"{label}#{k + 1}", b) for k, b in enumerate(shells))
+        if len(out) > _MAX_CLEARANCE_BODIES:
+            break
+    return out
+
+
+@rule("P009", tier=1, severity="error", scope="universal")
+def body_clearance(ctx: Context) -> Iterator[Finding]:
+    """Separate bodies (print-in-place shells, multi-object 3MF/STEP solids) keep >= min_clearance_mm or they fuse."""
+    lim = ctx.profile.min_clearance_mm
+    sev = "warning" if ctx.brief.mode == "advisory" else "error"
+    for f, m in ctx.meshes.items():
+        bodies = _clearance_bodies(ctx, f, m)
+        # Exact gaps need closed solids; open or non-manifold shells (already P001 failures) would only give
+        # sampled distances, which read touching faces as hairline gaps.
+        if len(bodies) < 2 or len(bodies) > _MAX_CLEARANCE_BODIES or not all(b.is_watertight for _, b in bodies):
+            continue
+        near: list[tuple[float, str, str, trimesh.Trimesh, trimesh.Trimesh]] = []
+        checked = 0
+        min_gap: float | None = None
+        for i in range(len(bodies)):
+            for j in range(i + 1, len(bodies)):
+                (ni, bi), (nj, bj) = bodies[i], bodies[j]
+                if aabb_distance(bi, bj) >= lim:
+                    continue
+                if checked >= _MAX_CLEARANCE_PAIRS:
+                    break
+                checked += 1
+                gap = min_surface_distance(bi, bj, n_points=800, search_limit_mm=lim + 1.0)
+                if gap <= _TOUCH_GAP_MM:
+                    continue
+                min_gap = gap if min_gap is None else min(min_gap, gap)
+                if gap < lim:
+                    near.append((gap, ni, nj, bi, bj))
+        if not near:
+            gap_note = f", closest gap {min_gap:.2f} mm" if min_gap is not None else ""
+            yield Finding("P009", True, f"{len(bodies)} separate bodies{gap_note}", f, min_gap, lim, severity=sev, tier=1)
+            continue
+        near.sort(key=lambda item: item[0])
+        for gap, ni, nj, bi, bj in near[:5]:
+            pi = surface_points(bi, 600)
+            pj = surface_points(bj, 600)
+            d, idx = cKDTree(pj).query(pi, k=1)
+            k = int(np.argmin(d))
+            mid = 0.5 * (pi[k] + pj[int(idx[k])])
+            yield Finding(
+                "P009",
+                False,
+                f"{ni} and {nj} are {gap:.2f} mm apart (< {lim:.2f} mm min clearance) — they will fuse; "
+                f"widen the gap by {lim - gap:.2f} mm or join them",
+                f,
+                round(gap, 3),
+                lim,
+                severity=sev,
+                tier=1,
+                location=(round(float(mid[0]), 1), round(float(mid[1]), 1), round(float(mid[2]), 1)),
+                hint={
+                    "bodies": [ni, nj],
+                    "gap_mm": round(gap, 3),
+                    "min_clearance_mm": lim,
+                    "widen_by_mm": round(lim - gap, 3),
+                },
+            )
 
 
 @rule("S001", tier=1, severity="error", scope="brief")
@@ -1081,6 +1193,34 @@ _GCODE_RULES: tuple[RuleMeta, ...] = (
         severity="warning",
         scope="gcode",
         doc="Side/auxiliary part-cooling fan proximity advisory when model extrusions enter the printer's aux-fan band.",
+    ),
+    RuleMeta(
+        "G010",
+        tier=3,
+        severity="warning",
+        scope="gcode",
+        doc="Incompatible material families (e.g. PLA + PETG/ABS) both print model regions on one plate; support-only use is exempt.",
+    ),
+    RuleMeta(
+        "G011",
+        tier=3,
+        severity="warning",
+        scope="gcode",
+        doc="AMS flush + prime-tower waste outweighs the printed model (suggests fewer colour changes per layer or a split).",
+    ),
+    RuleMeta(
+        "G012",
+        tier=3,
+        severity="warning",
+        scope="gcode",
+        doc="Bed plate type vs filament: release agent needed (PETG/TPU on smooth plates), plate not rated, or bed temp mismatch.",
+    ),
+    RuleMeta(
+        "G013",
+        tier=3,
+        severity="warning",
+        scope="gcode",
+        doc="Brim missing where the first-layer footprint (slender base), warp-prone material or aux fan says one is needed.",
     ),
 )
 

@@ -122,8 +122,10 @@ from .parser import (
     MAX_GCODE_TOTAL_BYTES,
     GcodeAnalysis,
     ToolpathSegment,
+    gcode_plate_numbers,
     parse_gcode,
     parse_gcode_plates,
+    validate_plate,
 )
 from .parser import (
     _classify_feature as _classify_feature,
@@ -154,6 +156,8 @@ __all__ = [
     "MAX_GCODE_TOTAL_BYTES",
     "ToolpathSegment",
     "check_gcode",
+    "gcode_plate_numbers",
     "parse_gcode",
     "parse_gcode_plates",
+    "validate_plate",
 ]

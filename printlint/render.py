@@ -8,7 +8,10 @@ Print-Plate + Assembled + Exploded views so closed multi-part boxes never hide t
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import trimesh
@@ -26,6 +29,98 @@ PALETTE: list[tuple[float, float, float]] = [
     (0.94, 0.44, 0.68),  # rose
     (0.56, 0.82, 0.32),  # lime
 ]
+
+
+_MARKER_RGB: dict[str, tuple[int, int, int]] = {"error": (239, 68, 68), "warning": (250, 204, 21)}
+MAX_MARKERS = 24
+
+
+@dataclass(frozen=True)
+class Marker:
+    """A failing finding's location to overlay on a render (coordinates in the checked file's frame)."""
+
+    rule: str
+    severity: str
+    part: str | None
+    location: tuple[float, float, float]
+
+
+def markers_from_findings(findings: Iterable[Any]) -> list[Marker]:
+    """Collect failing, located findings (``Finding`` objects or ``check --json`` finding dicts) as overlay markers."""
+    out: list[Marker] = []
+    seen: set[tuple[str, tuple[float, float, float]]] = set()
+    for f in findings:
+        get = f.get if isinstance(f, Mapping) else (lambda k, _f=f: getattr(_f, k, None))
+        loc = get("location")
+        if get("ok") or loc is None:
+            continue
+        try:
+            xyz = (float(loc[0]), float(loc[1]), float(loc[2]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not all(math.isfinite(v) for v in xyz):
+            continue
+        rule = str(get("rule") or "?")
+        if (rule, xyz) in seen:
+            continue
+        seen.add((rule, xyz))
+        sev = "error" if get("severity") == "error" else "warning"
+        part = get("part")
+        out.append(Marker(rule, sev, str(part) if part is not None else None, xyz))
+    out.sort(key=lambda m: (m.severity != "error", m.rule))
+    return out[:MAX_MARKERS]
+
+
+def _draw_markers(
+    draw: ImageDraw.ImageDraw,
+    points: list[tuple[Marker, np.ndarray]],
+    *,
+    view_from: tuple[float, float, float],
+    up_hint: tuple[float, float, float],
+    center: np.ndarray,
+    scale: float,
+    origin: tuple[int, int],
+    size: tuple[int, int],
+) -> None:
+    """Project world-space markers with the panel's orthographic camera and draw a ringed dot + rule id."""
+    right, up, _ = _camera_basis(np.array(view_from), np.array(up_hint))
+    pw, ph = size
+    cx_px, cy_px = 0.5 * (pw - 1), 0.5 * (ph - 1)
+    # Markers that land within a few pixels share one dot and one combined label.
+    spots: dict[tuple[int, int], tuple[float, float, str, list[str]]] = {}
+    for mk, world in points:
+        rel = world - center
+        u = float(rel @ right) * scale + cx_px
+        v = float(-(rel @ up)) * scale + cy_px
+        if not (0.0 <= u < pw and 0.0 <= v < ph):
+            continue
+        key = (int(u // 8), int(v // 8))
+        if key in spots:
+            su, sv, sev, rules = spots[key]
+            if mk.rule not in rules:
+                rules.append(mk.rule)
+            spots[key] = (su, sv, "error" if "error" in (sev, mk.severity) else sev, rules)
+        else:
+            spots[key] = (u, v, mk.severity, [mk.rule])
+    for u, v, sev, rules in spots.values():
+        x, y = origin[0] + u, origin[1] + v
+        col = _MARKER_RGB[sev]
+        draw.ellipse([x - 7, y - 7, x + 7, y + 7], outline=(255, 255, 255), width=2)
+        draw.ellipse([x - 4, y - 4, x + 4, y + 4], fill=col)
+        text = ",".join(rules)
+        tx, ty = x + 10, y - 6
+        bbox = draw.textbbox((tx, ty), text)
+        draw.rectangle([bbox[0] - 2, bbox[1] - 1, bbox[2] + 2, bbox[3] + 1], fill=(11, 15, 23))
+        draw.text((tx, ty), text, fill=col)
+
+
+def _marker_legend(markers: list[Marker]) -> str:
+    if not markers:
+        return ""
+    counts: dict[str, int] = {}
+    for mk in markers:
+        counts[mk.rule] = counts.get(mk.rule, 0) + 1
+    return "  |  Markers: " + ", ".join(f"{r} x{n}" if n > 1 else r for r, n in counts.items())
 
 
 def _camera_basis(view_from: np.ndarray, up_hint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -254,8 +349,12 @@ def _rasterize_panel(
 def _layout_plate_groups(
     part_groups: list[tuple[str, list[tuple[str, trimesh.Trimesh]]]],
     gap_mm: float = 14.0,
+    shifts_out: dict[str, np.ndarray] | None = None,
 ) -> list[tuple[str, trimesh.Trimesh]]:
-    """Lay out files on the print plate while keeping sub-objects of each .3mf in their relative positions."""
+    """Lay out files on the print plate while keeping sub-objects of each .3mf in their relative positions.
+
+    ``shifts_out`` receives each file's applied translation so overlay markers can follow their geometry.
+    """
     raw = []
     for file_name, objs in part_groups:
         copied = [(oname, m.copy()) for oname, m in objs]
@@ -272,6 +371,8 @@ def _layout_plate_groups(
             m.apply_translation(shift)
             lbl = file_name if len(copied) == 1 else f"{file_name}::{oname}"
             out_single.append((lbl, m))
+        if shifts_out is not None:
+            shifts_out[file_name] = np.asarray(shift, dtype=np.float64)
         return out_single
 
     cols = max(1, int(math.ceil(math.sqrt(len(raw)))))
@@ -284,6 +385,8 @@ def _layout_plate_groups(
         x_cursor = 0.0
         for file_name, copied, dx, dy, bb in row:
             shift = [x_cursor - float(bb[0][0]), y_cursor - float(bb[0][1]) + 0.5 * (row_h - dy), -float(bb[0][2])]
+            if shifts_out is not None:
+                shifts_out[file_name] = np.asarray(shift, dtype=np.float64)
             for oname, m in copied:
                 m.apply_translation(shift)
                 lbl = file_name if len(copied) == 1 else f"{file_name}::{oname}"
@@ -297,6 +400,9 @@ def _layout_plate_groups(
     cy = 0.5 * float(all_b[:, 1].min() + all_b[:, 1].max())
     for _, m in placed:
         m.apply_translation([-cx, -cy, 0.0])
+    if shifts_out is not None:
+        for k in shifts_out:
+            shifts_out[k] = shifts_out[k] + np.array([-cx, -cy, 0.0])
     return placed
 
 
@@ -361,9 +467,16 @@ def _build_assembled(
     return meshes, center, half_extent
 
 
-def _render_gcode(gcode_path: Path, out: Path, *, blind: bool = False) -> Path:
+def _render_gcode(
+    gcode_path: Path,
+    out: Path,
+    *,
+    blind: bool = False,
+    plate: int | None = None,
+    markers: list[Marker] | None = None,
+) -> Path:
     """Render a 4-panel orthographic toolpath sheet (model in blue, supports in amber, full G2/G3 arcs)."""
-    analysis = parse_gcode(gcode_path)
+    analysis = parse_gcode(gcode_path, plate=plate)
     render_plate = analysis
     plate_idx = 1
     if len(analysis.plates) > 1:
@@ -399,7 +512,8 @@ def _render_gcode(gcode_path: Path, out: Path, *, blind: bool = False) -> Path:
         title = f"{title} ({pl_name}, {plate_idx}/{analysis.plate_count})"
     draw.text(
         (pad, 14),
-        f"{title}  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {render_plate.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support",
+        f"{title}  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {render_plate.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support"
+        f"{_marker_legend(markers or [])}",
         fill=(226, 232, 240),
     )
 
@@ -440,18 +554,56 @@ def _render_gcode(gcode_path: Path, out: Path, *, blind: bool = False) -> Path:
             pdraw.line([(float(sx0[k]), float(sy0[k])), (float(sx1[k]), float(sy1[k]))], fill=col, width=1)
         canvas.paste(panel, (x0, y0 + label_h))
         draw.rectangle([x0, y0 + label_h, x0 + pw - 1, y0 + label_h + ph - 1], outline=(30, 41, 59))
+        if markers:
+            # G-code findings are already in bed coordinates, the same frame as the toolpath.
+            _draw_markers(
+                draw,
+                [(mk, np.asarray(mk.location, dtype=np.float64)) for mk in markers],
+                view_from=vfrom,
+                up_hint=uph,
+                center=center,
+                scale=scale,
+                origin=(x0, y0 + label_h),
+                size=(pw, ph),
+            )
 
     out.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(str(out))
     return out
 
 
-def render(root: str | Path, out: str | Path, *, blind: bool = False, explode: bool = False) -> Path:
-    """Render an 8-view Z-buffered PNG contact sheet (or 4-view toolpath preview for G-code)."""
+def _marker_shift(part: str | None, shifts: dict[str, np.ndarray]) -> np.ndarray | None:
+    """Plate-layout translation for the file a finding's ``part`` label belongs to (``file``, ``file::obj``, ...)."""
+    if len(shifts) == 1:
+        return next(iter(shifts.values()))
+    if part is None:
+        return None
+    best = max((f for f in shifts if part == f or part.startswith(f + "::") or part.startswith(f + " ")), key=len, default=None)
+    return shifts[best] if best is not None else None
+
+
+def render(
+    root: str | Path,
+    out: str | Path,
+    *,
+    blind: bool = False,
+    explode: bool = False,
+    plate: int | None = None,
+    findings: Iterable[Any] | None = None,
+) -> Path:
+    """Render an 8-view Z-buffered PNG contact sheet (or 4-view toolpath preview for G-code).
+
+    ``findings`` (``Finding`` objects or ``check --json`` finding dicts) overlays every failing finding that has a
+    ``location`` as a red (error) or yellow (warning) marker labelled with its rule id. ``plate`` picks one plate of
+    a multi-plate .gcode.3mf.
+    """
     src = Path(root)
     out_p = Path(out)
+    markers = markers_from_findings(findings) if findings is not None else []
     if src.is_file() and is_gcode_path(src):
-        return _render_gcode(src, out_p, blind=blind)
+        return _render_gcode(src, out_p, blind=blind, plate=plate, markers=markers)
+    if plate is not None:
+        raise ValueError("plate applies only to .gcode / .gcode.3mf targets")
 
     sub = load_submission(src, require_manifest=False)
     part_groups = [
@@ -462,7 +614,13 @@ def render(root: str | Path, out: str | Path, *, blind: bool = False, explode: b
     if not part_groups:
         raise ValueError(f"{root}: no mesh files to render")
 
-    placed = _layout_plate_groups(part_groups)
+    shifts: dict[str, np.ndarray] = {}
+    placed = _layout_plate_groups(part_groups, shifts_out=shifts)
+    marker_pts: list[tuple[Marker, np.ndarray]] = []
+    for mk in markers:
+        shift = _marker_shift(mk.part, shifts)
+        if shift is not None:
+            marker_pts.append((mk, np.asarray(mk.location, dtype=np.float64) + shift))
     color_map = {name: PALETTE[i % len(PALETTE)] for i, (name, _) in enumerate(placed)}
     colored = [(m, color_map[name]) for name, m in placed]
 
@@ -521,6 +679,7 @@ def render(root: str | Path, out: str | Path, *, blind: bool = False, explode: b
     else:
         t_head = ", ".join(name for name, _ in placed[:4])
         header = f"{t_head}  |  BBox: {dims[0]:.1f} x {dims[1]:.1f} x {dims[2]:.1f} mm  |  {pcs_label}{asm_tag}"
+    header += _marker_legend([mk for mk, _ in marker_pts])
     draw.text((pad, 14), header, fill=(226, 232, 240))
 
     for i, (label, vfrom, uph, cut_ax, mode) in enumerate(views):
@@ -546,6 +705,18 @@ def render(root: str | Path, out: str | Path, *, blind: bool = False, explode: b
         )
         canvas.paste(Image.fromarray(arr, mode="RGB"), (x0, y0 + label_h))
         draw.rectangle([x0, y0 + label_h, x0 + pw - 1, y0 + label_h + ph - 1], outline=(30, 41, 59))
+        # Markers live in plate coordinates: skip assembled/exploded poses and half-space cutaways.
+        if marker_pts and mode == "plate" and cut_ax is None:
+            _draw_markers(
+                draw,
+                marker_pts,
+                view_from=vfrom,
+                up_hint=uph,
+                center=p_center,
+                scale=0.45 * min(pw, ph) / max(p_half, 1e-6),
+                origin=(x0, y0 + label_h),
+                size=(pw, ph),
+            )
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(str(out_p))
