@@ -451,3 +451,90 @@ def test_g013_brim_needed_for_slender_tower(tmp_path):
     squat = tmp_path / "squat.gcode"
     squat.write_text(_bambu_plate(layers=50), encoding="utf-8")
     assert not _findings(check(squat, printer="p2s"), "G013")
+
+
+# --- review round 1 regressions ----------------------------------------------------
+
+
+def test_orient_rejects_3mf_output_cleanly(tmp_path, capsys):
+    src = tmp_path / "b.stl"
+    _box(10, 10, 10).export(src)
+    assert cli_main(["orient", str(src), "-o", str(tmp_path / "b.3mf")]) == 2
+    assert "orient error" in capsys.readouterr().err
+    with pytest.raises(ValueError):
+        call_tool("printlint_orient", {"target": str(src), "out": str(tmp_path / "b.3mf")})
+
+
+def test_multiplate_render_only_draws_markers_for_the_drawn_plate(tmp_path, monkeypatch):
+    import printlint.render as render_mod
+
+    tower = _bambu_plate(layers=150, box=(100.0, 100.0, 104.0, 104.0))
+    job = _write_3mf(tmp_path / "two.gcode.3mf", {"Metadata/plate_1.gcode": _bambu_plate(), "Metadata/plate_2.gcode": tower})
+    findings = check(job, printer="p2s").findings
+    assert any(f.rule == "G013" and not f.ok and f.part == "two.gcode.3mf:plate_2" for f in findings)
+
+    drawn: list[list[str]] = []
+    real = render_mod._draw_markers
+    monkeypatch.setattr(render_mod, "_draw_markers", lambda d, pts, **kw: drawn.append([m.rule for m, _ in pts]) or real(d, pts, **kw))
+    render(job, tmp_path / "p1.png", findings=findings)  # draws plate_1: plate_2's G013 must not appear
+    assert all("G013" not in rules for rules in drawn)
+    drawn.clear()
+    render(job, tmp_path / "p2.png", plate=2, findings=findings)
+    assert drawn and all("G013" in rules for rules in drawn)
+
+
+def test_flush_marker_in_config_echo_does_not_swallow_layers(tmp_path):
+    lines = ["; CONFIG_BLOCK_START", "; change_filament_gcode = M620 S[next_extruder]A\\n; FLUSH_START\\nG1 E10\\n; FLUSH_END", "; CONFIG_BLOCK_END", "G90", "M83"]
+    for i in range(5):
+        z = round(0.2 * (i + 1), 2)
+        lines += [f";Z:{z:g}", ";TYPE:Outer wall", f"G1 X10 Y10 Z{z:g} F6000", "G1 X40 Y10 E1", "G1 X40 Y40 E1", "G1 X10 Y40 E1", "G1 X10 Y10 E1"]
+    gc = tmp_path / "echo.gcode"
+    gc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    a = parse_gcode(gc)
+    assert a.layer_count == 5 and len(a.segments) == 20 and a.flush_mm == 0.0
+
+
+def test_g010_without_usage_attributes_advises_instead_of_failing(tmp_path):
+    job = _job_with_filaments(
+        tmp_path, "nousage.gcode.3mf", '<filament id="1" type="PLA" used_g="5"/><filament id="2" type="PETG" used_g="1"/>'
+    )
+    g010 = _findings(check(job, printer="p2s", multicolor=True), "G010")
+    assert len(g010) == 1 and g010[0].ok is True and g010[0].hint["usage_unknown"] is True
+
+
+def test_g012_release_agent_advice_passes_with_hint(tmp_path):
+    cfg = {"curr_bed_type": "Smooth PEI Plate", "hot_plate_temp": "70", "hot_plate_temp_initial_layer": "70"}
+    job = _write_3mf(
+        tmp_path / "smooth.gcode.3mf",
+        {"Metadata/plate_1.gcode": _bambu_plate(config=cfg, bed_temp=70)},
+        _slice_info([_plate_xml(1, '<filament id="1" type="PETG" used_g="5"/>')]),
+    )
+    g012 = _findings(check(job, printer="p2s", material="petg"), "G012")
+    assert len(g012) == 1 and g012[0].ok is True
+    assert g012[0].hint["release_agent"] == "glue stick" and "glue stick" in g012[0].message
+
+
+def test_g013_table_on_legs_is_one_body_not_four_slender_towers(tmp_path):
+    lines = ["G90", "M83", "; EXECUTABLE_BLOCK_START"]
+    legs = [(0, 0), (56, 0), (0, 56), (56, 56)]
+    for i in range(200):  # 40 mm tall: 4 x 4 mm legs to 35 mm, then a 60 x 60 mm top
+        z = round(0.2 * (i + 1), 2)
+        lines += ["; CHANGE_LAYER", f"; Z_HEIGHT: {z:g}", "; LAYER_HEIGHT: 0.2", "; FEATURE: Outer wall"]
+        squares = [(100 + x, 100 + y, 104 + x, 104 + y) for x, y in legs] if z <= 35 else [(100, 100, 160, 160)]
+        for x0, y0, x1, y1 in squares:
+            lines += [f"G1 X{x0} Y{y0} Z{z:g} F6000", f"G1 X{x1} Y{y0} E1", f"G1 X{x1} Y{y1} E1", f"G1 X{x0} Y{y1} E1", f"G1 X{x0} Y{y0} E1"]
+        if z > 35:
+            lines.append("; FEATURE: Sparse infill")
+            lines += [f"G1 X100 Y{100 + k * 4} F6000\nG1 X160 Y{100 + k * 4} E1" for k in range(15)]
+    gc = tmp_path / "table.gcode"
+    gc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert all(f.ok for f in _findings(check(gc, printer="p2s"), "G013"))
+
+
+def test_mcp_render_rejects_annotate_with_from_check(tmp_path):
+    src = tmp_path / "b.stl"
+    _box(10, 10, 10).export(src)
+    report = tmp_path / "r.json"
+    report.write_text(json.dumps(check(src).to_dict()), encoding="utf-8")
+    with pytest.raises(ValueError, match="not both"):
+        call_tool("printlint_render", {"target": str(src), "annotate": str(report), "from_check": True})

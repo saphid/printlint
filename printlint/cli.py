@@ -100,15 +100,6 @@ def _add_plate_and_faces(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--max-faces", type=int, default=None, help="raise the 500000 face safety cap for trusted high-poly files")
 
 
-def _load_report_findings(path: str) -> list[Any]:
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    findings = data.get("findings") if isinstance(data, dict) else data
-    if not isinstance(findings, list):
-        raise ValueError(f"{path}: expected a `check --json` report with a findings list")
-    return [f for f in findings if isinstance(f, dict)]
-
-
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``printlint`` argument parser (shared by :func:`main` and drift tests)."""
     ap = argparse.ArgumentParser(
@@ -174,7 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     o = sp.add_parser("orient", help="rank print orientations and write the mesh re-oriented onto the bed")
     o.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad])")
-    o.add_argument("-o", "--out", default=None, help="write the re-oriented mesh here (.stl/.3mf/.obj/.ply); omit to only report")
+    o.add_argument("-o", "--out", default=None, help="write the re-oriented mesh here (.stl/.obj/.ply); omit to only report")
     o.add_argument("--index", type=int, default=0, help="which ranked suggestion to apply (0 = best)")
     o.add_argument("--printer", default=None)
     o.add_argument("--material", default=None)
@@ -213,12 +204,12 @@ def _main(a: argparse.Namespace) -> int:
 
         return serve_stdio()
     if a.cmd == "render":
-        from .render import render
+        from .render import load_report_findings, render
 
         try:
             findings: list[Any] | None = None
             if a.annotate:
-                findings = _load_report_findings(a.annotate)
+                findings = load_report_findings(a.annotate)
             elif a.from_check:
                 findings = check(
                     a.target,

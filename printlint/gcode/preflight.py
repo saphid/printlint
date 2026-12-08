@@ -100,12 +100,14 @@ def check_mixed_materials(analysis: GcodeAnalysis, src: str) -> list[Finding]:
         return []
     obj_fams: dict[str, list[str]] = {}
     support_only: list[str] = []
+    usage_known = True
     for _, ftype, fam, raw in used:
         if fam is None:
             continue
         if raw.get("used_for_object") is False and raw.get("used_for_support"):
             support_only.append(ftype)
             continue
+        usage_known = usage_known and "used_for_object" in raw
         obj_fams.setdefault(fam, []).append(ftype)
     fams = sorted(obj_fams)
     if len(fams) < 2:
@@ -145,6 +147,22 @@ def check_mixed_materials(analysis: GcodeAnalysis, src: str) -> list[Finding]:
             )
         ]
     pairs = ", ".join(f"{_FAMILY_LABEL[a]} + {_FAMILY_LABEL[b]}" for a, b in bad)
+    if not usage_known:
+        # Without slice_info `used_for_object` / `used_for_support` we cannot tell a model mix from the common
+        # PLA + PETG support-interface trick, so advise instead of failing.
+        hint["usage_unknown"] = True
+        return [
+            Finding(
+                "G010",
+                True,
+                f"{pairs} on this plate; the slicer does not say if one is support-only — "
+                f"they bond poorly if both print the part",
+                src,
+                severity="warning",
+                tier=3,
+                hint=hint,
+            )
+        ]
     return [
         Finding(
             "G010",
@@ -213,6 +231,7 @@ def check_bed_type(analysis: GcodeAnalysis, src: str) -> list[Finding]:
     if kind is None or not used:
         return []
     problems: list[str] = []
+    advice: list[str] = []  # release-agent advice: nothing in the G-code can clear it, so it never fails the check
     hint: dict[str, Any] = {"bed_type": analysis.bed_type, "bed_temp_c": analysis.bed_temp_c}
     temp_key = _BED_TEMP_KEY[kind]
     first_vals = _cfg_values(analysis, f"{temp_key}_initial_layer")
@@ -229,7 +248,7 @@ def check_bed_type(analysis: GcodeAnalysis, src: str) -> list[Finding]:
             if want is not None:
                 expected.append(want)
         if fam is not None and kind in _RELEASE_AGENT.get(fam, ()):
-            problems.append(f"{ftype} on {analysis.bed_type} bonds too strongly — apply glue stick as a release agent")
+            advice.append(f"{ftype} on {analysis.bed_type} bonds too strongly — apply glue stick as a release agent")
             hint["release_agent"] = "glue stick"
     if expected and analysis.bed_temp_c is not None:
         lo, hi = min(expected), max(expected)
@@ -239,9 +258,12 @@ def check_bed_type(analysis: GcodeAnalysis, src: str) -> list[Finding]:
             problems.append(f"bed set to {analysis.bed_temp_c:g} C but {analysis.bed_type} expects {exp_s} C for this filament")
     types = "/".join(dict.fromkeys(t for _, t, _, _ in used))
     if not problems:
-        return [Finding("G012", True, f"{analysis.bed_type} suits {types}", src, severity="warning", tier=3, hint=hint)]
+        msg = "; ".join(advice) if advice else f"{analysis.bed_type} suits {types}"
+        return [Finding("G012", True, msg, src, severity="warning", tier=3, hint=hint)]
     return [
-        Finding("G012", False, "; ".join(problems), src, float(len(problems)), 0.0, severity="warning", tier=3, hint=hint)
+        Finding(
+            "G012", False, "; ".join(problems + advice), src, float(len(problems)), 0.0, severity="warning", tier=3, hint=hint
+        )
     ]
 
 
@@ -265,6 +287,37 @@ def _first_layer_islands(analysis: GcodeAnalysis) -> list[Polygon]:
     return [Polygon(g.exterior) for g in geoms if isinstance(g, Polygon) and g.area >= 4.0]
 
 
+def _join_islands(islands: list[Polygon], segs_above: np.ndarray) -> list[list[int]]:
+    """Group first-layer islands that one body joins higher up (legs under a table top, pads under a bridge).
+
+    Two islands are joined when a single extrusion move above the first layers overlaps both of their footprints.
+    """
+    n = len(islands)
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    if 1 < n <= 32 and len(segs_above):
+        boxes = np.array([poly.bounds for poly in islands], dtype=np.float64)  # minx, miny, maxx, maxy
+        sx_lo = np.minimum(segs_above[:, 0], segs_above[:, 2])[:, None]
+        sx_hi = np.maximum(segs_above[:, 0], segs_above[:, 2])[:, None]
+        sy_lo = np.minimum(segs_above[:, 1], segs_above[:, 3])[:, None]
+        sy_hi = np.maximum(segs_above[:, 1], segs_above[:, 3])[:, None]
+        hit = (sx_hi >= boxes[:, 0]) & (sx_lo <= boxes[:, 2]) & (sy_hi >= boxes[:, 1]) & (sy_lo <= boxes[:, 3])
+        for row in hit[hit.sum(axis=1) >= 2]:
+            idx = np.nonzero(row)[0]
+            for j in idx[1:]:
+                parent[find(int(j))] = find(int(idx[0]))
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
+
+
 def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list[Finding]:
     """G013: a brim is missing where the first-layer footprint, material or aux fan says it needs one."""
     islands = _first_layer_islands(analysis)
@@ -280,16 +333,28 @@ def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list
         if analysis.brim_segments
         else None
     )
+    z_first = float(np.min(mids[:, 2])) if len(mids) else 0.0
+    above = [s for s in model if s.z > z_first + 1.0]
+    if len(above) > 40_000:
+        above = above[:: math.ceil(len(above) / 40_000)]
+    segs_above = np.array([[s.x0, s.y0, s.x1, s.y1] for s in above], dtype=np.float64).reshape(-1, 4)
     findings: list[Finding] = []
-    for poly in islands:
+    for group in _join_islands(islands, segs_above):
+        members = [islands[i] for i in group]
+        poly = members[0] if len(members) == 1 else unary_union(members).convex_hull
         rect = poly.minimum_rotated_rectangle
         coords = np.asarray(rect.exterior.coords)[:4]
         sides = sorted(float(np.linalg.norm(coords[(i + 1) % 4] - coords[i])) for i in range(2))
         # Remove the 2 x 0.5 mm union buffer, add back ~0.4 mm for the outer wall's extrusion width.
         short_side, long_side = max(sides[0] - 0.6, 1e-6), sides[1] - 0.6
-        minx, miny, maxx, maxy = poly.bounds
-        inside = (mids[:, 0] >= minx - 1) & (mids[:, 0] <= maxx + 1) & (mids[:, 1] >= miny - 1) & (mids[:, 1] <= maxy + 1)
-        height = float(mids[inside, 2].max()) if np.any(inside) else 0.0
+        height = 0.0
+        for member in members:
+            minx, miny, maxx, maxy = member.bounds
+            inside = (
+                (mids[:, 0] >= minx - 1) & (mids[:, 0] <= maxx + 1) & (mids[:, 1] >= miny - 1) & (mids[:, 1] <= maxy + 1)
+            )
+            if np.any(inside):
+                height = max(height, float(mids[inside, 2].max()))
         ratio = height / short_side
         reasons: list[str] = []
         if height > SLENDER_HEIGHT_MM and ratio > SLENDER_RATIO:
@@ -298,12 +363,12 @@ def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list
             reasons.append(f"warp-prone {'/'.join(sorted(_FAMILY_LABEL[f] for f in fams & _WARP_PRONE))} over {long_side:.0f} mm")
         if ratio > AUX_FAN_SLENDER_RATIO and height > 10.0:
             for zone in profile.aux_fan_zones_mm:
-                if poly.intersects(shapely.box(*zone).buffer(10.0)):
+                if any(m.intersects(shapely.box(*zone).buffer(10.0)) for m in members):
                     reasons.append("tall narrow part next to the aux fan")
                     break
         if not reasons:
             continue
-        has_brim = brim_geom is not None and brim_geom.intersects(poly.buffer(3.0))
+        has_brim = brim_geom is not None and any(brim_geom.intersects(m.buffer(3.0)) for m in members)
         c = poly.centroid
         loc = (round(float(c.x), 1), round(float(c.y), 1), 0.0)
         hint = {

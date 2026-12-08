@@ -47,9 +47,9 @@ Shapes produced by printlint v0.6.0. Run `printlint rules --json` for the full r
 | P006 (thin wall) | `min_thickness_mm`, `required_mm`, `deficit_mm`, `location` | Raise thin walls to `required_mm`, starting at `location` (may be `null`). `deficit_mm` is only the gap at the thinnest point; the rule passes when the thin share of the surface (`value`) is at most `0.02`. |
 | P009 (bodies too close) | `bodies`, `gap_mm`, `min_clearance_mm`, `widen_by_mm` | Widen the gap between the two named bodies by `widen_by_mm`, or join them. |
 | A001 (assembly overlap) | `overlap_instances`, `overlap_mm3` | Add clearance between the two named instances. |
-| G010 (mixed materials) | `object_materials`, `support_only_materials`, `incompatible_pairs` | Print the part in one material family; keep a second material for support interfaces only. |
+| G010 (mixed materials) | `object_materials`, `support_only_materials`, `incompatible_pairs`, `usage_unknown` | Print the part in one material family; keep a second material for support interfaces only. `usage_unknown` means the slicer did not say which filament is support-only, so the finding passes as advice. |
 | G011 (flush waste) | `flush_g`, `prime_tower_g`, `model_g`, `waste_ratio`, `tool_changes`, `tool_changes_per_layer` | Cut colour changes per layer (orient colour boundaries horizontally), flush into infill, or split colours into parts. |
-| G012 (bed type) | `bed_type`, `bed_temp_c`, `expected_bed_temp_c`, `unrated_materials`, `release_agent` | Change plate, apply the release agent, or fix the bed temperature. |
+| G012 (bed type) | `bed_type`, `bed_temp_c`, `expected_bed_temp_c`, `unrated_materials`, `release_agent` | Change plate or fix the bed temperature. `release_agent` alone is advice (the finding passes): apply it before printing. |
 | G013 (brim missing) | `reasons`, `height_mm`, `base_min_width_mm`, `base_max_length_mm`, `brim_type` | Enable a brim for the object at `location`. |
 
 ## `printlint inspect <target> --json`

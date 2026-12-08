@@ -11,7 +11,7 @@ import trimesh
 from .geometry import load_mesh_objects_strict, suggest_print_orientations
 from .profiles import resolve_profile
 
-ORIENT_OUT_SUFFIXES = (".stl", ".3mf", ".obj", ".ply")
+ORIENT_OUT_SUFFIXES = (".stl", ".obj", ".ply")  # no .3mf: trimesh's 3MF writer needs lxml
 
 
 def orient(
@@ -25,8 +25,8 @@ def orient(
 ) -> dict[str, Any]:
     """Rank print orientations for a mesh/STEP file and optionally write it re-oriented onto the bed.
 
-    ``index`` picks a suggestion by rank (0 = best). The written file holds every object with the same
-    4x4 ``transform``, so multi-object 3MFs keep their relative layout. Returns the chosen pose and all suggestions.
+    ``index`` picks a suggestion by rank (0 = best). Every object gets the same 4x4 ``transform``, so multi-object
+    inputs keep their relative layout in the written mesh. Returns the chosen pose and all suggestions.
     """
     src = Path(target)
     if not src.is_file():
@@ -81,13 +81,7 @@ def orient(
             mc.apply_transform(m4)
             moved.append((name, mc))
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        if out_p.suffix.lower() == ".3mf" and len(moved) > 1:
-            scene = trimesh.Scene()
-            for name, mc in moved:
-                scene.add_geometry(mc, node_name=name, geom_name=name)
-            scene.export(str(out_p))
-        else:
-            merged = moved[0][1] if len(moved) == 1 else trimesh.util.concatenate([mc for _, mc in moved])
-            merged.export(str(out_p))
+        merged = moved[0][1] if len(moved) == 1 else trimesh.util.concatenate([mc for _, mc in moved])
+        merged.export(str(out_p))
         result["out"] = str(out_p.resolve())
     return result

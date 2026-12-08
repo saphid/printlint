@@ -48,12 +48,12 @@ _LAYER_Z_MARKER_RE = re.compile(r"^;\s*(?:Z|Z_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+
 _LAYER_H_MARKER_RE = re.compile(r"^;\s*(?:HEIGHT|LAYER_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
 # Bambu/Orca per-object label ids ("; start printing object, unique label id: 16") and CONFIG_BLOCK settings
 _LABEL_ID_RE = re.compile(r"^;\s*start printing object, unique label id:\s*(\d+)", re.IGNORECASE)
+_FLUSH_MARKER_RE = re.compile(r"^;\s*FLUSH_(START|END)\s*$", re.IGNORECASE)
 _CONFIG_KV_RE = re.compile(r"^;\s*([a-z_][a-z0-9_]*)\s*=\s*(.*?)\s*$")
 SLICER_CONFIG_KEYS = frozenset(
     {
         "curr_bed_type",
         "brim_type",
-        "brim_width",
         "cool_plate_temp",
         "eng_plate_temp",
         "hot_plate_temp",
@@ -66,9 +66,6 @@ SLICER_CONFIG_KEYS = frozenset(
         "supertack_plate_temp_initial_layer",
         "filament_density",
         "filament_diameter",
-        "filament_type",
-        "enable_prime_tower",
-        "first_layer_bed_temperature",
     }
 )
 # Z slack above a marker layer (and below its bottom) that still counts as inside that layer.
@@ -620,11 +617,9 @@ def _parse_gcode_text(
                     saw_model_marker = True
                     continue
             up = line.upper()
-            if "FLUSH_START" in up:
-                in_flush = True
-                continue
-            if "FLUSH_END" in up:
-                in_flush = False
+            if (m_fl := _FLUSH_MARKER_RE.match(line)) is not None:
+                # Whole-line match only: Bambu echoes `; change_filament_gcode = ...FLUSH_START...` in its config.
+                in_flush = m_fl.group(1).upper() == "START"
                 continue
             if up.startswith(";TYPE:") or up.startswith("; FEATURE:") or up.startswith(";FEATURE:"):
                 label = line.split(":", 1)[1].strip()
@@ -656,6 +651,7 @@ def _parse_gcode_text(
                     prev_marker_z = marker_z
                 marker_z = float(m_lz.group(1))
                 layer_seen = True
+                in_flush = False
                 marker_h = None
                 in_start_block = False
                 saw_model_marker = True

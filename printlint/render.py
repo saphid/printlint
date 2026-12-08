@@ -7,6 +7,7 @@ Print-Plate + Assembled + Exploded views so closed multi-part boxes never hide t
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -69,6 +70,15 @@ def markers_from_findings(findings: Iterable[Any]) -> list[Marker]:
         out.append(Marker(rule, sev, str(part) if part is not None else None, xyz))
     out.sort(key=lambda m: (m.severity != "error", m.rule))
     return out[:MAX_MARKERS]
+
+
+def load_report_findings(path: str | Path) -> list[Any]:
+    """Findings list from a saved ``check --json`` report (for ``render --annotate``)."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    findings = data.get("findings") if isinstance(data, dict) else data
+    if not isinstance(findings, list):
+        raise ValueError(f"{path}: expected a `check --json` report with a findings list")
+    return [f for f in findings if isinstance(f, dict)]
 
 
 def _draw_markers(
@@ -488,6 +498,11 @@ def _render_gcode(
     segs = render_plate.segments
     if not segs:
         raise ValueError(f"{gcode_path}: no extruding segments to render")
+    if markers and render_plate.plate_label:
+        # Multi-plate findings are tagged `<archive>:<plate_label>`; keep this plate's and untagged ones.
+        tag = f"{analysis.source}:"
+        mine = f"{tag}{render_plate.plate_label}"
+        markers = [mk for mk in markers if mk.part is None or not mk.part.startswith(tag) or mk.part == mine]
 
     bmin = np.array(render_plate.bbox_min, dtype=np.float64)
     bmax = np.array(render_plate.bbox_max, dtype=np.float64)

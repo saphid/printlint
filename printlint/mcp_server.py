@@ -24,7 +24,7 @@ from .geometry import face_cap
 from .orient import orient
 from .probes import PROBES
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
-from .render import markers_from_findings, render
+from .render import load_report_findings, markers_from_findings, render
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
@@ -147,7 +147,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "Path to .stl/.3mf/.obj (or .step/.stp with printlint[cad])"},
-                "out": {"type": "string", "description": "Write the re-oriented mesh here (.stl/.3mf/.obj/.ply); omit to only report"},
+                "out": {"type": "string", "description": "Write the re-oriented mesh here (.stl/.obj/.ply); omit to only report"},
                 "index": {"type": "integer", "minimum": 0, "default": 0, "description": "Ranked suggestion to apply (0 = best)"},
                 "printer": {"type": "string"},
                 "material": {"type": "string"},
@@ -251,12 +251,10 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         }
     if name == "printlint_render":
         findings: list[Any] | None = None
+        if args.get("annotate") and args.get("from_check"):
+            raise ValueError("use either annotate or from_check, not both")
         if args.get("annotate"):
-            data = json.loads(Path(str(args["annotate"])).read_text(encoding="utf-8"))
-            raw = data.get("findings") if isinstance(data, dict) else data
-            if not isinstance(raw, list):
-                raise ValueError("annotate must point to a `check --json` report with a findings list")
-            findings = [f for f in raw if isinstance(f, dict)]
+            findings = load_report_findings(str(args["annotate"]))
         elif args.get("from_check"):
             findings = check(
                 args["target"],
