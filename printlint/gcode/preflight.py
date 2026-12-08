@@ -277,12 +277,11 @@ def _first_layer_islands(analysis: GcodeAnalysis) -> list[Polygon]:
     first = [s for s in model if s.z <= z0 + 0.05 and s.role in ("outer_wall", "perimeter")] or [
         s for s in model if s.z <= z0 + 0.05
     ]
-    if len(first) > 20_000:
-        first = first[:: math.ceil(len(first) / 20_000)]
-    lines = [LineString([(s.x0, s.y0), (s.x1, s.y1)]) for s in first if (s.x0, s.y0) != (s.x1, s.y1)]
-    if not lines:
+    segs = [[(s.x0, s.y0), (s.x1, s.y1)] for s in first if (s.x0, s.y0) != (s.x1, s.y1)]
+    if not segs:
         return []
-    merged = unary_union([ln.buffer(0.5, cap_style="flat") for ln in lines])
+    # Merge wall moves into chains instead of subsampling them: dropped edges would split dense parts into strips.
+    merged = shapely.line_merge(MultiLineString(segs)).simplify(0.05).buffer(0.5, cap_style="flat")
     geoms = list(getattr(merged, "geoms", [merged]))
     return [Polygon(g.exterior) for g in geoms if isinstance(g, Polygon) and g.area >= 4.0]
 

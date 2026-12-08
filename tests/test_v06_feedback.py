@@ -621,3 +621,19 @@ def test_mcp_render_marker_count_is_what_was_drawn(tmp_path):
     assert p1["markers"] == 0
     p2 = call_tool("printlint_render", {"target": str(job), "out": str(tmp_path / "b.png"), "from_check": True, "printer": "p2s", "plate": 2})
     assert p2["markers"] == 1
+
+
+def test_g013_dense_first_layer_keeps_part_footprints_whole(tmp_path):
+    import math
+
+    def ngon(cx: float, cy: float, r: float, n: int) -> list[tuple[float, float]]:
+        return [(round(cx + r * math.cos(2 * math.pi * k / n), 4), round(cy + r * math.sin(2 * math.pi * k / n), 4)) for k in range(n)]
+
+    boxes = [_sq(40 + 45 * k, 40, 36) for k in range(3)]  # 36 mm wide, 40 mm tall: never slender
+    gc = tmp_path / "dense.gcode"
+    # 25k-segment first layer on a 30 mm disc (a high-poly part), coarse above
+    gc.write_text(_loops_gcode(40, lambda z: [ngon(200, 200, 30, 25_000 if z <= 0.2 else 64), *boxes]), encoding="utf-8")
+    from printlint.gcode.preflight import _first_layer_islands
+
+    assert len(_first_layer_islands(parse_gcode(gc))) == 4
+    assert not [f for f in _findings(check(gc, printer="p2s"), "G013") if not f.ok]
