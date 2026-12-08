@@ -39,9 +39,11 @@ from .overhangs import (
     FloatingIsland,
     OverhangRegion,
     OverhangReport,
+    PrintOrientation,
     analyze_overhangs,
     analyze_slender_features,
     find_floating_islands,
+    suggest_print_orientations,
 )
 from .overhangs import _is_true_bridge as _is_true_bridge
 from .overhangs import _max_boundary_dist as _max_boundary_dist
@@ -58,6 +60,7 @@ __all__ = [
     "MAX_MESH_FACES",
     "OverhangRegion",
     "OverhangReport",
+    "PrintOrientation",
     "TiltedBaseFace",
     "WallReport",
     "aabb_distance",
@@ -75,6 +78,7 @@ __all__ = [
     "min_footprint_rect",
     "min_surface_distance",
     "slice_xy_polygon",
+    "suggest_print_orientations",
     "surface_points",
     "trimesh_to_manifold",
     "union_meshes",

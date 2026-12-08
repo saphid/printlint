@@ -614,3 +614,198 @@ def analyze_slender_features(
         "cantilevers": cantilevers,
         "slice_count": len(zs),
     }
+
+
+@dataclass(frozen=True)
+class PrintOrientation:
+    normal: tuple[float, float, float]
+    tilt_from_current_deg: float
+    bed_contact_mm2: float
+    unsupported_overhang_mm2: float
+    improves_current: bool
+
+
+def _rotation_to_neg_z(normal: np.ndarray) -> np.ndarray:
+    """Return a 3x3 proper rotation matrix aligning unit `normal` to (0, 0, -1)."""
+    target = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+    dot = float(np.clip(np.dot(normal, target), -1.0, 1.0))
+    if dot > 1.0 - 1e-8:
+        return np.eye(3, dtype=np.float64)
+    if dot < -1.0 + 1e-8:
+        return np.diag([1.0, -1.0, -1.0]).astype(np.float64)
+    v = np.cross(normal, target)
+    vx, vy, vz = float(v[0]), float(v[1]), float(v[2])
+    k_mat = np.array(
+        [
+            [0.0, -vz, vy],
+            [vz, 0.0, -vx],
+            [-vy, vx, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + k_mat + (k_mat @ k_mat) / (1.0 + dot)
+
+
+def _candidate_downward_normals(mesh: trimesh.Trimesh, max_candidates: int = 8) -> list[np.ndarray]:
+    """Extract up to `max_candidates` deduplicated downward face normals (current -Z, 6 cardinals, top planar clusters)."""
+    cos_dedup = math.cos(math.radians(5.0))
+    candidates: list[np.ndarray] = []
+
+    def _try_add(vec: np.ndarray) -> bool:
+        if len(candidates) >= max_candidates:
+            return False
+        norm = float(np.linalg.norm(vec))
+        if not math.isfinite(norm) or norm <= 1e-12:
+            return False
+        u = vec / norm
+        if any(float(np.dot(u, c)) >= cos_dedup for c in candidates):
+            return False
+        candidates.append(u)
+        return True
+
+    for card in (
+        (0.0, 0.0, -1.0),
+        (0.0, 0.0, 1.0),
+        (1.0, 0.0, 0.0),
+        (-1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, -1.0, 0.0),
+    ):
+        _try_add(np.array(card, dtype=np.float64))
+
+    if len(candidates) >= max_candidates or len(mesh.faces) == 0:
+        return candidates
+
+    normals = np.asarray(mesh.face_normals, dtype=np.float64)
+    areas = np.asarray(mesh.area_faces, dtype=np.float64)
+    valid = np.isfinite(areas) & (areas > 1e-9) & np.all(np.isfinite(normals), axis=1)
+    if not np.any(valid):
+        return candidates
+
+    v_norm = normals[valid]
+    v_area = areas[valid]
+    q_n = np.round(v_norm / 0.03).astype(np.int64)
+    uniq_q, inv = np.unique(q_n, axis=0, return_inverse=True)
+    n_bins = len(uniq_q)
+    bin_areas = np.bincount(inv, weights=v_area, minlength=n_bins)
+    bin_nx = np.bincount(inv, weights=v_norm[:, 0] * v_area, minlength=n_bins)
+    bin_ny = np.bincount(inv, weights=v_norm[:, 1] * v_area, minlength=n_bins)
+    bin_nz = np.bincount(inv, weights=v_norm[:, 2] * v_area, minlength=n_bins)
+
+    order = np.argsort(bin_areas)[::-1][:64]
+    clusters: list[list[object]] = []
+    for bi in order:
+        a_b = float(bin_areas[bi])
+        if a_b <= 1e-9:
+            continue
+        n_b = np.array([float(bin_nx[bi]), float(bin_ny[bi]), float(bin_nz[bi])], dtype=np.float64)
+        n_len = float(np.linalg.norm(n_b))
+        if n_len <= 1e-12:
+            continue
+        nb_u = n_b / n_len
+        merged_hit = False
+        for cl in clusters:
+            cl_n = cl[1]
+            assert isinstance(cl_n, np.ndarray)
+            na_u = cl_n / float(np.linalg.norm(cl_n))
+            if float(np.dot(na_u, nb_u)) >= cos_dedup:
+                cl[0] = float(cl[0]) + a_b  # type: ignore[arg-type]
+                cl[1] = cl_n + n_b
+                merged_hit = True
+                break
+        if not merged_hit:
+            clusters.append([a_b, n_b])
+
+    clusters.sort(key=lambda item: float(item[0]), reverse=True)  # type: ignore[arg-type]
+    for _, n_sum in clusters:
+        assert isinstance(n_sum, np.ndarray)
+        _try_add(n_sum)
+        if len(candidates) >= max_candidates:
+            break
+    return candidates
+
+
+def suggest_print_orientations(
+    mesh: trimesh.Trimesh,
+    *,
+    overhang_deg: float = 46.0,
+    first_layers_mm: float = 0.6,
+    max_bridge_mm: float = 15.0,
+    top_k: int = 3,
+) -> list[PrintOrientation]:
+    """Evaluate candidate downward print-face normals and rank orientations by overhang reduction and bed contact."""
+    if len(mesh.faces) == 0 or len(mesh.vertices) == 0 or top_k <= 0:
+        return []
+
+    candidates = _candidate_downward_normals(mesh, max_candidates=8)
+    if not candidates:
+        return []
+
+    base_verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = mesh.faces
+    target_down = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+    evaluated: list[tuple[np.ndarray, float, float, float]] = []
+    for n in candidates:
+        dot = float(np.clip(np.dot(n, target_down), -1.0, 1.0))
+        tilt_deg = math.degrees(math.acos(dot))
+        if dot > 1.0 - 1e-8:
+            rot_mesh = mesh
+            zmin = float(rot_mesh.bounds[0][2])
+        else:
+            rmat = _rotation_to_neg_z(n)
+            rot_verts = base_verts @ rmat.T
+            rot_verts[:, 2] -= float(rot_verts[:, 2].min())
+            rot_mesh = trimesh.Trimesh(vertices=rot_verts, faces=faces, process=False)
+            zmin = 0.0
+
+        down_mask = (rot_mesh.face_normals[:, 2] < -0.99) & (
+            rot_mesh.triangles[:, :, 2].max(axis=1) < zmin + 0.15
+        )
+        contact = float(rot_mesh.area_faces[down_mask].sum())
+        oh_rep = analyze_overhangs(
+            rot_mesh,
+            overhang_deg=overhang_deg,
+            first_layers_mm=first_layers_mm,
+            max_bridge_mm=max_bridge_mm,
+        )
+        evaluated.append((n, tilt_deg, contact, float(oh_rep.unsupported_area_mm2)))
+
+    _, _, base_contact, base_oh = evaluated[0]
+    min_oh = min(item[3] for item in evaluated)
+
+    results: list[PrintOrientation] = []
+    for n, tilt_deg, contact, oh in evaluated:
+        if tilt_deg < 1e-6:
+            improves = False
+        else:
+            improves_oh = (base_oh - oh) >= 10.0 - 1e-6
+            improves_contact = (
+                oh <= base_oh + 2.0 + 1e-6
+                and (contact - base_contact) >= 20.0 - 1e-6
+                and contact >= base_contact * 1.2 - 1e-6
+            )
+            improves = improves_oh or improves_contact
+
+        nu_tuple = (
+            round(float(n[0]), 4) + 0.0,
+            round(float(n[1]), 4) + 0.0,
+            round(float(n[2]), 4) + 0.0,
+        )
+        results.append(
+            PrintOrientation(
+                normal=nu_tuple,
+                tilt_from_current_deg=round(tilt_deg, 1),
+                bed_contact_mm2=round(contact, 1),
+                unsupported_overhang_mm2=round(oh, 2),
+                improves_current=improves,
+            )
+        )
+
+    def _rank_key(po: PrintOrientation) -> tuple[int, float, float, float]:
+        delta = max(0.0, po.unsupported_overhang_mm2 - min_oh)
+        band = 0 if delta <= 2.0 else int(math.ceil((delta - 2.0) / 2.0))
+        return (band, -po.bed_contact_mm2, po.unsupported_overhang_mm2, po.tilt_from_current_deg)
+
+    results.sort(key=_rank_key)
+    return results[:top_k]

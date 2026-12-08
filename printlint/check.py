@@ -12,6 +12,7 @@ from .geometry import (
     count_degenerate_faces,
     find_floating_islands,
     min_footprint_rect,
+    suggest_print_orientations,
 )
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
@@ -56,13 +57,19 @@ class Report:
         return round(10.0 * sum(checks.values()) / len(checks), 2) if checks else 0.0
 
     def to_dict(self) -> dict[str, Any]:
+        serialized_findings: list[dict[str, Any]] = []
+        for f in self.findings:
+            fd = asdict(f)
+            if fd.get("hint") is None:
+                fd.pop("hint", None)
+            serialized_findings.append(fd)
         return {
             "passed": self.passed,
             "score": self.score,
             "checks": self.by_check,
             "warnings": sum(1 for w in self.warnings if not w.ok),
             "metrics": self.metrics,
-            "findings": [asdict(f) for f in self.findings],
+            "findings": serialized_findings,
         }
 
 
@@ -312,7 +319,8 @@ def inspect_target(
             unsup_tot = 0.0
             bridge_tot = 0.0
             isl_tot = 0
-            for _, tm in eval_targets(ctx, f_key):
+            targets = eval_targets(ctx, f_key)
+            for _, tm in targets:
                 oh = analyze_overhangs(
                     tm,
                     overhang_deg=prof.max_overhang_deg,
@@ -326,6 +334,23 @@ def inspect_target(
             part_m["unsupported_overhang_mm2"] = round(unsup_tot, 2)
             part_m["bridged_area_mm2"] = round(bridge_tot, 2)
             part_m["floating_islands"] = isl_tot
+            if targets:
+                orientations = suggest_print_orientations(
+                    targets[0][1],
+                    overhang_deg=prof.max_overhang_deg,
+                    first_layers_mm=prof.first_layers_mm,
+                    max_bridge_mm=prof.max_bridge_mm,
+                )
+                part_m["suggested_orientations"] = [
+                    {
+                        "normal": list(o.normal),
+                        "tilt_from_current_deg": o.tilt_from_current_deg,
+                        "bed_contact_mm2": o.bed_contact_mm2,
+                        "unsupported_overhang_mm2": o.unsupported_overhang_mm2,
+                        "improves_current": o.improves_current,
+                    }
+                    for o in orientations
+                ]
     metrics["kind"] = "mesh"
     if load_errors:
         metrics["load_errors"] = load_errors

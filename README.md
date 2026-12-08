@@ -2,7 +2,7 @@
 
 Universal, CAD-engine-agnostic linter for 3D-printable meshes (`.stl`, `.3mf`, `.obj`), parametric CAD submissions, and sliced G-code (`.gcode`, `.gcode.3mf`).
 
-Rules live in code with explicit epistemic tiers — not brittle prose checklists. Works identically whether your model came from `build123d`, CadQuery, OpenSCAD, Blender, Fusion, or an LLM coding agent.
+Rules live in code with explicit epistemic tiers — not brittle prose checklists. Works identically whether your model came from `build123d`, CadQuery, SolidCraft, OpenSCAD, Blender, Fusion, or an LLM coding agent.
 
 ## Install
 
@@ -123,6 +123,15 @@ wall_loops = 4
 ### Optional Slicer Ground Truth (`--slicer`)
 
 If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer auto` (or `--slicer prusa|orca|bambu`) to get real sliced filament mass instead of the analytical heuristic. When no slicer binary is installed, `printlint` runs cleanly in pure Python.
+
+### SolidCraft MCP + `printlint` MCP
+
+Parametric CAD agents can pair **SolidCraft MCP** (authoring, parameter updates, and print-face export) with **`printlint` MCP** (`printlint mcp`) in a tight edit-verify loop:
+
+1. **Author & export** the part (and `.sc` design file) via SolidCraft MCP, choosing a flat print face for bed seating.
+2. **Lint with structured deltas** via `printlint_check`: failing CAD rules (`P001`, `P003`, `P005`, `P006`, `A001`) include a structured `hint` object (e.g. `deficit_mm`, `rotate_to_face_normal`, `worst_angle_deg`, `overlap_mm3`, `location`) so the agent can adjust exact SolidCraft parameters instead of guessing.
+3. **Optimize print orientation** via `printlint_inspect`: each part includes `suggested_orientations` ranked by unsupported overhang reduction and bed contact area, flagging candidates where `improves_current` is `true` so the agent can re-export onto that face normal.
+4. **Visually verify** internal pockets, walls, and assembly clearances via `printlint_render` (8-view Z-buffered contact sheet with cutaways).
 
 ## Blinded Judging & Benchmarks
 

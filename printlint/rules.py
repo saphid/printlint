@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import trimesh
@@ -56,6 +57,7 @@ class Finding:
     severity: str = "error"  # "error" | "warning"
     tier: int = 1
     location: tuple[float, float, float] | None = None
+    hint: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -348,6 +350,7 @@ def watertight(ctx: Context) -> Iterator[Finding]:
                     round(ix_vol, 3),
                     0.1,
                     tier=1,
+                    hint={"overlap_objects": [name_i, name_j], "overlap_mm3": round(ix_vol, 3)},
                 )
         else:
             obj_findings, _, _ = _check_one_watertight(f, m)
@@ -404,6 +407,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
             min_req = 50.0 if fp_area >= 100.0 else max(4.0, 0.4 * fp_area)
             ok = abs(zmin) <= BED_TOL_MM and contact >= min_req
             msg = f"z_min={zmin:.3f} mm, bed contact {contact:.0f} mm^2"
+            p003_hint: dict[str, Any] | None = None
             if not ok:
                 tilted = find_tilted_base_face(m, contact)
                 if tilted is not None:
@@ -411,6 +415,11 @@ def seated(ctx: Context) -> Iterator[Finding]:
                         f"; nearby planar face tilted {tilted.tilt_deg:.1f}° off Z=0 "
                         f"({tilted.area_mm2:.1f} mm²) — rotating onto that face improves bed contact"
                     )
+                    p003_hint = {
+                        "rotate_to_face_normal": list(tilted.normal),
+                        "tilt_deg": tilted.tilt_deg,
+                        "contact_area_mm2": tilted.area_mm2,
+                    }
             yield Finding(
                 "P003",
                 ok,
@@ -419,6 +428,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                 round(contact, 1),
                 round(min_req, 1),
                 tier=1,
+                hint=p003_hint,
             )
             # Tier-3 print-time stability advisory (slender tall part or tiny contact ratio)
             if ok and height > 25.0:
@@ -428,12 +438,18 @@ def seated(ctx: Context) -> Iterator[Finding]:
                     warn_msg = (
                         f"slender bed footprint (height/width={slenderness:.1f}, contact={contact_ratio:.0%}) — use a brim"
                     )
+                    warn_hint: dict[str, Any] | None = None
                     tilted = find_tilted_base_face(m, contact)
                     if tilted is not None:
                         warn_msg += (
                             f"; nearby planar face tilted {tilted.tilt_deg:.1f}° off Z=0 "
                             f"({tilted.area_mm2:.1f} mm²) — rotating onto that face improves bed contact"
                         )
+                        warn_hint = {
+                            "rotate_to_face_normal": list(tilted.normal),
+                            "tilt_deg": tilted.tilt_deg,
+                            "contact_area_mm2": tilted.area_mm2,
+                        }
                     yield Finding(
                         "P003",
                         False,
@@ -443,6 +459,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                         6.0,
                         severity="warning",
                         tier=3,
+                        hint=warn_hint,
                     )
 
 
@@ -553,6 +570,7 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
             )
             ok = rep.unsupported_area_mm2 <= lim
             worst = rep.worst
+            p005_hint: dict[str, Any] | None = None
             if not ok and worst is not None:
                 msg = (
                     f"unsupported overhang {rep.unsupported_area_mm2:.0f} mm^2 "
@@ -560,11 +578,29 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
                     f"loc {list(worst.location)})"
                 )
                 loc = worst.location
+                p005_hint = {
+                    "worst_kind": worst.kind,
+                    "worst_angle_deg": worst.angle_deg,
+                    "max_overhang_deg": prof.max_overhang_deg,
+                    "unsupported_area_mm2": rep.unsupported_area_mm2,
+                    "location": list(worst.location),
+                }
             else:
                 br_note = f", {rep.bridged_area_mm2:.0f} mm^2 bridged" if rep.bridged_area_mm2 > 1.0 else ""
                 msg = f"unsupported overhang {rep.unsupported_area_mm2:.0f} mm^2{br_note}"
                 loc = None
-            yield Finding("P005", ok, msg, label, rep.unsupported_area_mm2, lim, severity=sev, tier=2, location=loc)
+            yield Finding(
+                "P005",
+                ok,
+                msg,
+                label,
+                rep.unsupported_area_mm2,
+                lim,
+                severity=sev,
+                tier=2,
+                location=loc,
+                hint=p005_hint,
+            )
 
 
 @rule("P006", tier=2, severity="error", scope="profile")
@@ -579,6 +615,7 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
                 continue
             rep = analyze_wall_thickness(m, lim)
             ok = rep.thin_fraction <= 0.02
+            p006_hint: dict[str, Any] | None = None
             if not ok and rep.min_thickness_mm is not None and rep.thinnest_location is not None:
                 msg = (
                     f"{rep.thin_fraction:.1%} of surface thinner than {lim} mm "
@@ -589,7 +626,25 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
                 min_note = f" (min {rep.min_thickness_mm:.2f} mm)" if rep.min_thickness_mm is not None else ""
                 msg = f"{rep.thin_fraction:.1%} of surface thinner than {lim} mm{min_note}"
                 loc = None
-            yield Finding("P006", ok, msg, label, round(rep.thin_fraction, 4), 0.02, severity=sev, tier=2, location=loc)
+            if not ok and rep.min_thickness_mm is not None:
+                p006_hint = {
+                    "min_thickness_mm": round(rep.min_thickness_mm, 3),
+                    "required_mm": lim,
+                    "deficit_mm": round(max(0.0, lim - rep.min_thickness_mm), 3),
+                    "location": list(rep.thinnest_location) if rep.thinnest_location else None,
+                }
+            yield Finding(
+                "P006",
+                ok,
+                msg,
+                label,
+                round(rep.thin_fraction, 4),
+                0.02,
+                severity=sev,
+                tier=2,
+                location=loc,
+                hint=p006_hint,
+            )
 
 
 @rule("P007", tier=1, severity="error", scope="universal")
@@ -785,20 +840,29 @@ def no_collisions(ctx: Context) -> Iterator[Finding]:
         mans.append((name, man))
 
     worst, pair = 0.0, None
+    worst_labels: tuple[str, str] | None = None
     for i in range(len(mans)):
         for j in range(i + 1, len(mans)):
             ix = mans[i][1] ^ mans[j][1]
             v = 0.0 if ix.is_empty() else max(0.0, float(ix.volume()))
             if v > worst:
                 worst, pair = v, f"{mans[i][0]} x {mans[j][0]}"
+                worst_labels = (mans[i][0], mans[j][0])
+    ok = worst <= 1.0
+    a001_hint = (
+        {"overlap_instances": [worst_labels[0], worst_labels[1]], "overlap_mm3": round(worst, 3)}
+        if (not ok and worst_labels is not None)
+        else None
+    )
     yield Finding(
         "A001",
-        worst <= 1.0,
+        ok,
         f"max overlap {worst:.2f} mm^3 {pair or ''}".strip(),
         None,
         round(worst, 3),
         1.0,
         tier=1,
+        hint=a001_hint,
     )
 
 

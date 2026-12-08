@@ -872,6 +872,35 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
         _copy_sources(ctx.sub.root, work)
         cmd = _detect_rebuild_cmd(work, ctx)
         if cmd is None:
+            if (
+                not ctx.brief.rebuild_cmd
+                and not (work / "model.py").exists()
+                and not (work / "model.scad").exists()
+                and ctx.sub.root.is_dir()
+            ):
+                sc_files = sorted(
+                    p.name
+                    for p in ctx.sub.root.iterdir()
+                    if p.is_file() and p.suffix.lower() in {".sc", ".solidcraft"}
+                )
+                if sc_files:
+                    sc_name = sc_files[0]
+                    if shutil.which("solidcraft-cli") is None:
+                        return Finding(
+                            "M002",
+                            False,
+                            f"SolidCraft design file '{sc_name}' detected, but 'solidcraft-cli' is not installed "
+                            f"and no rebuild_cmd is configured — install solidcraft-cli or set rebuild_cmd in the "
+                            f'brief (e.g. ["solidcraft-cli", "export", "{sc_name}", ...])',
+                            tier=1,
+                        )
+                    return Finding(
+                        "M002",
+                        False,
+                        f"SolidCraft design file '{sc_name}' detected, but no rebuild_cmd is set in the brief — "
+                        f'set rebuild_cmd in the brief (e.g. ["solidcraft-cli", "export", "{sc_name}", ...])',
+                        tier=1,
+                    )
             return Finding("M002", False, "no model.py (or rebuild_cmd / model.scad)", tier=1)
         try:
             r = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=timeout_s)
