@@ -1,6 +1,6 @@
 [project]
 name = "printlint"
-version = "0.5.0"
+version = "0.5.1"
 description = "Universal executable linter for 3D-printable STLs, 3MFs, CAD submissions, and sliced G-code."
 readme = "README.md"
 license = "MIT"

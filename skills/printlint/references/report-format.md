@@ -1,6 +1,6 @@
 # printlint JSON report reference
 
-Shapes produced by printlint v0.5.0. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists.
+Shapes produced by printlint v0.5.1. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists.
 
 ## `printlint check <target> --json`
 
