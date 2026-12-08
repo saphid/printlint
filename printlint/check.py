@@ -179,7 +179,7 @@ def check(
     mode: str | None = None,
     multicolor: bool | None = None,
 ) -> Report:
-    """Check a submission directory, single mesh file (.stl/.3mf/.obj), or sliced G-code (.gcode/.gcode.3mf)."""
+    """Check a submission directory, single mesh file (.stl/.3mf/.obj/.step/.stp), or sliced G-code (.gcode/.gcode.3mf)."""
     target = Path(root)
     if isinstance(brief, (str, Path)):
         brief = load_brief(brief)
@@ -248,27 +248,41 @@ def check(
 
     # Optional Tier-2 real slicer integration
     if slicer != "off" and meshes:
-        found = find_slicer(slicer)
-        if found is None and slicer != "auto":
-            return Report([Finding("S000", False, f"requested slicer '{slicer}' is not installed", tier=2)])
-        if found is not None:
-            tot_sliced_g = 0.0
-            sliced_ok = True
-            for p in sub.parts:
-                stl_p = sub.root / p.file
-                if not stl_p.exists():
-                    sliced_ok = False
-                    break
-                res = slice_stl(stl_p, ctx.profile, preferred=slicer)
-                if res is None or res.analysis.filament_g is None:
-                    sliced_ok = False
-                    break
-                tot_sliced_g += res.analysis.filament_g * p.quantity
-            if sliced_ok:
-                ctx.slicer_mass_g = round(tot_sliced_g, 2)
-                ctx.slicer_engine = found[0]
-            elif slicer != "auto":
-                return Report([Finding("S000", False, f"requested slicer '{slicer}' failed to slice submission", tier=2)])
+        has_step_parts = any(Path(p.file).suffix.lower() in (".step", ".stp") for p in sub.parts)
+        if has_step_parts:
+            if slicer != "auto":
+                return Report(
+                    [
+                        Finding(
+                            "S000",
+                            False,
+                            f"requested slicer '{slicer}' does not support .step/.stp inputs directly; export .stl/.3mf or use --slicer off",
+                            tier=2,
+                        )
+                    ]
+                )
+        else:
+            found = find_slicer(slicer)
+            if found is None and slicer != "auto":
+                return Report([Finding("S000", False, f"requested slicer '{slicer}' is not installed", tier=2)])
+            if found is not None:
+                tot_sliced_g = 0.0
+                sliced_ok = True
+                for p in sub.parts:
+                    stl_p = sub.root / p.file
+                    if not stl_p.exists():
+                        sliced_ok = False
+                        break
+                    res = slice_stl(stl_p, ctx.profile, preferred=slicer)
+                    if res is None or res.analysis.filament_g is None:
+                        sliced_ok = False
+                        break
+                    tot_sliced_g += res.analysis.filament_g * p.quantity
+                if sliced_ok:
+                    ctx.slicer_mass_g = round(tot_sliced_g, 2)
+                    ctx.slicer_engine = found[0]
+                elif slicer != "auto":
+                    return Report([Finding("S000", False, f"requested slicer '{slicer}' failed to slice submission", tier=2)])
 
     findings = run_rules(ctx)
     if ctx.meshes:

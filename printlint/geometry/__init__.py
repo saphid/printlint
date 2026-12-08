@@ -19,6 +19,7 @@ from .io_3mf import _local_tag as _local_tag
 from .io_3mf import _parse_3mf_transform as _parse_3mf_transform
 from .io_3mf import _read_zip_limited as _read_zip_limited
 from .io_3mf import _unique_obj_name as _unique_obj_name
+from .io_step import load_step_objects_strict
 from .mesh import (
     TiltedBaseFace,
     aabb_distance,
@@ -74,6 +75,7 @@ __all__ = [
     "group_touching_objects",
     "load_mesh_objects_strict",
     "load_mesh_strict",
+    "load_step_objects_strict",
     "manifold_to_trimesh",
     "min_footprint_rect",
     "min_surface_distance",

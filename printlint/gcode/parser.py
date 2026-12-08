@@ -51,7 +51,7 @@ MAX_GCODE_TOTAL_BYTES = _DEFAULT_MAX_GCODE_TOTAL_BYTES
 MAX_GCODE_LINES = _DEFAULT_MAX_GCODE_LINES
 
 
-def _resolve_cap(name: str, local_val: int, default_val: int) -> int:
+def _resolve_cap(name: str, local_val: int | float, default_val: int) -> int:
     """Resolve cap constant via the `printlint.gcode` package namespace for monkeypatch compatibility."""
     pkg = sys.modules.get("printlint.gcode")
     if pkg is not None:
@@ -62,6 +62,8 @@ def _resolve_cap(name: str, local_val: int, default_val: int) -> int:
             coerced = int(pkg_val)
             if coerced != default_val:
                 return coerced
+    if isinstance(local_val, float) and not math.isfinite(local_val):
+        raise ValueError(f"{name} must be a finite cap, got {local_val!r}")
     return int(local_val)
 
 

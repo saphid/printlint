@@ -305,11 +305,16 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
 
 
 def load_mesh_objects_strict(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
-    """Load an STL/3MF/OBJ file preserving named scene objects with transforms applied.
+    """Load an STL/3MF/OBJ (or optional STEP/STP) file preserving named scene objects with transforms applied.
 
     Enforces the 50 MiB file cap, 500k total face cap across all objects, finite vertices,
     and per-object merge_vertices(merge_tex=False, merge_norm=False) without silent repair.
     """
+    if path.suffix.lower() in (".step", ".stp"):
+        from .io_step import load_step_objects_strict
+
+        return load_step_objects_strict(path)
+
     max_mesh_bytes = _get_cap("MAX_MESH_BYTES")
     max_mesh_faces = _get_cap("MAX_MESH_FACES")
 
@@ -365,7 +370,7 @@ def load_mesh_objects_strict(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
 
 
 def load_mesh_strict(path: Path) -> trimesh.Trimesh:
-    """Load an STL/3MF/OBJ mesh without silent auto-repair, enforcing size and triangle caps."""
+    """Load an STL/3MF/OBJ/STEP mesh without silent auto-repair, enforcing size and triangle caps."""
     objects = load_mesh_objects_strict(path)
     if len(objects) == 1:
         return objects[0][1]

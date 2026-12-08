@@ -95,12 +95,12 @@ def _cmd_profiles(as_json: bool) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="printlint",
-        description="Universal executable linter for 3D-printable STLs, 3MFs, CAD submissions, and sliced G-code.",
+        description="Universal executable linter for 3D-printable STLs, 3MFs, OBJs, optional STEP/STP B-reps, CAD submissions, and sliced G-code.",
     )
     sp = ap.add_subparsers(dest="cmd", required=True)
 
-    c = sp.add_parser("check", help="lint a mesh file, submission directory, or .gcode/.gcode.3mf")
-    c.add_argument("target", help="path to .stl/.3mf/.obj, submission directory, or .gcode/.gcode.3mf")
+    c = sp.add_parser("check", help="lint a mesh/STEP file, submission directory, or .gcode/.gcode.3mf")
+    c.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad]), submission directory, or .gcode/.gcode.3mf")
     c.add_argument("--brief", default=None, help="optional typed brief.toml (omit for universal printability mode)")
     c.add_argument("--rebuild", action="store_true", help="re-run CAD source (model.py / rebuild_cmd) and compare (M002)")
     c.add_argument("--printer", default=None, help="printer profile override (default: brief printer or p1s)")
@@ -127,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--json", action="store_true", help="emit structured JSON report")
 
     i = sp.add_parser("inspect", help="measure extents, volume, mass, bed contact, overhangs, or G-code metadata")
-    i.add_argument("target", help="path to .stl/.3mf/.obj, directory, or .gcode/.gcode.3mf")
+    i.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad]), directory, or .gcode/.gcode.3mf")
     i.add_argument("--printer", default=None)
     i.add_argument("--material", default=None)
     i.add_argument("--nozzle", type=float, default=None)
@@ -137,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--json", action="store_true")
 
     r = sp.add_parser("render", help="render an 8-view Z-buffered PNG contact sheet (or 4-view G-code toolpath)")
-    r.add_argument("target", help="path to .stl/.3mf/.obj, submission directory, or .gcode/.gcode.3mf")
+    r.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad]), submission directory, or .gcode/.gcode.3mf")
     r.add_argument("-o", "--out", default="preview.png")
     r.add_argument("--blind", action="store_true", help="omit filenames from header for blind judging")
     r.add_argument("--explode", action="store_true", help="explode multi-part assembled views")

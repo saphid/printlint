@@ -21,7 +21,7 @@ from .profiles import (
 
 ARCHETYPES = ("structural", "hybrid", "organic")
 MODES = ("cad", "advisory")
-MESH_SUFFIXES = (".stl", ".3mf", ".obj")
+MESH_SUFFIXES = (".stl", ".3mf", ".obj", ".step", ".stp")
 GCODE_SUFFIXES = (".gcode", ".gco", ".g")
 
 # Hardware keywords treated as secondary/ancillary to primary fasteners (bolts/screws/pins)

@@ -845,7 +845,7 @@ def _copy_sources(src_root: Path, dst_root: Path) -> None:
             shutil.copytree(
                 item,
                 dst_root / item.name,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", "*.stl", "*.3mf", "*.obj"),
+                ignore=shutil.ignore_patterns(".git", "__pycache__", *(f"*{ext}" for ext in MESH_SUFFIXES)),
             )
         elif item.is_file() and item.suffix.lower() not in MESH_SUFFIXES:
             shutil.copy2(item, dst_root / item.name)

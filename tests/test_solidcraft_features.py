@@ -355,7 +355,7 @@ def test_m002_rebuild_solidcraft_guidance_when_cli_present_but_no_rebuild_cmd(tm
 
 
 def test_review_regressions_finding_hashable_dims_short_list_and_multiobject_orientations(tmp_path):
-    """Regressions for R1 (short dims list), R2 (Finding with hint hashable), R3 (disjoint multi-object), R4 (50k cap)."""
+    """Regressions for R1 (short dims list), R2 (Finding with hint hashable), R3 (disjoint multi-object & 50k cap)."""
     from printlint.spec import Probe
 
     # R2: Finding with dict hint must remain hashable for set/dict consumers
@@ -385,7 +385,7 @@ def test_review_regressions_finding_hashable_dims_short_list_and_multiobject_ori
     assert "suggested_orientations" not in info_multi["parts"][0]
     assert info_multi["parts"][0]["unsupported_overhang_mm2"] > 100.0
 
-    # R4: Precomputed current_overhang_mm2 matches recomputed advisor output, and >50k-face mesh skips advisor
+    # R3: Precomputed current_overhang_mm2 matches recomputed advisor output, and >50k-face mesh skips advisor
     from printlint.geometry import analyze_overhangs
 
     t_mesh = _t_block_upside_down()

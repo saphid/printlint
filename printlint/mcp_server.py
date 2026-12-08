@@ -26,13 +26,13 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "printlint_check",
         "description": (
-            "Lint a 3D-printable mesh (.stl/.3mf/.obj), CAD submission directory, or sliced G-code "
-            "(.gcode/.gcode.3mf). Omit 'brief' for zero-brief universal printability mode."
+            "Lint a 3D-printable mesh (.stl/.3mf/.obj, or optional .step/.stp via printlint[cad]), "
+            "CAD submission directory, or sliced G-code (.gcode/.gcode.3mf). Omit 'brief' for zero-brief universal printability mode."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Path to mesh file, submission directory, or .gcode/.gcode.3mf"},
+                "target": {"type": "string", "description": "Path to mesh/STEP file, submission directory, or .gcode/.gcode.3mf"},
                 "brief": {"type": "string", "description": "Optional path to typed brief.toml"},
                 "rebuild": {"type": "boolean", "default": False, "description": "Re-run CAD source and compare (M002)"},
                 "printer": {"type": "string", "description": "Printer profile override (e.g. p2s, p1s, a1mini, mk4)"},
@@ -61,7 +61,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Path to mesh file, submission directory, or .gcode/.gcode.3mf"},
+                "target": {"type": "string", "description": "Path to mesh/STEP file, submission directory, or .gcode/.gcode.3mf"},
                 "printer": {"type": "string"},
                 "material": {"type": "string"},
                 "nozzle_mm": {"type": "number"},
@@ -78,7 +78,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Path to mesh file, submission directory, or .gcode/.gcode.3mf"},
+                "target": {"type": "string", "description": "Path to mesh/STEP file, submission directory, or .gcode/.gcode.3mf"},
                 "out": {"type": "string", "default": "preview.png", "description": "Output PNG file path"},
                 "blind": {"type": "boolean", "default": False},
                 "explode": {"type": "boolean", "default": False},

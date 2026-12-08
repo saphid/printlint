@@ -245,3 +245,30 @@ def test_fuzz_gcode_and_3mf_metadata_never_crash(tmp_path):
             assert isinstance(rep.to_dict(), dict)
         except (ValueError, SpecError, OSError):
             pass
+
+
+@pytest.mark.parametrize("bad_cap", [float("inf"), float("nan")])
+@pytest.mark.parametrize(
+    ("target_attr", "kind"),
+    [
+        ("printlint.gcode.MAX_GCODE_LINES", "gcode"),
+        ("printlint.gcode.parser.MAX_GCODE_LINES", "gcode"),
+        ("printlint.geometry.MAX_MESH_BYTES", "mesh"),
+        ("printlint.geometry.io_3mf.MAX_MESH_BYTES", "mesh"),
+    ],
+)
+def test_non_finite_safety_caps_raise_value_error(tmp_path, monkeypatch, bad_cap, kind, target_attr):
+    """Monkeypatching package or submodule safety caps to inf/nan must fail fast with ValueError."""
+    monkeypatch.setattr(target_attr, bad_cap)
+    if kind == "gcode":
+        g = tmp_path / "tiny.gcode"
+        g.write_text("G90\nG1 X10 Y10 Z0.2 E1.0\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="finite cap"):
+            parse_gcode(g)
+    else:
+        import trimesh
+
+        stl = tmp_path / "tiny.stl"
+        trimesh.creation.box(extents=[10.0, 10.0, 10.0]).export(stl)
+        with pytest.raises(ValueError, match="finite cap"):
+            load_mesh_objects_strict(stl)

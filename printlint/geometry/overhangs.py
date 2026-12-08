@@ -733,7 +733,6 @@ def suggest_print_orientations(
     max_bridge_mm: float = 15.0,
     top_k: int = 3,
     current_overhang_mm2: float | None = None,
-    current_contact_mm2: float | None = None,
 ) -> list[PrintOrientation]:
     """Evaluate candidate downward print-face normals and rank orientations by overhang reduction and bed contact."""
     if len(mesh.faces) == 0 or len(mesh.vertices) == 0 or top_k <= 0:
@@ -762,13 +761,10 @@ def suggest_print_orientations(
             rot_mesh = trimesh.Trimesh(vertices=rot_verts, faces=faces, process=False)
             zmin = 0.0
 
-        if is_current and current_contact_mm2 is not None:
-            contact = float(current_contact_mm2)
-        else:
-            down_mask = (rot_mesh.face_normals[:, 2] < -0.99) & (
-                rot_mesh.triangles[:, :, 2].max(axis=1) < zmin + 0.15
-            )
-            contact = float(rot_mesh.area_faces[down_mask].sum())
+        down_mask = (rot_mesh.face_normals[:, 2] < -0.99) & (
+            rot_mesh.triangles[:, :, 2].max(axis=1) < zmin + 0.15
+        )
+        contact = float(rot_mesh.area_faces[down_mask].sum())
 
         if is_current and current_overhang_mm2 is not None:
             oh_area = float(current_overhang_mm2)

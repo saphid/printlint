@@ -27,7 +27,7 @@ Score 0-10 on three things only:
 Reply with JSON only: {"score": <0-10 number>, "reasons": ["<short>", ...]}"""
 
 
-_MESH_NAME_RE = re.compile(r"[\w./-]+\.(?:stl|3mf|obj|gcode(?:\.3mf)?)", re.IGNORECASE)
+_MESH_NAME_RE = re.compile(r"[\w./-]+\.(?:stl|3mf|obj|step|stp|gcode(?:\.3mf)?)", re.IGNORECASE)
 
 
 def build_packet(root: str | Path, brief: Brief, report: Report, out_dir: str | Path) -> Path:
