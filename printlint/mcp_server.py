@@ -2,11 +2,15 @@
 
 Exposes printlint_check, printlint_inspect, printlint_render, printlint_rules, and
 printlint_profiles over standard newline-delimited JSON-RPC 2.0 stdio transport.
+Successful tool results carry the JSON payload as `structuredContent` next to the
+text block (list payloads are wrapped as `{"items": [...]}`), and `printlint_render`
+also returns the written PNG as an inline image block.
 Start with: `printlint mcp`
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 from pathlib import Path
@@ -19,7 +23,9 @@ from .render import render
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
-PROTOCOL_VERSION = "2024-11-05"
+PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
+MAX_RENDER_IMAGE_BYTES = 4 * 1024 * 1024
 SERVER_INFO = {"name": "printlint", "version": "0.5.1"}
 
 TOOLS: list[dict[str, Any]] = [
@@ -54,6 +60,18 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["target"],
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "passed": {"type": "boolean", "description": "True when no error-level check failed (strict result when strict=true)"},
+                "score": {"type": "number", "description": "0-100 progress score, not a gate"},
+                "checks": {"type": "object", "description": "Rule id -> pass/fail boolean map"},
+                "warnings": {"type": "integer", "description": "Count of failing warning-severity findings"},
+                "metrics": {"type": "object", "description": "Resolved profile, mode and geometry/G-code metrics"},
+                "findings": {"type": "array", "description": "Every check result with ok, severity, tier, message and optional hint"},
+            },
+            "additionalProperties": True,
+        },
     },
     {
         "name": "printlint_inspect",
@@ -71,6 +89,18 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["target"],
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "description": "Target kind: 'mesh' or 'gcode'"},
+                "profile": {"type": "object", "description": "Resolved printer/material profile"},
+                "parts": {"type": "array", "description": "Per-body measurements: extents_mm, volume_mm3, bed contact, suggested_orientations"},
+                "objects": {"type": "array", "description": "Per-object measurements"},
+                "est_total_mass_g": {"type": "number", "description": "Estimated total mass in grams"},
+                "gcode": {"type": "object", "description": "G-code stats for kind='gcode' targets"},
+            },
+            "additionalProperties": True,
+        },
     },
     {
         "name": "printlint_render",
@@ -85,16 +115,40 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["target"],
         },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute path of the written PNG contact sheet"},
+                "image_omitted": {"type": "string", "description": "'too large' when the PNG exceeds the inline image cap, so no image block is returned"},
+            },
+            "additionalProperties": True,
+        },
     },
     {
         "name": "printlint_rules",
         "description": "List every enforced printlint rule, probe, and epistemic tier (T1:math, T2:slice, T3:empirical).",
         "inputSchema": {"type": "object", "properties": {}},
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "rules": {"type": "array", "description": "Every enforced rule with id, severity, tier, scope and description"},
+                "probes": {"type": "array", "description": "Typed dimensional probes with id, tier and description"},
+            },
+            "additionalProperties": True,
+        },
     },
     {
         "name": "printlint_profiles",
         "description": "List built-in printer and material profiles.",
         "inputSchema": {"type": "object", "properties": {}},
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "printers": {"type": "object", "description": "Printer profile name -> bed size, nozzle, cooling and exclusion-zone settings"},
+                "materials": {"type": "object", "description": "Material profile name -> density, infill, temperature and limit settings"},
+            },
+            "additionalProperties": True,
+        },
     },
 ]
 
@@ -183,6 +237,21 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"unknown tool: {name}")
 
 
+def _render_image_block(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the rendered PNG as an MCP image block, or mark the payload when it exceeds the inline cap."""
+    path = payload.get("path")
+    if not isinstance(path, str):
+        return None
+    try:
+        if Path(path).stat().st_size > MAX_RENDER_IMAGE_BYTES:
+            payload["image_omitted"] = "too large"
+            return None
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    return {"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": "image/png"}
+
+
 def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     """Process a single JSON-RPC 2.0 MCP message. Returns response dict or None for notifications."""
     method = msg.get("method")
@@ -199,9 +268,12 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
     if method == "initialize":
+        params = msg.get("params") or {}
+        requested = params.get("protocolVersion")
+        version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
         return ok(
             {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "serverInfo": SERVER_INFO,
             }
@@ -218,9 +290,19 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
             return err(-32602, "invalid tools/call params")
         try:
             payload = call_tool(tool_name, tool_args)
-            return ok({"content": [{"type": "text", "text": json.dumps(payload, indent=2)}], "isError": False})
         except (SpecError, ValueError, KeyError, OSError) as e:
             return ok({"content": [{"type": "text", "text": json.dumps({"error": str(e)})}], "isError": True})
+        payload = json.loads(json.dumps(payload))
+        image_block = _render_image_block(payload) if tool_name == "printlint_render" and isinstance(payload, dict) else None
+        content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(payload, indent=2)}]
+        if image_block is not None:
+            content.append(image_block)
+        result: dict[str, Any] = {"content": content, "isError": False}
+        if isinstance(payload, dict):
+            result["structuredContent"] = payload
+        elif isinstance(payload, list):
+            result["structuredContent"] = {"items": payload}
+        return ok(result)
     return err(-32601, f"method not found: {method}")
 
 

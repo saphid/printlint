@@ -160,6 +160,8 @@ mcp_servers:
 
 Start a new session (or reload MCP servers with `/reload-mcp` or `/reload mcp`, depending on your Hermes version). Hermes exposes the tools as `mcp_printlint_printlint_check`, `mcp_printlint_printlint_inspect`, and so on. Check the connection with `hermes mcp test printlint`.
 
+Every MCP tool result includes the full JSON payload as `structuredContent` next to the text block, and `printlint_render` returns the rendered PNG as an inline image block for agents that can see images.
+
 **One copy for Codex, Claude Code and Hermes** — from a checkout of the tag:
 
 ```sh
