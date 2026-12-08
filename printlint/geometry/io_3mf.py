@@ -17,6 +17,9 @@ MAX_3MF_XML_BYTES = 64 * 1024 * 1024  # 64 MiB decompressed XML safety cap
 MAX_3MF_XML_ELEMENTS = 4_000_000  # pre-DOM XML tag cap (500k faces + vertices ~ 2M tags)
 MAX_3MF_COMPONENT_DEPTH = 32  # guard against deeply nested component trees
 MAX_3MF_COMPONENT_VISITS = 10_000  # guard against empty-node exponential fan-out
+MAX_STEP_BYTES = 16 * 1024 * 1024  # STEP B-rep is far denser to mesh than STL bytes suggest
+MAX_STEP_SECONDS = 120  # wall-clock limit for the isolated STEP import/tessellation child
+MAX_STEP_MEMORY_BYTES = 6 * 1024 * 1024 * 1024  # POSIX RLIMIT_AS (virtual) for the STEP child process
 
 _DEFAULT_CAPS: dict[str, int] = {
     "MAX_MESH_BYTES": MAX_MESH_BYTES,
@@ -25,6 +28,9 @@ _DEFAULT_CAPS: dict[str, int] = {
     "MAX_3MF_XML_ELEMENTS": MAX_3MF_XML_ELEMENTS,
     "MAX_3MF_COMPONENT_DEPTH": MAX_3MF_COMPONENT_DEPTH,
     "MAX_3MF_COMPONENT_VISITS": MAX_3MF_COMPONENT_VISITS,
+    "MAX_STEP_BYTES": MAX_STEP_BYTES,
+    "MAX_STEP_SECONDS": MAX_STEP_SECONDS,
+    "MAX_STEP_MEMORY_BYTES": MAX_STEP_MEMORY_BYTES,
 }
 
 _3MF_UNIT_SCALE_MM: dict[str, float] = {
@@ -310,7 +316,7 @@ def load_mesh_objects_strict(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
     Enforces the 50 MiB file cap, 500k total face cap across all objects, finite vertices,
     and per-object merge_vertices(merge_tex=False, merge_norm=False) without silent repair.
     """
-    if path.suffix.lower() in (".step", ".stp"):
+    if path.suffix.lower() in (".step", ".stp"):  # spec.CAD_SUFFIXES (not imported: geometry must not depend on spec)
         from .io_step import load_step_objects_strict
 
         return load_step_objects_strict(path)

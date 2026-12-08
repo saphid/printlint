@@ -21,7 +21,10 @@ from .profiles import (
 
 ARCHETYPES = ("structural", "hybrid", "organic")
 MODES = ("cad", "advisory")
-MESH_SUFFIXES = (".stl", ".3mf", ".obj", ".step", ".stp")
+MESH_SUFFIXES = (".stl", ".3mf", ".obj")
+# B-rep CAD inputs (optional printlint[cad]). Only accepted as an explicit single-file target or a
+# manifest-declared part: never auto-discovered, never reported as undeclared, never stripped from M002 rebuilds.
+CAD_SUFFIXES = (".step", ".stp")
 GCODE_SUFFIXES = (".gcode", ".gco", ".g")
 
 # Hardware keywords treated as secondary/ancillary to primary fasteners (bolts/screws/pins)
@@ -79,6 +82,10 @@ def is_mesh_path(path: Path) -> bool:
     if name.endswith(".gcode.3mf"):
         return False
     return path.suffix.lower() in MESH_SUFFIXES
+
+
+def is_cad_path(path: Path) -> bool:
+    return path.suffix.lower() in CAD_SUFFIXES
 
 
 @dataclass(frozen=True)
@@ -382,8 +389,8 @@ def load_submission(
     """Read a submission directory (`submission.json` or auto-discovered meshes) or a single mesh file."""
     target = Path(root)
     if target.is_file():
-        if not is_mesh_path(target):
-            raise SpecError(f"{target}: unsupported mesh file (expected {MESH_SUFFIXES})")
+        if not (is_mesh_path(target) or is_cad_path(target)):
+            raise SpecError(f"{target}: unsupported mesh file (expected {MESH_SUFFIXES + CAD_SUFFIXES})")
         return Submission(
             root=target.parent,
             parts=(Part(file=target.name, quantity=1),),

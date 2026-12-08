@@ -18,7 +18,7 @@ from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
 from .rules import Context, Finding, estimate_mass_g, eval_targets, load_scene_meshes, run_rules, scene_manifold_status
 from .slicer import find_slicer, slice_stl
-from .spec import MODES, Brief, SpecError, is_gcode_path, load_brief, load_submission
+from .spec import MODES, Brief, SpecError, is_cad_path, is_gcode_path, load_brief, load_submission
 
 
 @dataclass
@@ -248,7 +248,7 @@ def check(
 
     # Optional Tier-2 real slicer integration
     if slicer != "off" and meshes:
-        has_step_parts = any(Path(p.file).suffix.lower() in (".step", ".stp") for p in sub.parts)
+        has_step_parts = any(is_cad_path(Path(p.file)) for p in sub.parts)
         if has_step_parts:
             if slicer != "auto":
                 return Report(
@@ -256,7 +256,7 @@ def check(
                         Finding(
                             "S000",
                             False,
-                            f"requested slicer '{slicer}' does not support .step/.stp inputs directly; export .stl/.3mf or use --slicer off",
+                            f"printlint does not pass .step/.stp files to external slicers (requested '{slicer}'); export .stl/.3mf or use --slicer off",
                             tier=2,
                         )
                     ]

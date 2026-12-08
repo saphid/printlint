@@ -3,25 +3,106 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
+import printlint.geometry.io_step as io_step
 from printlint import check, inspect_target
 from printlint.geometry import load_mesh_objects_strict, load_step_objects_strict, trimesh_to_manifold
-from printlint.profiles import resolve_profile
+from printlint.probes import _copy_sources
 from printlint.render import render
-from printlint.slicer import slice_stl
-from printlint.spec import is_mesh_path
+from printlint.spec import is_cad_path, is_mesh_path, load_submission
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_is_mesh_path_accepts_step_and_stp():
-    assert is_mesh_path(Path("bracket.step"))
-    assert is_mesh_path(Path("bracket.STEP"))
-    assert is_mesh_path(Path("bracket.stp"))
-    assert is_mesh_path(Path("bracket.STP"))
+def _box_stl(path: Path) -> None:
+    import trimesh
+
+    trimesh.creation.box(extents=[20.0, 20.0, 10.0]).export(path)
+
+
+def test_step_is_cad_path_not_auto_discovered_mesh():
+    for name in ("bracket.step", "bracket.STEP", "bracket.stp", "bracket.STP"):
+        assert is_cad_path(Path(name))
+        assert not is_mesh_path(Path(name))
+
+
+def test_step_next_to_stl_does_not_change_discovery_or_undeclared(tmp_path):
+    """A reference STEP kept beside its STL export must not double-count parts or trigger M003."""
+    _box_stl(tmp_path / "part.stl")
+    (tmp_path / "part.step").write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+
+    auto = load_submission(tmp_path, require_manifest=False)
+    assert [p.file for p in auto.parts] == ["part.stl"]
+
+    (tmp_path / "submission.json").write_text(json.dumps({"parts": [{"file": "part.stl"}]}), encoding="utf-8")
+    declared = load_submission(tmp_path)
+    assert declared.undeclared_files == ()
+
+    # Explicit single-file STEP target is still accepted.
+    single = load_submission(tmp_path / "part.step")
+    assert [p.file for p in single.parts] == ["part.step"]
+
+
+def test_m002_rebuild_sandbox_keeps_vendor_step_inputs(tmp_path):
+    src = tmp_path / "src"
+    (src / "vendor").mkdir(parents=True)
+    (src / "vendor" / "motor_ref.step").write_text("x", encoding="utf-8")
+    (src / "insert_ref.STEP").write_text("x", encoding="utf-8")
+    (src / "model.py").write_text("print('hi')\n", encoding="utf-8")
+    (src / "part.stl").write_text("solid x\nendsolid x\n", encoding="utf-8")
+    (src / "vendor" / "old.3mf").write_text("x", encoding="utf-8")
+    dst = tmp_path / "dst"
+    dst.mkdir()
+
+    _copy_sources(src, dst)
+
+    assert (dst / "vendor" / "motor_ref.step").exists()
+    assert (dst / "insert_ref.STEP").exists()
+    assert (dst / "model.py").exists()
+    assert not (dst / "part.stl").exists()
+    assert not (dst / "vendor" / "old.3mf").exists()
+
+
+def _fake_cad_worker(monkeypatch, code: str) -> None:
+    monkeypatch.setattr(io_step, "_cad_extra_importable", lambda: True)
+    monkeypatch.setattr(io_step, "_worker_argv", lambda: [sys.executable, "-c", code])
+
+
+def test_step_worker_crash_maps_to_value_error(tmp_path, monkeypatch):
+    """A segfaulting/aborting OCCT child must surface as ValueError, never kill the parent."""
+    step_file = tmp_path / "boom.step"
+    step_file.write_text("ISO-10303-21;\n", encoding="utf-8")
+    _fake_cad_worker(monkeypatch, "import os; os.abort()")
+    with pytest.raises(ValueError, match="crashed or exceeded"):
+        load_step_objects_strict(step_file)
+
+    rep = check(step_file)
+    assert any(f.rule == "M001" and not f.ok and "crashed" in f.message for f in rep.findings)
+
+
+def test_step_worker_timeout_maps_to_value_error(tmp_path, monkeypatch):
+    step_file = tmp_path / "slow.step"
+    step_file.write_text("ISO-10303-21;\n", encoding="utf-8")
+    _fake_cad_worker(monkeypatch, "import time; time.sleep(30)")
+    monkeypatch.setattr("printlint.geometry.MAX_STEP_SECONDS", 1)
+    with pytest.raises(ValueError, match="time limit"):
+        load_step_objects_strict(step_file)
+
+
+def test_step_byte_cap_is_stricter_than_mesh_cap(tmp_path, monkeypatch):
+    step_file = tmp_path / "dense.step"
+    step_file.write_bytes(b"A" * 4096)
+    monkeypatch.setattr("printlint.geometry.MAX_STEP_BYTES", 1024)
+    monkeypatch.setattr(io_step, "_worker_argv", lambda: pytest.fail("worker must not start"))
+    with pytest.raises(ValueError, match="STEP cap"):
+        load_step_objects_strict(step_file)
 
 
 def test_step_missing_cad_extra_gives_clean_m001_and_value_error(tmp_path, monkeypatch):
@@ -166,22 +247,33 @@ def test_step_multi_solid_touching_and_overlapping_assemblies(tmp_path):
     assert p001_fails[0].hint["overlap_mm3"] > 1000.0
 
 
-def test_step_malformed_and_no_solids_fail_cleanly(tmp_path, capsys):
+def test_step_malformed_and_no_solids_fail_cleanly(tmp_path):
     build123d = pytest.importorskip("build123d")
 
     bad_step = tmp_path / "malformed.step"
     bad_step.write_text("not a valid step file\n", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="no 3D solids"):
+    with pytest.raises(ValueError, match="unreadable or contains no 3D solids"):
         load_mesh_objects_strict(bad_step)
 
     rep_bad = check(bad_step)
     assert not rep_bad.passed
     assert any(f.rule == "M001" and not f.ok for f in rep_bad.findings)
 
-    # Ensure OCCT stdout spam did not leak onto stdout (protects --json and MCP stdio)
-    captured = capsys.readouterr()
-    assert "ERR StepFile" not in captured.out
+    # OCCT writes parse errors straight to fd 1 from C++, which capsys cannot see. Run the real CLI in a
+    # subprocess and require its stdout to be pure JSON (protects --json and MCP stdio).
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(REPO_ROOT), env.get("PYTHONPATH")]))
+    proc = subprocess.run(
+        [sys.executable, "-m", "printlint.cli", "check", str(bad_step), "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+        check=False,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["passed"] is False
 
     # Face-only STEP (valid STEP syntax, zero 3D solids)
     face = build123d.Face.make_rect(20.0, 20.0)
@@ -236,5 +328,32 @@ def test_step_slicer_graceful_and_submission_manifest(tmp_path):
     assert not rep_explicit.passed
     assert any(f.rule == "S000" and not f.ok and ".step" in f.message for f in rep_explicit.findings)
 
-    # slice_stl directly returns None for .step
-    assert slice_stl(step_file, resolve_profile("p1s", "pla"), preferred="auto") is None
+
+def test_step_tolerance_is_absolute_mm_on_curved_bottom(tmp_path):
+    """A 1 mm-sag spherical bottom must keep sub-0.5% volume error and stay watertight (pole artifacts dropped)."""
+    bd = pytest.importorskip("build123d")
+
+    radius, sag = 50.0, 1.0
+    sphere_r = (radius * radius + sag * sag) / (2.0 * sag)
+    cyl = bd.Solid.make_cylinder(radius, 10.0)
+    sphere = bd.Solid.make_sphere(sphere_r).move(bd.Location((0.0, 0.0, sphere_r - sag)))
+    cap = sphere.intersect(bd.Solid.make_cylinder(radius, sag).move(bd.Location((0.0, 0.0, -sag))))
+    cap = cap[0] if isinstance(cap, list) else cap
+    puck = cyl.fuse(cap)
+    step_file = tmp_path / "puck.step"
+    bd.export_step(puck, str(step_file))
+
+    (_, mesh), = load_step_objects_strict(step_file)
+    assert mesh.is_watertight and mesh.is_winding_consistent
+    assert float(mesh.volume) == pytest.approx(float(puck.volume), rel=5e-3)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="RLIMIT_AS is POSIX-only")
+def test_step_memory_limit_fails_cleanly(tmp_path, monkeypatch):
+    bd = pytest.importorskip("build123d")
+
+    step_file = tmp_path / "box.step"
+    bd.export_step(bd.Solid.make_box(10.0, 10.0, 10.0), str(step_file))
+    monkeypatch.setattr("printlint.geometry.MAX_STEP_MEMORY_BYTES", 128 * 1024 * 1024)
+    with pytest.raises(ValueError):
+        load_step_objects_strict(step_file)

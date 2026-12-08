@@ -55,8 +55,6 @@ def slice_stl(
     timeout_s: int = 120,
 ) -> SliceResult | None:
     """Headlessly slice one STL/3MF/OBJ to temporary G-code and return parsed ground-truth metrics."""
-    if stl_path.suffix.lower() in (".step", ".stp"):
-        return None
     found = find_slicer(preferred)
     if found is None:
         return None
