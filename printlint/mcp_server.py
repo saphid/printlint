@@ -29,7 +29,7 @@ PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
 MAX_RENDER_IMAGE_BYTES = 4 * 1024 * 1024  # raw PNG bytes (base64 adds ~33%)
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-SERVER_INFO = {"name": "printlint", "version": "0.5.1"}
+SERVER_INFO = {"name": "printlint", "version": "0.5.2"}
 
 TOOLS: list[dict[str, Any]] = [
     {

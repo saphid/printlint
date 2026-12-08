@@ -141,12 +141,12 @@ Parametric CAD agents can pair **SolidCraft MCP** (authoring, parameter updates,
 
 ## Agent Skill and MCP Setup
 
-[`skills/printlint/`](skills/printlint/SKILL.md) is an [Agent Skills](https://agentskills.io/specification) folder that tells an agent when and how to run `printlint` (check before export/print and after slicing, read tiers and `hint`s, iterate until exit code 0). The same folder works in [Hermes Agent](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills), Claude Code and Codex. Install the CLI first (`pip install "git+https://github.com/saphid/printlint@v0.5.1"`, see [Install](#install)), then install the skill pinned to the same release tag (v0.5.1 is the first release that ships it). Read the skill before you install it.
+[`skills/printlint/`](skills/printlint/SKILL.md) is an [Agent Skills](https://agentskills.io/specification) folder that tells an agent when and how to run `printlint` (check before export/print and after slicing, read tiers and `hint`s, iterate until exit code 0). The same folder works in [Hermes Agent](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills), Claude Code and Codex. Install the CLI first (`pip install "git+https://github.com/saphid/printlint@v0.5.2"`, see [Install](#install)), then install the skill pinned to the same release tag (v0.5.1 is the first release that ships it). Read the skill before you install it.
 
 **Hermes Agent** — install from the tag-pinned URL. Hermes security-scans the bundle; recent Hermes versions also fetch the linked `references/` file, while older ones install `SKILL.md` only (for those, use the checkout route below and point `skills.external_dirs` at `~/.agents/skills`):
 
 ```sh
-hermes skills install https://raw.githubusercontent.com/saphid/printlint/v0.5.1/skills/printlint/SKILL.md
+hermes skills install https://raw.githubusercontent.com/saphid/printlint/v0.5.2/skills/printlint/SKILL.md
 ```
 
 Then add the MCP server (optional; the skill also works through the CLI). Either run `hermes mcp add printlint --command printlint --args mcp`, or add this to `~/.hermes/config.yaml`:
@@ -165,7 +165,7 @@ Every successful MCP result from `printlint_check`, `printlint_inspect`, `printl
 **One copy for Codex, Claude Code and Hermes** — from a checkout of the tag:
 
 ```sh
-git clone --depth 1 --branch v0.5.1 https://github.com/saphid/printlint printlint-src
+git clone --depth 1 --branch v0.5.2 https://github.com/saphid/printlint printlint-src
 mkdir -p ~/.agents/skills ~/.claude/skills
 cp -R printlint-src/skills/printlint ~/.agents/skills/   # Codex reads ~/.agents/skills
 cp -R printlint-src/skills/printlint ~/.claude/skills/   # Claude Code reads ~/.claude/skills
