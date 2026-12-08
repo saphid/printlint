@@ -64,7 +64,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "passed": {"type": "boolean", "description": "True when no error-level check failed (strict result when strict=true)"},
-                "score": {"type": "number", "description": "0-100 progress score, not a gate"},
+                "score": {"type": "number", "description": "0-10 score (10 x fraction of checks passed); progress only, not a gate"},
                 "checks": {"type": "object", "description": "Rule id -> pass/fail boolean map"},
                 "warnings": {"type": "integer", "description": "Count of failing warning-severity findings"},
                 "metrics": {"type": "object", "description": "Resolved profile, mode and geometry/G-code metrics"},
@@ -95,7 +95,7 @@ TOOLS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "description": "Target kind: 'mesh' or 'gcode'"},
                 "profile": {"type": "object", "description": "Resolved printer/material profile"},
                 "parts": {"type": "array", "description": "Per-body measurements: extents_mm, volume_mm3, bed contact, suggested_orientations"},
-                "objects": {"type": "array", "description": "Per-object measurements"},
+                "objects": {"type": "array", "description": "Named scene objects found in the target (e.g. 3MF object names)"},
                 "est_total_mass_g": {"type": "number", "description": "Estimated total mass in grams"},
                 "gcode": {"type": "object", "description": "G-code stats for kind='gcode' targets"},
             },
