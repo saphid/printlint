@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs Python 3.11+ and the printlint CLI (pip). STEP needs printlint[cad]. MCP server optional.
 metadata:
   author: SAPHID (saphid)
-  version: "0.6.0"
+  version: "0.6.1"
   hermes:
     category: 3d-printing
     tags: [3d-printing, cad, stl, 3mf, step, gcode, mcp, linting]
@@ -27,8 +27,8 @@ printlint is an executable linter for 3D-printable meshes (`.stl`, `.3mf`, `.obj
 Install the CLI pinned to a release (STEP support is the optional `cad` extra):
 
 ```sh
-pip install "git+https://github.com/saphid/printlint@v0.6.0"
-pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.6.0"  # adds .step/.stp
+pip install "git+https://github.com/saphid/printlint@v0.6.1"
+pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.6.1"  # adds .step/.stp
 ```
 
 Optional MCP server (same checks as tools instead of shell calls): run `printlint mcp` as a stdio server named `printlint`. It exposes `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_orient`, `printlint_rules` and `printlint_profiles`. Hermes registers them as `mcp_printlint_printlint_check` and so on. Setup snippets for Hermes, Claude Code and Codex are in the printlint README, section "Agent Skill and MCP Setup".
@@ -79,7 +79,7 @@ Built-in printers: `p2s`, `p1s` (default), `x1c`, `a1`, `a1mini`, `mk4`, `ender3
 6. For assemblies and internal features, render `printlint render <target> -o preview.png` and look at the image before you hand off. Add `--from-check` to mark every failing finding's `location` on the image.
 7. After slicing, run `check` on the `.gcode` / `.gcode.3mf` with the same `--printer` and `--material` (G001–G013 readback rules, including AMS material mixes, flush waste, bed plate type and missing brims). Add `--multicolor` for intentional AMS/filament changes, and `--plate N` to check one plate.
 
-For full CAD submissions (`submission.json`, parametric source, `--rebuild`), follow the [CAD agent prompt template](https://github.com/saphid/printlint/blob/v0.6.0/docs/cad-agent-prompt.md). For a SolidCraft MCP + printlint MCP edit loop, see the [README section](https://github.com/saphid/printlint/blob/v0.6.0/README.md#solidcraft-mcp--printlint-mcp).
+For full CAD submissions (`submission.json`, parametric source, `--rebuild`), follow the [CAD agent prompt template](https://github.com/saphid/printlint/blob/v0.6.1/docs/cad-agent-prompt.md). For a SolidCraft MCP + printlint MCP edit loop, see the [README section](https://github.com/saphid/printlint/blob/v0.6.1/README.md#solidcraft-mcp--printlint-mcp).
 
 ## Pitfalls
 

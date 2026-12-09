@@ -8,8 +8,9 @@ import math
 import re
 import sys
 import zipfile
+from array import array
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -420,6 +421,70 @@ def _interpolate_arc(
     return [(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]) for k in range(len(pts) - 1)]
 
 
+# Marker-less scarf-seam fallback (G-code without `;Z:` / `; Z_HEIGHT:` layer markers).
+_RAMP_STEP_MAX_MM = 0.03  # scarf ramps climb in ~0.01-0.02 mm steps; real layers (even adaptive) are >= 0.04 apart
+_RAMP_LEN_RATIO = 0.5  # a ramp level extrudes well under half of its neighbouring real layer
+_MAX_NON_PLANAR_CANDIDATES = 200_000
+
+
+def _scarf_layer_map(level_len: dict[float, float]) -> tuple[dict[float, float], dict[float, float]]:
+    """Map scarf-ramp Z levels onto the real layer they belong to, for G-code without layer Z markers.
+
+    Real layers carry most of the extrusion at their Z; a scarf seam adds a run of finely spaced, lightly extruded
+    Z levels just below the layer top. A level is a ramp step when a neighbour sits within ``_RAMP_STEP_MAX_MM`` and a
+    level less than one layer height above it extrudes at least twice as much; it maps to the nearest real layer above.
+    The layer height is local (the gap between the heavily extruded layers around a level), so mixed heights such as
+    0.2 mm walls under a 0.08 mm adaptive dome each use their own. Returns ``(ramp_z -> layer_z, layer_z -> height)``;
+    empty maps when no scarf ramps are found.
+    """
+    levels = sorted(z for z in level_len if z > 0.0)
+    if len(levels) < 3:
+        return {}, {}
+    # Skip the first layer: a brim can make it far longer than any other and hide every real layer above it.
+    peak = max(level_len[z] for z in levels[1:])
+    majors = [z for z in levels if level_len[z] >= 0.2 * peak]
+    gaps = [round(b - a, 3) for a, b in zip(majors, majors[1:], strict=False) if 0.04 <= b - a <= 1.0]
+    if not gaps:
+        return {}, {}
+    default_h = float(np.median(gaps))
+    major_zs = np.asarray(majors)
+
+    def local_h(z: float) -> float:
+        k = int(np.searchsorted(major_zs, z, side="right"))  # first heavy layer strictly above z
+        if 1 <= k < len(major_zs) and 0.04 <= major_zs[k] - major_zs[k - 1] <= 1.0:
+            # Trust the gap only when everything between the two heavy layers looks alike (ramp steps). A short,
+            # narrow neck of real layers between two plates stands out from its own ramp steps, so it keeps the
+            # median height instead of being folded into the plate above.
+            mid = [level_len[w] for w in levels if major_zs[k - 1] < w < major_zs[k]]
+            if not mid or max(mid) <= 4.0 * float(np.median(mid)):
+                return float(round(major_zs[k] - major_zs[k - 1], 3))
+        return default_h
+
+    ramp: dict[float, float] = {}
+    zs = np.asarray(levels)
+    for i, z in enumerate(levels):
+        near = min((levels[j] - z if j > i else z - levels[j]) for j in (i - 1, i + 1) if 0 <= j < len(levels))
+        if near > _RAMP_STEP_MAX_MM + 1e-6:
+            continue
+        # Look strictly under one layer height up: a ramp step always has its real layer closer than that, while a
+        # real layer one full layer below a bigger one (a peg's top under a wider plate) is never folded into it.
+        h = local_h(z)
+        hi = int(np.searchsorted(zs, z + h - 0.005, side="right"))  # Zs are rounded to 0.01 mm
+        if hi > i + 1 and level_len[z] < _RAMP_LEN_RATIO * max(level_len[w] for w in levels[i + 1 : hi]):
+            ramp[z] = h
+
+    real = np.asarray([z for z in levels if z not in ramp])
+    mapping: dict[float, float] = {}
+    bands: dict[float, float] = {}
+    for z, h in ramp.items():
+        k = int(np.searchsorted(real, z))
+        if k < len(real) and real[k] - z <= h + _LAYER_BAND_TOL_MM:
+            top = float(real[k])
+            mapping[z] = top
+            bands[top] = max(bands.get(top, 0.0), h)
+    return mapping, bands
+
+
 def _iter_lines(text: str) -> Iterator[str]:
     """Yield lines from `text` without copying the full buffer, handling LF, CRLF, and standalone CR."""
     n = len(text)
@@ -504,6 +569,14 @@ def _parse_gcode_text(
     linear_moves = 0
     layer_zs: list[float] = []
     layer_times: dict[float, float] = {}
+    level_len: dict[float, float] = {}  # extruded XY length per raw layer Z, for the marker-less scarf fallback
+    # Non-planar moves seen before any layer marker, re-judged after the fallback. Flat rows of
+    # (z, nz, |dz|, angle_deg, x, y, run); a run is a back-to-back chain of such moves, np_run_lo/hi hold its Z span.
+    np_candidates = array("d")
+    np_run_lo = array("d")
+    np_run_hi = array("d")
+    np_run_open = False
+    np_overflow = False
     # Current slicer layer marker. Extrusions inside (marker_z - layer height, marker_z] belong to that
     # layer even when their own Z varies (scarf-joint seams ramp Z within one planar layer).
     marker_z: float | None = None
@@ -795,9 +868,11 @@ def _parse_gcode_text(
 
         if in_flush:
             # AMS flush/purge moves go to the purge chute; they are not part of any printed layer.
+            np_run_open = False
             x, y, z = nx, ny, nz
             continue
 
+        is_candidate = False
         if extruding:
             dz = nz - z
             if nz < 0.0:
@@ -832,6 +907,18 @@ def _parse_gcode_text(
                     max_non_planar_angle = ang_deg
                 if first_non_planar_loc is None:
                     first_non_planar_loc = (round(nx, 1), round(ny, 1), round(nz, 2))
+                if not layer_seen:
+                    if len(np_candidates) < _MAX_NON_PLANAR_CANDIDATES * 7:
+                        if np_run_open:
+                            np_run_lo[-1] = min(np_run_lo[-1], z, nz)
+                            np_run_hi[-1] = max(np_run_hi[-1], z, nz)
+                        else:
+                            np_run_lo.append(min(z, nz))
+                            np_run_hi.append(max(z, nz))
+                        np_candidates.extend((z, nz, abs_dz, ang_deg, nx, ny, len(np_run_lo) - 1))
+                        is_candidate = True
+                    else:
+                        np_overflow = True
 
             if nz > 0.0 or nz < -0.5:
                 if cmd in ("G2", "G3"):
@@ -840,6 +927,7 @@ def _parse_gcode_text(
                     linear_moves += 1
 
                 rz = round(marker_z, 2) if marker_z is not None and _in_marker_layer(nz) else round(nz, 2)
+                level_len.setdefault(rz, 0.0)  # Z+E-only moves still make a layer the fallback may fold
                 if not layer_zs or abs(layer_zs[-1] - rz) > 0.02:
                     layer_zs.append(rz)
 
@@ -868,6 +956,7 @@ def _parse_gcode_text(
                     elif feature == "model":
                         model_len += seg_len
                     layer_times[rz] = layer_times.get(rz, 0.0) + seg_len / max(feed_mm_min / 60.0, 1.0)
+                    level_len[rz] = level_len.get(rz, 0.0) + seg_len
                     seg_seen += 1
                     if seg_seen % seg_stride == 0:
                         segments.append(
@@ -884,7 +973,48 @@ def _parse_gcode_text(
                                 segments = segments[::2]
                                 seg_stride *= 2
 
+        if extruding or (nx, ny, nz) != (x, y, z):
+            np_run_open = is_candidate  # travel or a planar extrusion ends a run; feed-rate-only or retract lines don't
         x, y, z = nx, ny, nz
+
+    if not layer_seen:
+        # No `;Z:` / `; Z_HEIGHT:` markers (stripped or marker-less G-code): fold scarf-seam ramp steps into
+        # the layer above them, as the marker band does for marker-carrying files.
+        zmap, ramp_bands = _scarf_layer_map(level_len)
+        if zmap:
+            layer_zs = [zmap.get(lz, lz) for lz in layer_zs]
+            merged_times: dict[float, float] = {}
+            for lz, t in layer_times.items():
+                key = zmap.get(lz, lz)
+                merged_times[key] = merged_times.get(key, 0.0) + t
+            layer_times = merged_times
+            segments = [replace(s, z=zmap[s.z]) if s.z in zmap else s for s in segments]
+            support_interface_zs = {zmap.get(sz, sz) for sz in support_interface_zs}
+            if not np_overflow:
+                non_planar_moves = 0
+                max_non_planar_dz = max_non_planar_angle = 0.0
+                first_non_planar_loc = None
+                for k in range(0, len(np_candidates), 7):
+                    cz, cnz, c_dz, c_ang, cx, cy, c_run = np_candidates[k : k + 7]
+                    rz0, rz1 = round(cz, 2), round(cnz, 2)
+                    run_lo, run_hi = np_run_lo[int(c_run)], np_run_hi[int(c_run)]
+                    # A scarf ramp touches a folded level, and its whole run climbs under one layer and ends at the top.
+                    top = zmap.get(rz1, rz1)
+                    band = ramp_bands.get(top, 0.0)
+                    if (
+                        (rz0 in zmap or rz1 in zmap)
+                        and run_hi - run_lo <= band + _LAYER_BAND_TOL_MM
+                        and abs(run_hi - top) <= _LAYER_BAND_TOL_MM
+                    ):
+                        lo_z = top - band - _LAYER_BAND_TOL_MM
+                        hi_z = top + _LAYER_BAND_TOL_MM
+                        if lo_z <= cz <= hi_z and lo_z <= cnz <= hi_z:
+                            continue
+                    non_planar_moves += 1
+                    max_non_planar_dz = max(max_non_planar_dz, c_dz)
+                    max_non_planar_angle = max(max_non_planar_angle, c_ang)
+                    if first_non_planar_loc is None:
+                        first_non_planar_loc = (round(cx, 1), round(cy, 1), round(cnz, 2))
 
     uniq_layers = sorted(set(layer_zs))
     layer_h: float | None = None

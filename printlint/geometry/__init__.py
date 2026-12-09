@@ -23,6 +23,7 @@ from .io_3mf import _local_tag as _local_tag
 from .io_3mf import _parse_3mf_transform as _parse_3mf_transform
 from .io_3mf import _read_zip_limited as _read_zip_limited
 from .io_3mf import _unique_obj_name as _unique_obj_name
+from .io_3mf import write_3mf_objects as write_3mf_objects
 from .io_step import load_step_objects_strict
 from .mesh import (
     TiltedBaseFace,

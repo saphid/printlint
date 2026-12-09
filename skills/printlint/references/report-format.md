@@ -1,6 +1,6 @@
 # printlint JSON report reference
 
-Shapes produced by printlint v0.6.0. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. Over MCP, when `tools/list` shows an `outputSchema` for a tool, its successful results also include this JSON as `structuredContent` (check, inspect, rules, profiles), and `printlint_render` returns the rendered PNG as an inline image block (`printlint render part.stl --from-check` or MCP `from_check: true` draws each failing finding's `location` on it as a red error or yellow warning marker; `--annotate report.json` uses a saved report).
+Shapes produced by printlint v0.6.1. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. Over MCP, when `tools/list` shows an `outputSchema` for a tool, its successful results also include this JSON as `structuredContent` (check, inspect, rules, profiles), and `printlint_render` returns the rendered PNG as an inline image block (`printlint render part.stl --from-check` or MCP `from_check: true` draws each failing finding's `location` on it as a red error or yellow warning marker; `--annotate report.json` uses a saved report).
 
 ## `printlint check <target> --json`
 
@@ -71,7 +71,7 @@ Mesh targets (`kind: "mesh"`): top-level `profile`, `mode`, `pieces`, `est_total
 - `transform`: row-major 4x4 matrix for the current model's coordinates. It rotates `normal` onto -Z, then translates the part so it sits on Z=0 with its XY bounding-box centre unchanged (trimesh: `mesh.apply_transform(transform)`).
 - `rotation_matrix`, `quaternion_wxyz`: the same rotation without the translation.
 - `euler_xyz_deg`: static-frame (extrinsic) rotations about X, then Y, then Z, so R = Rz·Ry·Rx (trimesh `"sxyz"`, SciPy `"xyz"`; build123d `Rotation(*euler_xyz_deg, ordering=Extrinsic.XYZ)`). Apply the rotation first, then `translation_mm`.
-- `printlint orient <file> -o out.stl` writes the re-oriented mesh for you (`--index N` picks a lower-ranked suggestion).
+- `printlint orient <file> -o out.stl` writes the re-oriented mesh for you (`.stl`, `.obj`, `.ply` or `.3mf`; `.3mf` keeps each object and its name; `--index N` picks a lower-ranked suggestion).
 
 G-code targets (`kind: "gcode"`): `gcode` includes `source`, `layer_count`, `plate_count`, `extents_mm`, `filament_g`, `print_time_s`, `support_fraction`, `min_layer_time_s`, `tool_changes`, `arc_moves`, `linear_moves`, `object_names`, `bed_type`, `flush_g`, `prime_tower_g`, `brim_present`, plus slicer metadata (`printer_model`, `nozzle_diameter_mm`, `bed_temp_c`, `filaments`). Each `filaments[]` entry from a Bambu `.gcode.3mf` includes `used_for_object` and `used_for_support`. `--plate N` (MCP `plate`) limits a multi-plate `.gcode.3mf` to plate N.
 

@@ -32,6 +32,10 @@ _RELEASE_AGENT = {
 }
 _WARP_PRONE = frozenset({"abs_asa", "pa", "pc"})
 
+# G013 region-join raster: 1 mm cells (8-connected, so parts under ~1.5 mm apart count as touching). Cells grow only
+# on beds over 512 mm, where parts proportionally further apart can join.
+_JOIN_MIN_CELL_MM = 1.0
+_JOIN_GRID_MAX_CELLS = 512
 WASTE_RATIO_LIMIT = 1.0  # flush + prime tower mass vs model mass
 SLENDER_HEIGHT_MM = 25.0
 SLENDER_RATIO = 6.0
@@ -290,7 +294,9 @@ def _join_islands(islands: list[Polygon], segs_above: np.ndarray) -> list[list[i
     """Group first-layer islands that one body joins higher up (legs under a table top, pads under a bridge).
 
     Two islands are joined when a single extrusion move above the first layers crosses both of their footprints
-    (bounding boxes only prefilter; the island polygon itself must be hit).
+    (bounding boxes only prefilter; the island polygon itself must be hit), or when one connected patch of
+    extrusion on a single layer above covers both (``_join_by_layer_regions``). ``segs_above`` rows are
+    ``x0, y0, x1, y1, z``.
     """
     n = len(islands)
     parent = list(range(n))
@@ -311,15 +317,81 @@ def _join_islands(islands: list[Polygon], segs_above: np.ndarray) -> list[list[i
         island_arr = np.array(islands, dtype=object)
         for k in np.nonzero(hit.sum(axis=1) >= 2)[0]:
             cand = np.nonzero(hit[k])[0]
-            x0, y0, x1, y1 = segs_above[k]
+            x0, y0, x1, y1 = segs_above[k, :4]
             line = LineString([(x0, y0), (x1, y1)]) if (x0, y0) != (x1, y1) else shapely.Point(x0, y0)
             idx = cand[shapely.intersects(island_arr[cand], line)]
             for j in idx[1:]:
                 parent[find(int(j))] = find(int(idx[0]))
+    if n > 1 and len(segs_above) and len({find(i) for i in range(n)}) > 1:
+        _join_by_layer_regions(islands, segs_above, find, parent)
     groups: dict[int, list[int]] = {}
     for i in range(n):
         groups.setdefault(find(i), []).append(i)
     return list(groups.values())
+
+
+def _join_by_layer_regions(islands: list[Polygon], segs_above: np.ndarray, find: Any, parent: list[int]) -> None:
+    """Join islands that one connected patch of extrusion covers on a single layer above.
+
+    Catches bodies no single move spans, such as legs inset under a table top whose skin runs at 45 degrees. Each
+    layer is rasterised on a grid of at least 1 mm cells and labelled with 8-connectivity, so only extrusion that is
+    physically continuous at that layer links two footprints; separate parts never share a region.
+    """
+    from scipy import ndimage
+
+    xy = segs_above[:, :4]
+    ib = np.array([poly.bounds for poly in islands], dtype=np.float64)
+    all_x = np.concatenate([xy[:, 0], xy[:, 2], ib[:, 0], ib[:, 2]])
+    all_y = np.concatenate([xy[:, 1], xy[:, 3], ib[:, 1], ib[:, 3]])
+    minx, maxx = float(np.min(all_x)) - 1.0, float(np.max(all_x)) + 1.0
+    miny, maxy = float(np.min(all_y)) - 1.0, float(np.max(all_y)) + 1.0
+    cell = max(_JOIN_MIN_CELL_MM, (maxx - minx) / _JOIN_GRID_MAX_CELLS, (maxy - miny) / _JOIN_GRID_MAX_CELLS)
+    nx = int(math.ceil((maxx - minx) / cell)) + 1
+    ny = int(math.ceil((maxy - miny) / cell)) + 1
+
+    def to_cell(px: np.ndarray, py: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ix = np.clip(((px - minx) / cell).astype(np.int64), 0, nx - 1)
+        iy = np.clip(((py - miny) / cell).astype(np.int64), 0, ny - 1)
+        return iy, ix
+
+    island_cells: list[tuple[np.ndarray, np.ndarray]] = []
+    for poly in islands:
+        x0, y0, x1, y1 = poly.bounds
+        gx, gy = np.meshgrid(np.arange(x0 + cell / 2, x1, cell), np.arange(y0 + cell / 2, y1, cell))
+        inside = shapely.contains_xy(poly, gx, gy) if gx.size else np.zeros(0, dtype=bool)
+        if np.any(inside):
+            island_cells.append(to_cell(gx[inside], gy[inside]))
+        else:
+            rp = poly.representative_point()
+            island_cells.append(to_cell(np.array([rp.x]), np.array([rp.y])))
+
+    order = np.argsort(segs_above[:, 4], kind="stable")
+    layer_z = segs_above[order, 4]
+    grid = np.zeros((ny, nx), dtype=bool)
+    eight = np.ones((3, 3), dtype=bool)
+    for chunk in np.split(order, np.nonzero(np.diff(layer_z) > 1e-6)[0] + 1):
+        seg = xy[chunk]
+        steps = np.maximum(1, np.ceil(np.hypot(seg[:, 2] - seg[:, 0], seg[:, 3] - seg[:, 1]) / (0.5 * cell))).astype(np.int64)
+        rep = np.repeat(np.arange(len(seg)), steps + 1)
+        starts = np.repeat(np.cumsum(steps + 1) - (steps + 1), steps + 1)
+        t = (np.arange(len(rep)) - starts) / steps[rep]
+        iy, ix = to_cell(seg[rep, 0] + (seg[rep, 2] - seg[rep, 0]) * t, seg[rep, 1] + (seg[rep, 3] - seg[rep, 1]) * t)
+        grid[:] = False
+        grid[iy, ix] = True
+        labels, count = ndimage.label(grid, structure=eight)
+        if count == 0:
+            continue
+        owner: dict[int, int] = {}
+        for i, (cy, cx) in enumerate(island_cells):
+            for comp in np.unique(labels[cy, cx]):
+                if comp == 0:
+                    continue
+                if comp in owner:
+                    parent[find(i)] = find(owner[comp])
+                else:
+                    owner[int(comp)] = i
+        if len({find(i) for i in range(len(islands))}) == 1:
+            return
 
 
 def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list[Finding]:
@@ -341,7 +413,7 @@ def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list
     above = [s for s in model if s.z > z_first + 1.0]
     if len(above) > 40_000:
         above = above[:: math.ceil(len(above) / 40_000)]
-    segs_above = np.array([[s.x0, s.y0, s.x1, s.y1] for s in above], dtype=np.float64).reshape(-1, 4)
+    segs_above = np.array([[s.x0, s.y0, s.x1, s.y1, s.z] for s in above], dtype=np.float64).reshape(-1, 5)
     findings: list[Finding] = []
     for group in _join_islands(islands, segs_above):
         members = [islands[i] for i in group]

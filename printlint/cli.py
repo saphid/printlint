@@ -165,7 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     o = sp.add_parser("orient", help="rank print orientations and write the mesh re-oriented onto the bed")
     o.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad])")
-    o.add_argument("-o", "--out", default=None, help="write the re-oriented mesh here (.stl/.obj/.ply); omit to only report")
+    o.add_argument("-o", "--out", default=None, help="write the re-oriented mesh here (.stl/.obj/.ply/.3mf); omit to only report")
     o.add_argument("--index", type=int, default=0, help="which ranked suggestion to apply (0 = best)")
     o.add_argument("--printer", default=None)
     o.add_argument("--material", default=None)

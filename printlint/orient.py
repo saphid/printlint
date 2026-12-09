@@ -8,11 +8,11 @@ from typing import Any
 import numpy as np
 import trimesh
 
-from .geometry import load_mesh_objects_strict, suggest_print_orientations
+from .geometry import load_mesh_objects_strict, suggest_print_orientations, write_3mf_objects
 from .profiles import resolve_profile
 from .spec import CAD_SUFFIXES, MESH_SUFFIXES
 
-ORIENT_OUT_SUFFIXES = (".stl", ".obj", ".ply")  # no .3mf: trimesh's 3MF writer needs lxml
+ORIENT_OUT_SUFFIXES = (".stl", ".obj", ".ply", ".3mf")
 
 
 def orient(
@@ -82,7 +82,10 @@ def orient(
             mc.apply_transform(m4)
             moved.append((name, mc))
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        merged = moved[0][1] if len(moved) == 1 else trimesh.util.concatenate([mc for _, mc in moved])
-        merged.export(str(out_p))
+        if out_p.suffix.lower() == ".3mf":
+            write_3mf_objects(out_p, moved)  # keeps each object and its name; stdlib writer, no lxml
+        else:
+            merged = moved[0][1] if len(moved) == 1 else trimesh.util.concatenate([mc for _, mc in moved])
+            merged.export(str(out_p))
         result["out"] = str(out_p.resolve())
     return result

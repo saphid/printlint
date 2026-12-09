@@ -456,13 +456,47 @@ def test_g013_brim_needed_for_slender_tower(tmp_path):
 # --- review round 1 regressions ----------------------------------------------------
 
 
-def test_orient_rejects_3mf_output_cleanly(tmp_path, capsys):
-    src = tmp_path / "b.stl"
-    _box(10, 10, 10).export(src)
-    assert cli_main(["orient", str(src), "-o", str(tmp_path / "b.3mf")]) == 2
+def test_orient_writes_3mf_keeping_objects_and_names(tmp_path, capsys):
+    """`.3mf` output (stdlib writer, no lxml) keeps each object and its name, re-oriented onto the bed."""
+    import xml.etree.ElementTree as ET
+
+    from printlint.geometry import write_3mf_objects
+
+    src = tmp_path / "pair.3mf"
+    write_3mf_objects(src, [("bar & <hinge>", _box(40, 4, 10)), ("pin", _box(40, 4, 10, at=(0, 20, 0)))])
+    out = tmp_path / "pair_oriented.3mf"
+    res = orient(src, out)
+    assert res["out"] == str(out.resolve())
+
+    objs = load_mesh_objects_strict(out)
+    assert sorted(n for n, _ in objs) == ["bar & <hinge>", "pin"]
+    assert all(m.is_watertight for _, m in objs)
+    assert min(float(m.bounds[0][2]) for _, m in objs) == pytest.approx(0.0, abs=1e-4)
+    tf = np.asarray(res["chosen"]["transform"])
+    want = {"bar & <hinge>": _box(40, 4, 10), "pin": _box(40, 4, 10, at=(0, 20, 0))}
+    for name, m in objs:  # each object is the source object moved by the chosen transform
+        assert np.allclose(m.bounds, want[name].apply_transform(tf).bounds, atol=1e-4)
+    with zipfile.ZipFile(out) as zf:  # a 3MF Core package: content types, root relationship, model in mm
+        assert {"[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model"} <= set(zf.namelist())
+        assert "/3D/3dmodel.model" in zf.read("_rels/.rels").decode()
+        model = ET.fromstring(zf.read("3D/3dmodel.model"))
+    ns = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+    assert model.tag == f"{ns}model" and model.get("unit") == "millimeter"
+    assert len(model.findall(f"{ns}resources/{ns}object")) == 2 and len(model.findall(f"{ns}build/{ns}item")) == 2
+
+    # 9 significant digits: a 0.0004 mm step at x = 1234.5678 survives (6 digits lost it), control chars are dropped
+    far = _box(0.0004, 5, 5, at=(1234.5678, 0, 0))
+    write_3mf_objects(tmp_path / "far.3mf", [("a\x01b", far)])
+    (name, back), = load_mesh_objects_strict(tmp_path / "far.3mf")
+    assert name == "ab" and back.is_watertight and np.allclose(back.bounds, far.bounds, atol=1e-6, rtol=0)
+    with pytest.raises(ValueError, match="no triangles"):
+        write_3mf_objects(tmp_path / "empty.3mf", [("e", trimesh.Trimesh())])
+    assert not (tmp_path / "empty.3mf").exists() and not list(tmp_path.glob("*.tmp"))
+
+    assert cli_main(["orient", str(src), "-o", str(tmp_path / "cli.3mf")]) == 0
+    assert call_tool("printlint_orient", {"target": str(src), "out": str(tmp_path / "mcp.3mf")})["out"]
+    assert cli_main(["orient", str(src), "-o", str(tmp_path / "bad.amf")]) == 2
     assert "orient error" in capsys.readouterr().err
-    with pytest.raises(ValueError):
-        call_tool("printlint_orient", {"target": str(src), "out": str(tmp_path / "b.3mf")})
 
 
 def test_multiplate_render_only_draws_markers_for_the_drawn_plate(tmp_path, monkeypatch):
@@ -637,3 +671,35 @@ def test_g013_dense_first_layer_keeps_part_footprints_whole(tmp_path):
 
     assert len(_first_layer_islands(parse_gcode(gc))) == 4
     assert not [f for f in _findings(check(gc, printer="p2s"), "G013") if not f.ok]
+
+
+# --- v0.6.1: inset legs under a non-square top -----------------------------------
+
+
+def test_g013_inset_legs_under_non_square_top_are_one_body(tmp_path):
+    """Wout's open v0.6.0 gap: legs inset under a 120 x 60 mm top with 45-degree skin; no single move spans two legs."""
+    legs = [_sq(x, y, 5) for x in (115, 200) for y in (115, 140)]
+    top = [(100, 100), (220, 100), (220, 160), (100, 160)]
+
+    def skin(z: float) -> list[list[tuple[float, float]]]:
+        # 45/135-degree lines 1.5 mm apart, clipped to the top; each "loop" is a there-and-back single line
+        from shapely.geometry import LineString, box
+
+        rising = int(round(z / 0.2)) % 2 == 1
+        lines = []
+        for k in range(-160, 160):
+            c = k * 1.5
+            ln = LineString([(c, 0), (c + 400, 400)] if rising else [(c, 400), (c + 400, 0)])
+            g = box(100, 100, 220, 160).intersection(ln)
+            if g.geom_type == "LineString" and g.length > 0.5:
+                lines.append([tuple(round(v, 3) for v in g.coords[0]), tuple(round(v, 3) for v in g.coords[-1])])
+        return lines
+
+    gc = tmp_path / "inset_table.gcode"
+    gc.write_text(_loops_gcode(40, lambda z: legs if z <= 35 else [top, *skin(z)]), encoding="utf-8")
+    assert not [f for f in _findings(check(gc, printer="p2s"), "G013") if not f.ok]
+
+    # The same legs with no top are four slender towers and still warn.
+    bare = tmp_path / "bare_legs.gcode"
+    bare.write_text(_loops_gcode(40, lambda z: legs), encoding="utf-8")
+    assert len([f for f in _findings(check(bare, printer="p2s"), "G013") if not f.ok]) == 4

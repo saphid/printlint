@@ -147,7 +147,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "Path to .stl/.3mf/.obj (or .step/.stp with printlint[cad])"},
-                "out": {"type": "string", "description": "Write the re-oriented mesh here (.stl/.obj/.ply); omit to only report"},
+                "out": {"type": "string", "description": "Write the re-oriented mesh here (.stl/.obj/.ply/.3mf); omit to only report"},
                 "index": {"type": "integer", "minimum": 0, "default": 0, "description": "Ranked suggestion to apply (0 = best)"},
                 "printer": {"type": "string"},
                 "material": {"type": "string"},

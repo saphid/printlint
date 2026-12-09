@@ -5,11 +5,14 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import math
+import os
+import re
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from xml.sax.saxutils import quoteattr
 
 import numpy as np
 import trimesh
@@ -340,6 +343,63 @@ def _load_3mf_objects_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
             emit_object(ipath, oid, itf, partnum, True, set(), 0)
 
         return out
+
+
+_XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_3MF_CONTENT_TYPES = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+    "</Types>\n"
+)
+_3MF_RELS = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    '<Relationship Target="/3D/3dmodel.model" Id="rel0" '
+    'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
+    "</Relationships>\n"
+)
+
+
+def write_3mf_objects(path: Path, objects: list[tuple[str, trimesh.Trimesh]]) -> None:
+    """Write named meshes as one 3MF Core package (millimetres, one build item per object), stdlib only.
+
+    Slicers such as Bambu Studio and PrusaSlicer keep each object and its name; coordinates are written as-is with
+    9 significant digits (float32 round-trips exactly). The package is written to a temporary file, then moved into place.
+    """
+    if not objects:
+        raise ValueError("no objects to write")
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
+        '<metadata name="Application">printlint</metadata><resources>'
+    ]
+    for oid, (name, mesh) in enumerate(objects, start=1):
+        verts = np.asarray(mesh.vertices, dtype=np.float64)
+        faces = np.asarray(mesh.faces, dtype=np.int64)
+        if len(faces) == 0 or len(verts) == 0:
+            raise ValueError(f"object {name!r} has no triangles")
+        if not np.all(np.isfinite(verts)):
+            raise ValueError(f"object {name!r} has non-finite vertices")
+        safe_name = _XML_INVALID_RE.sub("", name)  # XML 1.0 forbids most control characters, even escaped
+        parts.append(f'<object id="{oid}" type="model" name={quoteattr(safe_name)}><mesh><vertices>')
+        parts.extend(f'<vertex x="{x:.9g}" y="{y:.9g}" z="{z:.9g}"/>' for x, y, z in verts.tolist())
+        parts.append("</vertices><triangles>")
+        parts.extend(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in faces.tolist())
+        parts.append("</triangles></mesh></object>")
+    parts.append("</resources><build>")
+    parts.extend(f'<item objectid="{oid}"/>' for oid in range(1, len(objects) + 1))
+    parts.append("</build></model>\n")
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", _3MF_CONTENT_TYPES)
+            zf.writestr("_rels/.rels", _3MF_RELS)
+            zf.writestr("3D/3dmodel.model", "".join(parts))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def load_mesh_objects_strict(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
