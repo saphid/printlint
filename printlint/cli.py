@@ -183,7 +183,20 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _tolerate_narrow_console() -> None:
+    """Replace, rather than crash on, characters the console cannot encode.
+
+    Redirected output on Windows uses the ANSI code page (e.g. cp1252), which has no ``≈`` or ``→``; without this a
+    finding message containing one raises ``UnicodeEncodeError`` mid-report. UTF-8 streams are unaffected.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None and (getattr(stream, "encoding", None) or "").lower().replace("-", "") != "utf8":
+            reconfigure(errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _tolerate_narrow_console()
     a = build_parser().parse_args(argv)
     max_faces = getattr(a, "max_faces", None)
     if max_faces is not None and max_faces <= 0:

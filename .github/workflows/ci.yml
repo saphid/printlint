@@ -27,8 +27,8 @@ jobs:
           - { os: windows-latest, python-version: "3.12", extras: "dev,cad" }
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install package and ${{ matrix.extras }} dependencies
@@ -56,8 +56,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Build wheel
@@ -79,3 +79,23 @@ jobs:
           cd "$RUNNER_TEMP"
           exe="$PL_BIN/printlint"
           python "$GITHUB_WORKSPACE/tests/smoke_installed.py" "$exe" "$RUNNER_TEMP/smoke"
+      - name: README install route (Windows py launcher, --user, not on PATH)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cd $env:RUNNER_TEMP
+          $whl = (Get-ChildItem "$env:GITHUB_WORKSPACE\dist\*.whl").FullName
+          py --version
+          # A --user install puts printlint.exe in a Scripts folder that is not on PATH.
+          py -m pip install --user $whl 2>&1 | Select-String -Pattern "not on PATH|Successfully installed"
+          try { printlint --version } catch { Write-Output "PowerShell: $($_.Exception.Message)" }
+          # The README fallback: `py -m printlint` works without PATH changes.
+          py -m printlint --version
+      - name: README install route (pipx)
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          pipx install "$(ls "$GITHUB_WORKSPACE"/dist/*.whl)"
+          printlint --version
+          if [ "$RUNNER_OS" = "Windows" ]; then where.exe printlint; else which printlint; fi
+          if [ "$RUNNER_OS" = "Linux" ]; then /usr/bin/python3 -m pip install --dry-run printlint 2>&1 | head -3 || true; fi

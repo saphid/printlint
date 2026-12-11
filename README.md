@@ -10,15 +10,64 @@ It works on the files you already have: STL, 3MF or OBJ from any design tool (Fu
 
 ## Try it
 
-printlint is a command-line program, with no app or website: you type commands into a terminal window (Terminal on macOS, PowerShell on Windows). It needs Python 3.11 or newer; if `python --version` (or `python3 --version`) does not show that, install Python from [python.org](https://www.python.org/downloads/) first.
+printlint is a command-line program, with no app or website: you type commands into a terminal window (PowerShell on Windows, Terminal on macOS and Linux). It runs on Windows, macOS and Linux and needs Python 3.11 or newer. Follow the steps for your computer, then go on to step 2.
 
-**1. Install printlint** from PyPI, the Python package index:
+**1. Install printlint.**
 
-```sh
-pip install printlint
-```
+<details open>
+<summary><b>Windows</b></summary>
 
-If pip refuses with an "externally managed environment" message (common on macOS with Homebrew and on Linux), use [pipx](https://pipx.pypa.io/) instead: `pipx install printlint`.
+1. Get Python. In PowerShell, type:
+
+   ```powershell
+   winget install Python.Python.3.13
+   ```
+
+   Or download the installer from [python.org](https://www.python.org/downloads/windows/). Then close PowerShell and open it again so it finds the new Python.
+
+2. Install printlint with the `py` launcher that comes with Python:
+
+   ```powershell
+   py -m pip install printlint
+   ```
+
+3. Type `printlint --version`. If PowerShell says **"printlint is not recognized"**, the folder pip put `printlint.exe` in is not on your PATH (pip prints a warning that names the folder). You can type `py -m printlint` instead of `printlint` in every command on this page, for example `py -m printlint check part.stl --printer a1`. Or install it with [pipx](https://pipx.pypa.io/), which sets up the PATH for you: `py -m pip install --user pipx`, then `py -m pipx ensurepath`, open a new PowerShell, and `pipx install printlint`.
+
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
+
+1. Get Python. With [Homebrew](https://brew.sh/), type `brew install python`. Or download the installer from [python.org](https://www.python.org/downloads/macos/). Check it with `python3 --version`.
+2. Install printlint. Homebrew's Python refuses a plain `pip install` with **"error: externally-managed-environment"**, so use [pipx](https://pipx.pypa.io/):
+
+   ```sh
+   brew install pipx
+   pipx ensurepath
+   pipx install printlint
+   ```
+
+   Open a new Terminal window afterwards. With the python.org installer, `python3 -m pip install printlint` also works.
+
+</details>
+
+<details>
+<summary><b>Linux</b></summary>
+
+1. Most distributions already have Python 3. Check with `python3 --version`; if it is older than 3.11 or missing, install your distribution's `python3` package (for example `sudo apt install python3` on Debian and Ubuntu).
+2. Install printlint with [pipx](https://pipx.pypa.io/). A plain `pip install` on a recent distribution stops with **"error: externally-managed-environment"**; pipx avoids that:
+
+   ```sh
+   sudo apt install pipx      # Fedora: sudo dnf install pipx
+   pipx ensurepath
+   pipx install printlint
+   ```
+
+   Open a new terminal afterwards.
+
+</details>
+
+Check it worked with `printlint --version`. To update later: `pipx upgrade printlint` (or `py -m pip install --upgrade printlint` on Windows).
 
 **2. Check a model.** Type `printlint check`, then a space, then drag your STL file into the terminal window (this types its full path for you), then add your printer:
 
@@ -67,7 +116,13 @@ First install printlint as above. Then add it to your assistant:
 claude mcp add --scope user printlint -- printlint mcp
 ```
 
-**Claude Desktop**: open Settings, then Developer, then Edit Config. This opens `claude_desktop_config.json`. Add printlint and restart Claude Desktop:
+**Claude Desktop**: open Settings, then Developer, then Edit Config. This opens `claude_desktop_config.json`, which is at:
+
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Linux: `~/.config/Claude/claude_desktop_config.json`
+
+Add printlint and restart Claude Desktop:
 
 ```json
 {

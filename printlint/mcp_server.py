@@ -417,8 +417,25 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     return err(-32601, f"method not found: {method}")
 
 
-def serve_stdio(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
-    """Run the MCP JSON-RPC 2.0 server loop over stdio until EOF."""
+def _utf8_stdio() -> tuple[TextIO, TextIO]:
+    """The process's stdin/stdout as UTF-8 with bare ``\n`` line endings, as the MCP stdio transport requires.
+
+    Python otherwise uses the locale code page for pipes on Windows (e.g. cp1252, so a UTF-8 path such as
+    ``C:\\Users\\José\\part.stl`` arrives garbled) and writes ``\r\n`` from text-mode stdout.
+    """
+    for stream, kwargs in ((sys.stdin, {"encoding": "utf-8"}), (sys.stdout, {"encoding": "utf-8", "newline": "\n"})):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(**kwargs)
+    return sys.stdin, sys.stdout
+
+
+def serve_stdio(stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
+    """Run the MCP JSON-RPC 2.0 server loop over stdio until EOF (UTF-8, ``\n``-delimited)."""
+    if stdin is None or stdout is None:
+        real_in, real_out = _utf8_stdio()
+        stdin = real_in if stdin is None else stdin
+        stdout = real_out if stdout is None else stdout
     for raw in stdin:
         line = raw.strip()
         if not line:
