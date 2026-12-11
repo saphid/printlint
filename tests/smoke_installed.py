@@ -69,7 +69,7 @@ def main(exe: str, workdir: str) -> int:
 
     # check exits 1 when the model has FAIL findings (the owl does, by design); 0/1 are both "ran cleanly".
     out = run(exe, "check", str(stl), "--printer", "a1", cwd=wd, ok_codes=(0, 1))
-    summary = [ln for ln in out.splitlines() if "score" in ln]
+    summary = [ln for ln in out.splitlines() if "score" in ln.lower()]
     if not summary:
         raise SystemExit(f"no summary line in check output:\n{out}")
     print("check summary:", summary[-1].strip())
