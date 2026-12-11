@@ -98,7 +98,7 @@ def _resolve_effective_profile(
     profile_file: str | Path | None = None,
 ) -> PrintProfile:
     """Resolve the active PrintProfile, merging brief defaults, profile TOML, and explicit CLI overrides."""
-    base_printer = printer if printer is not None else (brief.printer if brief is not None else (None if profile_file else "p1s"))
+    base_printer = printer if printer is not None else (brief.printer if brief is not None else None)
     base_material = material if material is not None else (brief.material if brief is not None else (None if profile_file else "pla"))
     eff_nozzle = nozzle_mm if nozzle_mm is not None else (brief.nozzle_mm if brief is not None else None)
     eff_layer = layer_height_mm if layer_height_mm is not None else (brief.layer_height_mm if brief is not None else None)
@@ -109,7 +109,7 @@ def _resolve_effective_profile(
         material=base_material,
         nozzle_mm=eff_nozzle,
         layer_height_mm=eff_layer,
-        wall_loops=(brief.wall_loops if brief is not None else 4),
+        wall_loops=(brief.wall_loops if brief is not None else None),
         infill=(brief.infill if brief is not None else None),
         bed_mm=eff_bed,
         bed_margin_mm=(brief.bed_margin_mm if brief is not None else None),
@@ -234,8 +234,8 @@ def check(
                 prof,
                 max_mass_g=(brief.mass_limit_g if brief is not None else None),
                 multicolor=multicolor,
-                explicit_printer=(printer is not None),
-                explicit_nozzle=(nozzle_mm is not None),
+                explicit_printer=prof.explicit_printer,
+                explicit_nozzle=prof.explicit_nozzle,
                 plate=plate,
             )
         except Exception as e:
