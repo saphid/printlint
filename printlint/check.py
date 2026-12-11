@@ -226,6 +226,8 @@ def check(
 
     # Direct G-code readback path
     if target.is_file() and is_gcode_path(target):
+        if do_rebuild or (brief is not None and brief.probes):
+            raise SpecError("CAD probes and --rebuild cannot be evaluated on G-code; check the mesh or CAD submission instead")
         try:
             findings, analysis = check_gcode(
                 target,

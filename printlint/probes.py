@@ -17,8 +17,8 @@ from shapely.geometry import MultiPoint, Point, Polygon
 
 from .geometry import load_mesh_strict, min_surface_distance, slice_xy_polygon, trimesh_to_manifold
 from .geometry._spatial import section_polygons
-from .rules import Context, Finding, placed_instances
-from .spec import MESH_SUFFIXES, Probe
+from .rules import BED_TOL_MM, Context, Finding, placed_instances
+from .spec import DEFAULT_CAVITY_TOL_MM, DEFAULT_CLEARANCE_MAX_MM, MAX_SWEEP_STEPS, MESH_SUFFIXES, Probe, SpecError, validate_probe
 
 ProbeFn = Callable[[Context, Probe, trimesh.Trimesh, str], Iterator[Finding]]
 PROBES: dict[str, ProbeFn] = {}
@@ -277,7 +277,7 @@ def dims(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[
     if "min_dims_mm" in pr.params or "max_dims_mm" in pr.params:
         hi = sorted(float(v) for v in pr.params.get("max_dims_mm", [float("inf")] * 3))
         lo = sorted(float(v) for v in pr.params.get("min_dims_mm", [0.0] * 3))
-        ok_sorted = all(lo_v - 0.05 <= e <= hi_v + 0.05 for e, lo_v, hi_v in zip(ex, lo, hi, strict=False))
+        ok_sorted = all(lo_v - 0.05 <= e <= hi_v + 0.05 for e, lo_v, hi_v in zip(ex, lo, hi, strict=True))
         ok = ok and ok_sorted
         notes.append(f"extents {[round(e, 1) for e in ex]} vs min {lo} max {hi}")
 
@@ -290,7 +290,7 @@ def dims(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[
             ok = ok and ax_ok
             notes.append(f"{ax}={raw_ex[idx]:.1f} mm vs [{lo_v:g}, {hi_v:g}]")
 
-    yield Finding("dims", ok, "; ".join(notes) if notes else f"extents {[round(e, 1) for e in raw_ex]}", name, tier=1)
+    yield Finding("dims", ok, "; ".join(notes), name, tier=1)
 
 
 @probe("top_rest")
@@ -447,7 +447,7 @@ def cavity(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterato
         return
     need_w, need_l = sorted((need_dims[0], need_dims[1]))
     need_h = need_dims[2]
-    tol = float(pr.params.get("tol_mm", 0.15))
+    tol = float(pr.params.get("tol_mm", DEFAULT_CAVITY_TOL_MM))
 
     zmin, zmax = float(mesh.bounds[0][2]), float(mesh.bounds[1][2])
     span_z = zmax - zmin
@@ -524,7 +524,7 @@ def cavity(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterato
 def clearance_probe(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
     """Minimum surface gap between print-in-place bodies (same STL) or between two assembled roles."""
     lo = float(pr.params.get("min_mm", ctx.profile.min_clearance_mm))
-    hi = float(pr.params.get("max_mm", 2.0))
+    hi = float(pr.params.get("max_mm", DEFAULT_CLEARANCE_MAX_MM))
     other_role = pr.params.get("other_role")
 
     if other_role is not None:
@@ -534,12 +534,12 @@ def clearance_probe(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         if not p_a or not p_b:
             yield Finding("clearance", False, f"roles '{pr.role}'/'{other_role}' not found", name, tier=1)
             return
-        m_a = next((m for lbl, m in placed if lbl.endswith(f":{p_a.file}")), None)
-        m_b = next((m for lbl, m in placed if lbl.endswith(f":{p_b.file}")), None)
-        if m_a is None or m_b is None:
-            yield Finding("clearance", False, "assembly_instances missing for clearance roles", name, tier=1)
+        first = [instance for label, instance in placed if label.split(":", 1)[1] == p_a.file]
+        second = [instance for label, instance in placed if label.split(":", 1)[1] == p_b.file]
+        if len(first) != p_a.quantity or len(second) != p_b.quantity:
+            yield Finding("clearance", False, "assembly_instances must match quantity for both clearance roles", name, tier=1)
             return
-        gap = min_surface_distance(m_a, m_b, n_points=1200)
+        gap = min(min_surface_distance(left, right, n_points=1200) for left in first for right in second)
         ok = lo <= gap <= hi
         yield Finding("clearance", ok, f"{p_a.file} <-> {p_b.file} gap {gap:.2f} mm (want {lo:g}..{hi:g})", name, round(gap, 3), lo, tier=1)
         return
@@ -558,17 +558,6 @@ def clearance_probe(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
     yield Finding("clearance", ok, f"inter-body gap {gap:.2f} mm (want {lo:g}..{hi:g})", name, round(gap, 3), lo, tier=1)
 
 
-def _parse_probe_vec3(raw: object, label: str) -> tuple[tuple[float, float, float] | None, str | None]:
-    if not isinstance(raw, (list, tuple)) or len(raw) != 3:
-        return None, f"{label} must be a 3-element numeric list"
-    vals: list[float] = []
-    for x in raw:
-        if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
-            return None, f"{label} contains non-numeric/non-finite value {x!r}"
-        vals.append(float(x))
-    return (vals[0], vals[1], vals[2]), None
-
-
 @probe("sweep_clearance")
 def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
     """Insertion/removal trajectory clearance: translates/rotates `role` over `steps` from its assembled pose and verifies zero collisions (and optional min_clearance_mm) against stationary obstacle roles."""
@@ -577,41 +566,16 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         yield Finding("sweep_clearance", False, "no assembly_instances available for sweep_clearance", name, tier=1)
         return
 
-    trans_vec, err = _parse_probe_vec3(pr.params.get("translate_mm", (0.0, 0.0, 0.0)), "translate_mm")
-    if err or trans_vec is None:
-        yield Finding("sweep_clearance", False, err or "invalid translate_mm", name, tier=1)
-        return
-
-    rot_vec, err = _parse_probe_vec3(pr.params.get("rotate_deg", (0.0, 0.0, 0.0)), "rotate_deg")
-    if err or rot_vec is None:
-        yield Finding("sweep_clearance", False, err or "invalid rotate_deg", name, tier=1)
-        return
-
-    pivot_raw = pr.params.get("pivot_mm")
-    pivot_override: tuple[float, float, float] | None = None
-    if pivot_raw is not None:
-        pivot_override, err = _parse_probe_vec3(pivot_raw, "pivot_mm")
-        if err:
-            yield Finding("sweep_clearance", False, err, name, tier=1)
-            return
-
-    raw_steps = pr.params.get("steps", 10)
-    if isinstance(raw_steps, bool) or not isinstance(raw_steps, (int, float)):
-        yield Finding("sweep_clearance", False, f"invalid steps {raw_steps!r}", name, tier=1)
-        return
-    steps = max(2, min(50, int(raw_steps)))
+    trans_vec = pr.params.get("translate_mm", (0.0, 0.0, 0.0))
+    rot_vec = pr.params.get("rotate_deg", (0.0, 0.0, 0.0))
+    pivot_override = pr.params.get("pivot_mm")
+    steps = min(MAX_SWEEP_STEPS, pr.params.get("steps", 10))
 
     max_overlap = float(pr.params.get("max_overlap_mm3", 0.5))
     min_clr_raw = pr.params.get("min_clearance_mm")
     min_clearance = float(min_clr_raw) if min_clr_raw is not None else None
 
-    against_raw = pr.params.get("against_roles")
-    against_list: list[str] | None = None
-    if against_raw is not None:
-        if not isinstance(against_raw, (list, tuple)) or not against_raw or not all(isinstance(r, str) and r for r in against_raw):
-            yield Finding("sweep_clearance", False, "against_roles must be a non-empty list of role names", name, tier=1)
-            return
-        against_list = list(against_raw)
+    against_list = pr.params.get("against_roles")
 
     parts_by_file = {p.file: p for p in ctx.sub.parts}
     entries: list[tuple[str, str, str, trimesh.Trimesh]] = []
@@ -814,29 +778,30 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
 
 def run_probes(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
-    for pr in ctx.brief.probes:
-        fn = PROBES.get(pr.type)
-        if fn is None:
-            out.append(
-                Finding(
-                    pr.type, False, f"unknown probe type '{pr.type}'", tier=1,
-                    plain=f"The brief asks for a check called '{pr.type}', which printlint does not know.",
-                    fix="Fix the probe type in the brief; `printlint rules` lists the probe types.",
-                )
-            )
-            continue
+    roles = [part.role for part in ctx.sub.parts]
+    for index, pr in enumerate(ctx.brief.probes):
+        where = f"probes[{index}]"
+        validate_probe(pr, where, min_clearance_mm=ctx.profile.min_clearance_mm)
+        if pr.role is None and len(ctx.sub.parts) > 1:
+            raise SpecError(f"{where} ({pr.type}).role is required to select a part in a multi-part submission")
+        if pr.type != "sweep_clearance":
+            for key, role in (("role", pr.role), ("other_role", pr.params.get("other_role"))):
+                if role is not None and roles.count(role) > 1:
+                    raise SpecError(f"{where} ({pr.type}).{key} '{role}' matches multiple parts; use a unique role")
         part = ctx.sub.part_for_role(pr.role)
         mesh = ctx.meshes.get(part.file) if part is not None else None
         if part is None or mesh is None:
             out.append(
                 Finding(
-                    pr.type, False, f"no part with role '{pr.role}'", tier=1,
-                    plain=f"The brief's {pr.type} check is for the part with role '{pr.role}', but no part has that role.",
-                    fix=f"Give a part role '{pr.role}' in submission.json, or change the role in the brief.",
+                    pr.type, False, f"{where}: no loaded part with role '{pr.role}'", tier=1,
+                    plain=(f"The brief's {pr.type} check is for the part with role '{pr.role}', but no part has that role."
+                           if part is None else f"The brief's {pr.type} check could not load {part.file}."),
+                    fix=(f"Give a part role '{pr.role}' in submission.json, or change the role in the brief."
+                         if part is None else "Fix the mesh load error and check again."),
                 )
             )
             continue
-        out.extend(fn(ctx, pr, mesh, part.file))
+        out.extend(PROBES[pr.type](ctx, pr, mesh, part.file))
     return out
 
 
@@ -874,7 +839,7 @@ def _detect_rebuild_cmd(work: Path, ctx: Context) -> list[str] | None:
 
 
 def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
-    """M002: re-running the CAD source (model.py / rebuild_cmd) reproduces every mesh's volume (<= 1%) and extents (<= 0.5 mm)."""
+    """M002 compares volume, ordered XYZ extents and minimum Z, not full geometry or feature placement."""
     if not ctx.meshes:
         return Finding("M002", False, "no valid meshes to compare against rebuild", tier=1)
     with tempfile.TemporaryDirectory() as td:
@@ -939,6 +904,7 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
 
         worst_vol = 0.0
         worst_dim = 0.0
+        worst_z = 0.0
         for f, m in ctx.meshes.items():
             out = work / f
             if not out.exists():
@@ -952,15 +918,22 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
             v = abs(float(rebuilt.volume))
             ref_v = max(abs(float(m.volume)), 1e-9)
             worst_vol = max(worst_vol, abs(v - ref_v) / ref_v)
-            dim_diff = float(np.max(np.abs(np.sort(rebuilt.extents) - np.sort(m.extents))))
+            dim_diff = float(np.max(np.abs(rebuilt.extents - m.extents)))
             worst_dim = max(worst_dim, dim_diff)
-        ok = worst_vol <= 0.01 and worst_dim <= 0.5
+            worst_z = max(worst_z, abs(float(rebuilt.bounds[0, 2] - m.bounds[0, 2])))
+        ok = worst_vol <= 0.01 and worst_dim <= 0.5 and worst_z <= BED_TOL_MM
+        value, limit = worst_vol, 0.01
+        if worst_z > BED_TOL_MM:
+            value, limit = worst_z, BED_TOL_MM
+        elif worst_dim > 0.5:
+            value, limit = worst_dim, 0.5
         return Finding(
             "M002",
             ok,
-            f"rebuild volume drift {worst_vol:.2%}, extent drift {worst_dim:.2f} mm",
+            f"rebuild volume drift {worst_vol:.2%} (limit 1%), ordered XYZ extent drift {worst_dim:.2f} mm (limit 0.5 mm), "
+            f"Z minimum drift {worst_z:.3f} mm (limit {BED_TOL_MM:g} mm); not a full geometry comparison",
             None,
-            round(worst_vol, 4),
-            0.01,
+            round(value, 4),
+            limit,
             tier=1,
         )

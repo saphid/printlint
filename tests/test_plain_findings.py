@@ -18,6 +18,7 @@ from printlint.cli import main as cli_main
 from printlint.mcp_server import call_tool
 from printlint.orient import orient
 from printlint.plain import area, mm, num, orient_cmd, where, words
+from printlint.spec import SpecError
 
 FIX = Path(__file__).parent / "fixtures"
 OWL = FIX / "blocky_owl" / "blocky_primitive_owl.stl"
@@ -317,15 +318,14 @@ def test_probe_and_load_failures_have_plain_words_with_the_cause(tmp_path):
     assert words(recess)[0] is not None and "recesses" in str(words(recess)[0]) and words(recess)[1]
 
     brief = tmp_path / "b.toml"
-    brief.write_text(
-        'title="t"\nrequest="r"\narchetype="structural"\n'
-        '[[probes]]\ntype="wibble"\n[[probes]]\ntype="dims"\nrole="lid"\n',
-        encoding="utf-8",
-    )
+    header = 'title="t"\nrequest="r"\narchetype="structural"\n[[probes]]\n'
+    brief.write_text(header + 'type="wibble"\n', encoding="utf-8")
+    with pytest.raises(SpecError, match=r"probes\[0\].type: unknown probe type 'wibble'; choose from .*dims"):
+        check(vesa, brief)
+    brief.write_text(header + 'type="dims"\nrole="lid"\nmin_z_mm=1\n', encoding="utf-8")
     rep = check(vesa, brief)
-    texts = {f.rule: words(f) for f in rep.findings if not f.ok and f.rule in ("wibble", "dims")}
-    assert "does not know" in str(texts["wibble"][0]) and texts["wibble"][1]
-    assert "no part has that role" in str(texts["dims"][0]) and texts["dims"][1]
+    plain, fix = next(words(f) for f in rep.findings if not f.ok and f.rule == "dims")
+    assert "no part has that role" in str(plain) and fix
 
     missing = check(tmp_path / "nope.stl")
     plain, fix = words(missing.findings[0])
