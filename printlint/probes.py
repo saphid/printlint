@@ -16,6 +16,7 @@ import trimesh
 from shapely.geometry import MultiPoint, Point, Polygon
 
 from .geometry import load_mesh_strict, min_surface_distance, slice_xy_polygon, trimesh_to_manifold
+from .geometry._spatial import section_polygons
 from .rules import Context, Finding, placed_instances
 from .spec import MESH_SUFFIXES, Probe
 
@@ -76,13 +77,12 @@ def _holes_along_axis(mesh: trimesh.Trimesh, axis: int) -> list[tuple[float, flo
         return []
     origin = mesh.bounds[0].copy()
     sections = mesh.section_multiplane(plane_origin=origin, plane_normal=normal, heights=heights)
+    slices = [section_polygons(section) if section is not None else [] for section in sections]
 
     # Track hole candidates per (u, v) cluster: [u, v, min_d, h_list]
     found: list[list] = []
-    for h, sec in zip(heights, sections, strict=True):
-        if sec is None:
-            continue
-        for poly in sec.polygons_full:
+    for h, polygons in zip(heights, slices, strict=True):
+        for poly in polygons:
             for ring in poly.interiors:
                 hole = Polygon(ring)
                 if hole.area < 0.8:
@@ -105,10 +105,8 @@ def _holes_along_axis(mesh: trimesh.Trimesh, axis: int) -> list[tuple[float, flo
         # Must not be blocked by solid at any other slice along the axis (true line-of-sight through hole)
         pt = Point(u, v)
         blocked = False
-        for _h, sec in zip(heights, sections, strict=True):
-            if sec is None:
-                continue
-            for poly in sec.polygons_full:
+        for polygons in slices:
+            for poly in polygons:
                 if Polygon(poly.exterior).contains(pt):
                     in_hole = any(Polygon(ring).contains(pt) for ring in poly.interiors)
                     if not in_hole:
@@ -132,7 +130,7 @@ def _profile(mesh: trimesh.Trimesh, axis: int, u: float, v: float, step: float =
     for sec in secs:
         d = float("inf")
         if sec is not None:
-            for poly in sec.polygons_full:
+            for poly in section_polygons(sec):
                 if Polygon(poly.exterior).contains(pt):
                     d = 0.0
                     for ring in poly.interiors:

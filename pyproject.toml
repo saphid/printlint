@@ -23,8 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "trimesh>=4",
-    # manifold3d asks for numpy>=1.26.0b1 on Python 3.12+, and a pre-release in any
-    # specifier lets pip pick numpy pre-releases; skip the one that leaked (issue #23).
+    # Exclude only the RC observed with manifold3d 4.0.0's numpy>=1.26.0b1 (#23).
     "numpy>=1.26,!=2.6.0rc1",
     "shapely>=2",
     "manifold3d>=2.5",

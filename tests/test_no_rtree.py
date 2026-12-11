@@ -13,9 +13,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import manifold3d as m3d
 import numpy as np
 import trimesh
 
+from printlint.geometry import manifold_to_trimesh, slice_xy_polygon
 from printlint.geometry._spatial import BoxIndex
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -56,28 +58,54 @@ def _cli(*args: str) -> subprocess.CompletedProcess[bytes]:
 
 
 def _models(tmp_path: Path) -> tuple[Path, Path, Path]:
-    plate = trimesh.creation.box((60, 40, 5))
-    holes = [trimesh.creation.cylinder(1.6, 20, sections=48).apply_translation([x, y, 0]) for x in (-20, 20) for y in (-12, 12)]
-    plate = trimesh.boolean.difference([plate, *holes], engine="manifold")
-    plate.apply_translation([0, 0, -plate.bounds[0][2]])
+    plate = m3d.Manifold.cube((60, 40, 5))
+    bore = m3d.Manifold.cylinder(20, 1.6, 1.6, 48)
+    for center_x in (10, 50):
+        for center_y in (8, 32):
+            plate -= bore.translate((center_x, center_y, -1))
     plate_stl = tmp_path / "plate.stl"
-    plate.export(plate_stl)
+    manifold_to_trimesh(plate).export(plate_stl)
     # A cup with 0.4 mm walls: the thin-wall ray cast (P006) must still run and flag it.
-    cup = trimesh.boolean.difference(
-        [trimesh.creation.box((40, 40, 30)), trimesh.creation.box((39.2, 39.2, 30)).apply_translation([0, 0, 1])], engine="manifold"
-    )
-    cup.apply_translation([0, 0, -cup.bounds[0][2]])
+    cup = m3d.Manifold.cube((40, 40, 30)) - m3d.Manifold.cube((39.2, 39.2, 30)).translate((0.4, 0.4, 1))
     cup_stl = tmp_path / "cup.stl"
-    cup.export(cup_stl)
+    manifold_to_trimesh(cup).export(cup_stl)
     brief = tmp_path / "brief.toml"
     brief.write_text(_BRIEF, encoding="utf-8")
     return plate_stl, cup_stl, brief
 
 
-def test_rtree_is_really_unloadable_in_the_subprocess():
-    proc = _run("import trimesh.util\ntry:\n    import rtree\nexcept OSError as e:\n    print('blocked:', e)")
+def test_printlint_leaves_trimesh_index_alone_even_during_slicing():
+    proc = _run("""
+import types
+import trimesh
+from trimesh.path import polygons
+from shapely.geometry import box
+
+class GuardedModule(types.ModuleType):
+    def __setattr__(self, name, value):
+        assert name != 'Index', 'printlint must not replace the shared trimesh index'
+        super().__setattr__(name, value)
+
+polygons.__class__ = GuardedModule
+from printlint.geometry import slice_xy_polygon
+from printlint.probes import _holes_along_axis
+mesh = trimesh.creation.annulus(r_min=2, r_max=5, height=4)
+assert len(slice_xy_polygon(mesh, 0).interiors) == 1
+assert len(_holes_along_axis(mesh, 2)) == 1
+try:
+    polygons.enclosure_tree([box(0, 0, 4, 4), box(1, 1, 2, 2)])
+except OSError as error:
+    print('blocked:', error)
+""")
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
     assert b"blocked: could not find or load spatialindex_c-64.dll" in proc.stdout
+
+
+def test_section_keeps_nested_islands_and_their_holes():
+    mesh = trimesh.util.concatenate([trimesh.creation.box((size, size, 2)) for size in (4, 10, 2, 8)])
+    section = slice_xy_polygon(mesh, 0)
+    assert section.area == 10**2 - 8**2 + 4**2 - 2**2
+    assert sorted(len(shell.interiors) for shell in section.geoms) == [1, 1]
 
 
 def test_main_commands_run_without_rtree(tmp_path):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from . import _spatial as _spatial  # noqa: F401  (replaces trimesh's rtree broad phase; issue #23)
 from .io_3mf import _3MF_UNIT_SCALE_MM as _3MF_UNIT_SCALE_MM
 from .io_3mf import (
     MAX_3MF_COMPONENT_DEPTH,

@@ -1,22 +1,42 @@
-"""Pure-NumPy stand-in for the two ``rtree`` indexes trimesh uses on printlint's paths.
-
-rtree's native library needs the MSVC C++ runtime on Windows, which a clean
-Windows install lacks (issue #23). trimesh only uses rtree as a broad phase
-(closed axis-aligned box overlap) before exact tests, so answering the same
-box queries exactly here keeps every result the same without rtree:
-
-- ``mesh.ray`` -> ``mesh.triangles_tree`` (thin-wall ray casting, ``walls.py``)
-- ``Path2D.polygons_full`` -> ``trimesh.path.polygons.enclosure_tree`` (section holes)
-"""
+"""Local spatial queries for wall rays and planar sections, without rtree."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import Any
 
 import numpy as np
+import shapely
 import trimesh
-import trimesh.path.polygons
+from shapely.geometry import Polygon
+from trimesh.path.polygons import repair_invalid
+
+
+def section_polygons(section: trimesh.path.Path2D) -> list[Polygon]:
+    """Build shells and holes from trimesh's closed loops without its global Index.
+
+    As in Path2D.polygons_full, even nesting depths are solid. Only direct
+    children cut holes: islands inside a hole form their own shells. Query
+    one ring at a time so nested sections don't need a matrix of pairs.
+    """
+    rings = [ring for ring in section.polygons_closed if ring is not None and not ring.is_empty]
+    if len(rings) < 2:
+        return rings
+    tree = shapely.STRtree(rings)
+    depth = np.zeros(len(rings), dtype=np.int64)
+    for parent, ring in enumerate(rings):
+        children = tree.query(ring, predicate="contains")
+        depth[children[children != parent]] += 1
+
+    roots = np.flatnonzero(depth % 2 == 0)
+    if np.any(depth > 1):
+        roots = roots[np.argsort(depth[roots])]
+    result = []
+    for root in roots:
+        children = tree.query(rings[root], predicate="contains")
+        direct = np.sort(children[depth[children] == depth[root] + 1])
+        holes = [np.asarray(rings[child].exterior.coords)[::-1] for child in direct]
+        result.append(repair_invalid(Polygon(rings[root].exterior, holes)))
+    return result
 
 
 class BoxIndex:
@@ -26,10 +46,9 @@ class BoxIndex:
     ``[min_0..min_d, max_0..max_d]`` box and return matching ids in ascending order.
     """
 
-    def __init__(self, lo: np.ndarray, hi: np.ndarray, ids: np.ndarray | None = None) -> None:
+    def __init__(self, lo: np.ndarray, hi: np.ndarray) -> None:
         self._lo = np.asarray(lo, dtype=np.float64)
         self._hi = np.asarray(hi, dtype=np.float64)
-        self._ids = np.arange(len(self._lo), dtype=np.int64) if ids is None else np.asarray(ids, dtype=np.int64)
         self._dim = self._lo.shape[1]
         self.bounds = np.concatenate((self._lo.min(axis=0), self._hi.max(axis=0))) if len(self._lo) else np.zeros(2 * self._dim)
         # Per axis: boxes sorted by their low edge, and the widest box on that axis,
@@ -56,19 +75,7 @@ class BoxIndex:
         _, axis, start, stop = best
         cand = self._order[axis, start:stop]
         keep = np.all((self._lo[cand] <= q_hi) & (self._hi[cand] >= q_lo), axis=1)
-        return np.sort(self._ids[cand[keep]])
-
-
-class _RtreeIndex(BoxIndex):
-    """Drop-in for ``rtree.index.Index(stream)`` as trimesh's ``enclosure_tree`` builds it."""
-
-    def __init__(self, stream: Iterable[tuple[Any, Any, Any]]) -> None:
-        items = [(int(i), np.asarray(b, dtype=np.float64)) for i, b, _ in stream]
-        ids = np.array([i for i, _ in items], dtype=np.int64)
-        # trimesh only feeds 2D polygon bounds here: (minx, miny, maxx, maxy).
-        boxes = np.array([b for _, b in items], dtype=np.float64).reshape(len(items), 4)
-        half = boxes.shape[1] // 2
-        super().__init__(boxes[:, :half], boxes[:, half:], ids)
+        return np.sort(cand[keep])
 
 
 def intersects_first(mesh: trimesh.Trimesh, origins: np.ndarray, directions: np.ndarray) -> np.ndarray:
@@ -87,10 +94,3 @@ def intersects_first(mesh: trimesh.Trimesh, origins: np.ndarray, directions: np.
     result = np.full(len(origins), -1, dtype=np.int64)
     result[index_ray] = index_tri
     return result
-
-
-# trimesh binds rtree's Index at import (or an error placeholder when rtree is
-# missing or its DLL fails to load). Always use the stand-in so every platform
-# takes the same path, with or without rtree installed.
-_polygons: Any = trimesh.path.polygons
-_polygons.Index = _RtreeIndex
