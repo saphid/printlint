@@ -87,6 +87,7 @@ WARN P003 blocky_primitive_owl.stl: Only 7% of the footprint touches the bed. Th
      Fix: Add a brim in your slicer to widen the first layer.
 WARN P008 blocky_primitive_owl.stl: A thin section (1 mm thick, 8 mm wide) may snap along a layer line, at the top of the part (87.9 mm above its base), toward the left (seen from the front) [file: X -11, Y 2, Z 88]. Another one is at the top of the part, toward the right.
      Fix: Make it thicker or add a small brace where it joins the part.
+Something unclear or wrong? Run: printlint feedback
 ```
 
 **How to read it.** Start with the first `FAIL` and its `Fix:`. Here, the ledge needs support. `FAIL` means a check did not pass, not that the print is certain to fail. `WARN` marks something to review. Warnings come last and only block a pass with `--strict`. Look up a code such as `P005` with `printlint rules`.
@@ -96,6 +97,8 @@ Left and right match the picture's **Front Elevation**. From above, the front is
 Use `--details` for exact measurements and limits. For scripts, `--json` and MCP return `passed` for the selected mode, including `--strict` (MCP `strict: true`). The CLI exits `0` for a pass, `1` for a failed check and `2` for invalid arguments or configuration. The structured `score` tracks the fraction of error-level checks passed, not the chance of a good print. Warnings can fail a strict check even with a score of 10.
 
 If the model is saved above the bed, `P003` reports the offset and how much of the base would touch the bed at Z=0. Not all slicers correct the offset, so it still fails. `printlint orient part.stl --seat -o part_on_bed.stl` moves the whole file along Z only, without rotating it or changing X or Y. Check the copy again: meeting the contact minimum does not guarantee adhesion.
+
+If the output is unclear or seems wrong, the last line points to [Feedback](#feedback).
 
 **3. Get the picture** with the problems marked. `--from-check` runs the check first; `-o` names the image file it writes in the current folder:
 
@@ -146,7 +149,7 @@ If the assistant says it cannot start printlint, replace `"printlint"` with the 
 
 If you installed with `py -m pip` and `where printlint` finds nothing (the "not recognized" case above), use `"command": "py"` and `"args": ["-m", "printlint", "mcp"]` instead.
 
-Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets six tools: check, inspect (sizes, weight, bed contact), render (the picture), orient (suggest a print orientation or move the part to Z=0), rules and profiles.
+Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets seven tools: check, inspect (sizes, weight, bed contact), render (the picture), orient (suggest a print orientation or move the part to Z=0), rules, profiles and feedback (a pre-filled issue link that opens and posts nothing).
 
 There is also an Agent Skill, a short instruction file that tells an assistant when to run printlint and how to read the results. Setup for Claude Code, Codex and Hermes Agent is in [Agent Skill and MCP Setup](#agent-skill-and-mcp-setup).
 
@@ -165,6 +168,25 @@ There is also an Agent Skill, a short instruction file that tells an assistant w
 **What does it not know?** It checks geometry against your printer and material limits. It does not know your exact slicer settings, unless you check the sliced file. A `PASS` means the model has no problems printlint can find, not that the print cannot fail.
 
 **Can it fix the model for me?** `printlint orient part.stl -o part_oriented.stl` writes a suggested orientation based on overhangs and bed contact. It may keep the original orientation. Run `printlint check part_oriented.stl` with the same profile to see what still needs attention.
+
+## Feedback
+
+Something in the output confusing, a result that looks wrong, or printlint will not install? Tell us, in plain words. After a check, type:
+
+```sh
+printlint feedback
+```
+
+Choose the kind of feedback, decide whether to include your last check, and describe the problem in one line. Review the preview in your terminal. It includes the printlint, OS and Python versions. Press Enter to cancel, or type `y` to open the form.
+
+**Opening the link sends the previewed fields to GitHub**, even before you sign in. Only clicking **Create** on GitHub posts a public issue. You can edit the form first. Check the preview for private details, including file names. The link itself contains the fields, so treat it like the report. printlint never uploads your model. You can drag it into the issue yourself.
+
+- `printlint check part.stl --printer a1 | printlint feedback` prints a preview and link. So do `--no-open` and noninteractive runs. No browser opens. If a browser fails to open after you say yes, you get the link instead.
+- Long reports are shortened. Nothing goes to your clipboard. To keep the scrubbed text yourself, pipe the check into `printlint feedback --save-output report.txt`. Review the new file before attaching it. Existing files are never overwritten.
+- `printlint feedback --last` uses the most recent text check from the past 24 hours. The user cache holds one shortened command, up to 6,000 characters of report text, a timestamp, version and a fingerprint to match recent pipes. printlint removes recognized folders and user and computer names **before** saving. A new check replaces the old entry; JSON checks do not save reports.
+- After a check with problems, printlint prints one reminder line. Add `--no-feedback-hint`, or set `PRINTLINT_NO_FEEDBACK_HINT=1`, to turn it off.
+
+Or open an issue form directly: [new issue](https://github.com/saphid/printlint/issues/new/choose) (confusing output, wrong result, install or run problem, or an idea).
 
 Everything below is reference material: every command and option, the full list of checks, and setup details for AI agents.
 
@@ -219,6 +241,10 @@ printlint profiles
 
 # 7. Run as a zero-dependency MCP stdio server for any MCP-compatible LLM agent
 printlint mcp
+
+# 8. Report something confusing or wrong (opens a pre-filled GitHub issue; nothing is sent until you submit it)
+printlint check part.stl --printer a1 | printlint feedback
+printlint feedback --last --kind wrong -m "P003 flags a part that printed fine" --no-open
 ```
 
 ### Epistemic Tiers

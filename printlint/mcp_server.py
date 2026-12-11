@@ -1,8 +1,8 @@
 """Zero-dependency Model Context Protocol (MCP) stdio server for printlint.
 
-Exposes printlint_check, printlint_inspect, printlint_render, printlint_rules, and
-printlint_profiles over standard newline-delimited JSON-RPC 2.0 stdio transport.
-Successful results of check/inspect/rules/profiles carry the JSON payload as
+Exposes printlint_check, printlint_inspect, printlint_render, printlint_orient, printlint_rules,
+printlint_profiles and printlint_feedback (returns a pre-filled issue link; opens and posts nothing) over standard newline-delimited JSON-RPC 2.0 stdio transport.
+Successful results of check/inspect/orient/rules/profiles/feedback carry the JSON payload as
 `structuredContent` next to the text block (non-finite numbers become null).
 `printlint_render` returns the written PNG as an inline image block instead and has no
 outputSchema/structuredContent, because some clients (e.g. Codex) drop content blocks
@@ -14,10 +14,13 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+from . import feedback
 from ._version import __version__
 from .check import Report, check, inspect_target
 from .geometry import face_cap
@@ -196,6 +199,36 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "printlint_feedback",
+        "description": (
+            "Build a pre-filled GitHub issue link so the user can report confusing output, a wrong result, an install "
+            "problem or an idea. Opens and posts nothing. Show the user the fields and privacy notice. "
+            "Opening the link sends those fields to GitHub. Only Create posts a public issue."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["confusing", "wrong", "install", "idea"], "default": "confusing"},
+                "message": {"type": "string", "description": "One line, in the user's words, on what happened"},
+                "command": {"type": "string", "description": "The printlint command that was run, if any"},
+                "output": {"type": "string", "description": "The text report (or error) printlint gave, if any"},
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Pre-filled github.com issue URL for the matching issue form"},
+                "kind": {"type": "string"},
+                "title": {"type": "string"},
+                "fields": {"type": "object", "description": "Form field id -> pre-filled (scrubbed) text"},
+                "trimmed_lines": {"type": "integer", "description": "Output lines cut to fit the URL; ask the user to paste the rest"},
+                "privacy": {"type": "string", "description": "What was removed and what the user should know before submitting"},
+            },
+            "required": ["url", "kind", "title", "fields", "trimmed_lines", "privacy"],
+            "additionalProperties": True,
+        },
+    },
+    {
         "name": "printlint_profiles",
         "description": "List built-in printer and material profiles.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -287,6 +320,8 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 for k, v in MATERIAL_PROFILES.items()
             },
         }
+    if name == "printlint_feedback":
+        return _feedback(args)
     if name == "printlint_render":
         findings: list[Any] | None = None
         if args.get("annotate") and args.get("from_check"):
@@ -337,6 +372,49 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         rep = _run_check(args)
         return rep.to_dict(strict=bool(args.get("strict")))
     raise ValueError(f"unknown tool: {name}")
+
+
+def _unquote(tok: str) -> str:
+    return tok[1:-1] if len(tok) > 1 and tok[0] == tok[-1] and tok[0] in "'\"" else tok
+
+
+def _feedback(args: dict[str, Any]) -> dict[str, Any]:
+    kind = args.get("kind") or "confusing"
+    if kind not in feedback.KINDS:
+        raise ValueError(f"kind must be one of {', '.join(feedback.KINDS)}, got {kind!r}")
+    texts = {}
+    for key in ("message", "command", "output"):
+        val = args.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"{key} must be a string")
+        texts[key] = val or ""
+    # Paths in the command are known exactly (quotes and spaces included), so cut them in the output and message too.
+    # Windows paths use ``\`` as a separator, which POSIX shlex would read as an escape (``C:\a\b.stl`` -> ``C:ab.stl``).
+    # For those, the path rule first cuts absolute paths (unquoted ones may hold spaces), then a Windows-style split cuts
+    # relative ones (``.\Acme\x.stl``). ``Acme\ Secret/x.stl`` (an escaped space) stays POSIX.
+    raw = texts["command"]
+    known: list[str] = []
+    try:
+        if re.search(r"\\[\w.]", raw):
+            quoted_abs = [_unquote(t) for t in shlex.split(raw, posix=False) if _unquote(t) != t]
+            argv = [_unquote(t) for t in shlex.split(feedback.scrub_text(raw, quoted_abs), posix=False)]
+            known = quoted_abs + [a.split("=", 1)[-1] if a.startswith("--") else a for a in argv]
+        else:
+            argv = shlex.split(raw, posix=True)
+            known = [a.split("=", 1)[-1] if a.startswith("--") else a for a in argv]
+    except ValueError:  # unbalanced quotes: fall back to the free-text scrubber
+        argv, known = [], []
+    command = feedback.scrub_command(argv) if argv else feedback.scrub_text(" ".join(raw.split()))
+    output = feedback.scrub_text(feedback.strip_hint(texts["output"]), known)
+    link = feedback.build_link(kind, feedback.scrub_text(texts["message"], known), command, output)
+    return {
+        "url": link.url,
+        "kind": link.kind,
+        "title": link.title,
+        "fields": link.fields,
+        "trimmed_lines": link.trimmed_lines,
+        "privacy": feedback.PRIVACY_NOTE,
+    }
 
 
 def _render_image_block(payload: dict[str, Any]) -> dict[str, Any] | None:
