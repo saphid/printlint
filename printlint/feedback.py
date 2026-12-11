@@ -139,16 +139,17 @@ def format_hint() -> str:
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # An absolute path: /a/b, ~/a/b, C:\a\b, C:/a/b or \\server\share\b, not preceded by a word character (so ``g/cm^3`` and
-# ``height/width`` stay), not the ``//`` of a web URL and not a spaced `` / `` in prose. Folder names may hold spaces
-# and punctuation (``Jane O'Brien``, ``Smith, John``, ``Prints (old)``), so a folder runs to the next separator; it may
-# not end in a space, so ``/a/x.stl and /b/y.stl`` stays two paths, and may not run past a file name followed by a
-# space (``/a/x.stl scored 9.17/10`` keeps ``scored 9.17/10``). A root ``/`` must start a name (not ``+/-``). Keeps only
-# the last component.
-_DIR = r"(?:(?!\.[A-Za-z0-9]{1,5}\s)[^\n\\/:\"])*[^\s\\/:\"]"
+# ``height/width`` stay), not the ``//`` of a web URL and not ``+/-`` or a spaced `` / `` in prose. Folder names may hold
+# spaces, dots and punctuation (``Jane O'Brien``, ``Smith, John``, ``Prints v1.2 (old)``), so a folder runs to the next
+# separator. It may not end in a space, and may not run past a model or text file name followed by a space or
+# punctuation, so ``/a/x.stl, score 9/10`` and ``['/a/x.stl', '/b/y.stl']`` keep their prose. Keeps only the last
+# component. When unsure it cuts too much, never too little: the user sees every field before submitting.
+_FILE_END = r"\.(?:stl|3mf|obj|ply|step|stp|gcode|toml|json|png|jpe?g|txt|log|zip|py|scad|md|csv)(?=[\s,;)\]'\"]|$)"
+_DIR = rf"(?:(?!{_FILE_END})[^\n\\/:\"])*[^\s\\/:\"]"
 _ABS_PATH_RE = re.compile(
-    rf"(?<![\w.~/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?=[\w~.$@]))(?:{_DIR}[\\/])*([^\s\\/:'\"()\[\],;]*)"
+    rf"(?<![\w.~/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?=[\w~.$@]))(?:{_DIR}[\\/])*([^\s\\/:'\"()\[\],;]*)",
+    re.IGNORECASE,
 )
-_FILE_NAME_RE = re.compile(r"[\w.\-/\\]+\.[A-Za-z0-9]{1,5}\b")  # a file name or relative path
 _FILE_URI_RE = re.compile(r"\bfile://(?=/|[A-Za-z]:)", re.IGNORECASE)
 MIN_IDENTITY_CHARS = 3  # shorter user names ("a", "pi") would rewrite ordinary words in the report
 
@@ -189,8 +190,8 @@ def _basename(path: str) -> str:
     return name or path
 
 
-def _sub_in_match(pattern: re.Pattern[str], repl: str, m: re.Match[str]) -> str:
-    return pattern.sub(repl, m.group(0))
+def _keep_flag(repl: str, m: re.Match[str]) -> str:
+    return m.group(1) or repl
 
 
 def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
@@ -213,12 +214,10 @@ def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
     host_words = {socket.gethostname(), platform.node()}
     for word in _identity_words():
         repl = "<computer>" if word in host_words or any(word == h.split(".")[0] for h in host_words if h) else "<user>"
-        word_re = re.escape(word)
-        # Inside file names such as ``jdoe_bracket.stl`` (only letters and digits join a name there) ...
-        inside = re.compile(rf"(?<![A-Za-z0-9]){word_re}(?![A-Za-z0-9])", re.IGNORECASE)
-        text = _FILE_NAME_RE.sub(partial(_sub_in_match, inside, repl), text)
-        # ... and as a whole word elsewhere, so ``--max-faces`` or ``max_overhang_deg`` survive a user called "max".
-        text = re.sub(rf"(?<![\w-]){word_re}(?![\w-])", repl, text, flags=re.IGNORECASE)
+        # Only letters and digits join a name, so ``jdoe_bracket v2.stl`` and ``lxso1_scan (1).stl`` are caught; command
+        # flags such as ``--max-faces`` or ``--printer`` are skipped whole.
+        pattern = re.compile(rf"(--[\w-]+)|(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", re.IGNORECASE)
+        text = pattern.sub(partial(_keep_flag, repl), text)
     return text
 
 
@@ -424,8 +423,8 @@ STDIN_NOTICE_SECONDS = 3.0
 
 def _stdin_notice() -> None:
     print(
-        "Waiting for the text piped into printlint feedback (a check can take a while). "
-        "To stop, press Ctrl+C, then run: printlint feedback --last",
+        "Waiting for the text piped into printlint feedback. If a check is still running, let it finish. "
+        "If nothing is piped in, press Ctrl+C to stop.",
         file=sys.stderr,
     )
     sys.stderr.flush()

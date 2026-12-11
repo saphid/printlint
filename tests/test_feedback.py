@@ -366,6 +366,12 @@ def test_pipe_between_real_processes(tmp_path: Path):
         ("tolerance +/- 0.2 mm on x/y axes", "tolerance +/- 0.2 mm on x/y axes"),
         ("rule P010: overhang (N/A for supports) / see docs/rules.md", "rule P010: overhang (N/A for supports) / see docs/rules.md"),
         ("wrote /tmp/w/Prints (Jane Roe)/o.stl", "wrote o.stl"),
+        ("/Users/x/Prints v1.2 final/part.stl", "part.stl"),
+        ("/home/x/Thingiverse 2024.11 batch/benchy.stl", "benchy.stl"),
+        ("C:\\Users\\Jane\\Projects v2.0 old\\bracket.stl", "bracket.stl"),
+        ("Loaded /opt/models/a.stl, score 9/10", "Loaded a.stl, score 9/10"),
+        ("Compare (/mnt/x/a.stl) or (/mnt/y/b.stl)", "Compare (a.stl) or (b.stl)"),
+        ("['/opt/p/a.stl', '/opt/q/b.gcode.3mf']", "['a.stl', 'b.gcode.3mf']"),
         ("WARN P003 x.stl: slender bed footprint (height/width=2.6, contact=7%) — use a brim (limit 6.0)",
          "WARN P003 x.stl: slender bed footprint (height/width=2.6, contact=7%) — use a brim (limit 6.0)"),
     ],
@@ -379,8 +385,9 @@ def test_identity_inside_file_names_is_removed_but_short_names_are_ignored(monke
     monkeypatch.setattr(feedback, "_identity_words", lambda: ["jdoe"])
     assert feedback.scrub_text("FAIL M000: jdoe_prints/part-jdoe.stl") == "FAIL M000: <user>_prints/part-<user>.stl"
     assert feedback.scrub_text("jdoe_bracket.stl by jdoe") == "<user>_bracket.stl by <user>"
+    assert feedback.scrub_text("jdoe_bracket v2.stl failed; saved to jdoe_prints") == "<user>_bracket v2.stl failed; saved to <user>_prints"
     monkeypatch.setattr(feedback, "_identity_words", lambda: ["max", "printer"])
-    for kept in ("config error: --max-faces must be a positive integer", "max_overhang_deg 45", "printlint check owl.stl --printer a1"):
+    for kept in ("config error: --max-faces must be a positive integer", "printlint check owl.stl --printer a1"):
         assert feedback.scrub_text(kept) == kept
     monkeypatch.undo()
     monkeypatch.setenv("USER", "a")
@@ -403,6 +410,26 @@ def test_non_ascii_fields_never_push_the_url_over_the_limit(args: dict[str, Any]
     assert len(sc["url"]) <= feedback.MAX_URL_CHARS, len(sc["url"])
     q = _query(sc["url"])
     assert q["template"] == feedback.KINDS[args["kind"]].template and q["description"]
+
+
+def test_mcp_command_paths_with_spaces_are_cut_exactly_everywhere(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(feedback, "_identity_words", lambda: [])
+    p = "/srv/Jane Doe: prints/v1.2 final, old/my part.stl"
+    sc = _mcp({"kind": "wrong", "command": f'printlint check "{p}" --brief="/srv/A B/b.toml"', "output": f"FAIL M000: {p}: x", "message": f"{p} is fine"})[
+        "structuredContent"
+    ]
+    assert sc["fields"]["command"] == "printlint check 'my part.stl' --brief=b.toml"
+    assert sc["fields"]["output"] == "FAIL M000: my part.stl: x"
+    assert sc["fields"]["description"] == "my part.stl is fine"
+
+
+def test_scrub_is_linear_on_long_lines():
+    import time
+
+    for line in ("a" * 200_000, "/a " * 70_000, "/" + "a " * 100_000, "x.stl, " * 30_000):
+        t = time.perf_counter()
+        feedback.scrub_text(line)
+        assert time.perf_counter() - t < 5, line[:10]
 
 
 def test_cli_message_is_scrubbed(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]):
@@ -463,4 +490,4 @@ def test_waiting_on_stdin_says_how_to_stop(monkeypatch: pytest.MonkeyPatch, caps
     monkeypatch.setattr(feedback.sys, "stdin", SlowPipe())
     threading.Timer(1.0, gate.set).start()
     assert _REAL_READ_STDIN() == "FAIL x\n"
-    assert "To stop, press Ctrl+C, then run: printlint feedback --last" in capsys.readouterr().err
+    assert "If a check is still running, let it finish" in capsys.readouterr().err

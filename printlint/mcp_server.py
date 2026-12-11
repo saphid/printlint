@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, TextIO
@@ -373,9 +374,15 @@ def _feedback(args: dict[str, Any]) -> dict[str, Any]:
         if val is not None and not isinstance(val, str):
             raise ValueError(f"{key} must be a string")
         texts[key] = val or ""
-    command = feedback.scrub_text(" ".join(texts["command"].split()))[: feedback.MAX_COMMAND_CHARS]
-    output = feedback.scrub_text(feedback.strip_hint(texts["output"]))
-    link = feedback.build_link(kind, feedback.scrub_text(texts["message"]), command, output)
+    # Paths in the command are known exactly (quotes and spaces included), so cut them in the output and message too.
+    try:
+        argv = shlex.split(texts["command"], posix=True)
+    except ValueError:  # unbalanced quotes: fall back to the free-text scrubber
+        argv = []
+    known = [a.split("=", 1)[-1] if a.startswith("--") else a for a in argv]
+    command = feedback.scrub_command(argv) if argv else feedback.scrub_text(" ".join(texts["command"].split()))
+    output = feedback.scrub_text(feedback.strip_hint(texts["output"]), known)
+    link = feedback.build_link(kind, feedback.scrub_text(texts["message"], known), command, output)
     return {
         "url": link.url,
         "kind": link.kind,
