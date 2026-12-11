@@ -80,7 +80,9 @@ def test_step_worker_crash_maps_to_value_error(tmp_path, monkeypatch):
     step_file = tmp_path / "boom.step"
     step_file.write_text("ISO-10303-21;\n", encoding="utf-8")
     _fake_cad_worker(monkeypatch, "import os; os.abort()")
-    with pytest.raises(ValueError, match="crashed or exceeded"):
+    # The memory-limit hint is only true where RLIMIT_AS is applied (Linux); elsewhere it must not be claimed.
+    expected = "crashed or exceeded" if io_step.MEMORY_LIMIT_ENFORCED else r"crashed \(exit"
+    with pytest.raises(ValueError, match=expected):
         load_step_objects_strict(step_file)
 
     rep = check(step_file)

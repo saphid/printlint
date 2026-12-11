@@ -17,7 +17,14 @@ from .gcode import GcodeAnalysis, parse_gcode
 from .profiles import PrintProfile
 
 SLICER_CANDIDATES: dict[str, tuple[str, ...]] = {
-    "prusa": ("prusa-slicer", "prusaslicer", "/Applications/Original Prusa Drivers/PrusaSlicer.app/Contents/MacOS/PrusaSlicer"),
+    "prusa": (
+        # Windows ships a console build for command-line use next to the GUI prusa-slicer.exe.
+        "prusa-slicer-console",
+        "prusa-slicer",
+        "prusaslicer",
+        "/Applications/Original Prusa Drivers/PrusaSlicer.app/Contents/MacOS/PrusaSlicer",
+        r"C:\Program Files\Prusa3D\PrusaSlicer\prusa-slicer-console.exe",
+    ),
     "orca": ("orca-slicer", "orcaslicer", "/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer"),
     "bambu": ("bambu-studio", "BambuStudio", "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"),
 }
