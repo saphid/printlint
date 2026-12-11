@@ -21,6 +21,7 @@ import threading
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -138,13 +139,16 @@ def format_hint() -> str:
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # An absolute path: /a/b, ~/a/b, C:\a\b, C:/a/b or \\server\share\b, not preceded by a word character (so ``g/cm^3`` and
-# ``height/width`` stay) and not the ``//`` of a web URL. Folder names may hold spaces (personal names often do), so a
-# folder runs to the next separator; it may not end in a space, so ``/a/x.stl and /b/y.stl`` stays two paths. Keeps
-# only the last component.
-_DIR = r"[^\n\\/:'\"()\[\],;]*[^\s\\/:'\"()\[\],;]"
+# ``height/width`` stay), not the ``//`` of a web URL and not a spaced `` / `` in prose. Folder names may hold spaces
+# and punctuation (``Jane O'Brien``, ``Smith, John``, ``Prints (old)``), so a folder runs to the next separator; it may
+# not end in a space, so ``/a/x.stl and /b/y.stl`` stays two paths, and may not run past a file name followed by a
+# space (``/a/x.stl scored 9.17/10`` keeps ``scored 9.17/10``). A root ``/`` must start a name (not ``+/-``). Keeps only
+# the last component.
+_DIR = r"(?:(?!\.[A-Za-z0-9]{1,5}\s)[^\n\\/:\"])*[^\s\\/:\"]"
 _ABS_PATH_RE = re.compile(
-    rf"(?<![\w.~/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?!/))(?:{_DIR}[\\/])*([^\s\\/:'\"()\[\],;]*)"
+    rf"(?<![\w.~/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?=[\w~.$@]))(?:{_DIR}[\\/])*([^\s\\/:'\"()\[\],;]*)"
 )
+_FILE_NAME_RE = re.compile(r"[\w.\-/\\]+\.[A-Za-z0-9]{1,5}\b")  # a file name or relative path
 _FILE_URI_RE = re.compile(r"\bfile://(?=/|[A-Za-z]:)", re.IGNORECASE)
 MIN_IDENTITY_CHARS = 3  # shorter user names ("a", "pi") would rewrite ordinary words in the report
 
@@ -185,6 +189,10 @@ def _basename(path: str) -> str:
     return name or path
 
 
+def _sub_in_match(pattern: re.Pattern[str], repl: str, m: re.Match[str]) -> str:
+    return pattern.sub(repl, m.group(0))
+
+
 def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
     """Remove paths and identity from free text: known paths -> file name, home -> ``~``, other absolute paths -> file
     name, then the user name and computer name -> ``<user>`` / ``<computer>``."""
@@ -205,8 +213,12 @@ def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
     host_words = {socket.gethostname(), platform.node()}
     for word in _identity_words():
         repl = "<computer>" if word in host_words or any(word == h.split(".")[0] for h in host_words if h) else "<user>"
-        # Also inside file names such as ``jdoe_bracket.stl``; only letters and digits count as the same word.
-        text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", repl, text, flags=re.IGNORECASE)
+        word_re = re.escape(word)
+        # Inside file names such as ``jdoe_bracket.stl`` (only letters and digits join a name there) ...
+        inside = re.compile(rf"(?<![A-Za-z0-9]){word_re}(?![A-Za-z0-9])", re.IGNORECASE)
+        text = _FILE_NAME_RE.sub(partial(_sub_in_match, inside, repl), text)
+        # ... and as a whole word elsewhere, so ``--max-faces`` or ``max_overhang_deg`` survive a user called "max".
+        text = re.sub(rf"(?<![\w-]){word_re}(?![\w-])", repl, text, flags=re.IGNORECASE)
     return text
 
 
@@ -411,8 +423,11 @@ STDIN_NOTICE_SECONDS = 3.0
 
 
 def _stdin_notice() -> None:
-    eof = "Ctrl+Z, then Enter" if sys.platform == "win32" else "Ctrl+D"
-    print(f"Waiting for the text piped into printlint feedback. If you did not pipe anything in, press {eof}.", file=sys.stderr)
+    print(
+        "Waiting for the text piped into printlint feedback (a check can take a while). "
+        "To stop, press Ctrl+C, then run: printlint feedback --last",
+        file=sys.stderr,
+    )
     sys.stderr.flush()
 
 
@@ -473,7 +488,11 @@ def _ask_kind(streams: tuple[TextIO, TextIO]) -> str:
 def run(kind: str | None, message: str | None, last: bool, no_open: bool, out: TextIO) -> int:
     """``printlint feedback``. Returns the process exit code."""
     command, output, known_paths = "", "", []
-    piped = "" if last or kind == "idea" else _read_stdin()
+    try:
+        piped = "" if last or kind == "idea" else _read_stdin()
+    except KeyboardInterrupt:
+        print("\nCancelled. Nothing was sent.", file=out)
+        return 1
     cached = load_last_check()
     if last:
         if cached is None:

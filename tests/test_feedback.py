@@ -356,6 +356,18 @@ def test_pipe_between_real_processes(tmp_path: Path):
         ("see file:///home/alice/secret/x.stl and path:/home/alice/y.stl", "see x.stl and path:y.stl"),
         ("/a/x.stl and /b/y.stl", "x.stl and y.stl"),
         ("see https://github.com/saphid/printlint/issues", "see https://github.com/saphid/printlint/issues"),
+        ("FAIL M000: /tmp/Jane O'Brien prints/part.stl: x", "FAIL M000: part.stl: x"),
+        ("FAIL M000: /tmp/Projects (Jane Smith)/part.txt: x", "FAIL M000: part.txt: x"),
+        ("/data/Smith, John/part.stl; D:\\Prints\\Jane's\\a.stl", "part.stl; a.stl"),
+        ("No such file: '/srv/Jane Doe/x.stl'", "No such file: 'x.stl'"),
+        ("Nozzle 0.4 / 0.6 mm and bed 256/256", "Nozzle 0.4 / 0.6 mm and bed 256/256"),
+        ("check of /mnt/data/part.stl scored 9.17/10 but P005", "check of part.stl scored 9.17/10 but P005"),
+        ("Checked /data/x.stl and wrote the report to out/report.md", "Checked x.stl and wrote the report to out/report.md"),
+        ("tolerance +/- 0.2 mm on x/y axes", "tolerance +/- 0.2 mm on x/y axes"),
+        ("rule P010: overhang (N/A for supports) / see docs/rules.md", "rule P010: overhang (N/A for supports) / see docs/rules.md"),
+        ("wrote /tmp/w/Prints (Jane Roe)/o.stl", "wrote o.stl"),
+        ("WARN P003 x.stl: slender bed footprint (height/width=2.6, contact=7%) — use a brim (limit 6.0)",
+         "WARN P003 x.stl: slender bed footprint (height/width=2.6, contact=7%) — use a brim (limit 6.0)"),
     ],
 )
 def test_paths_with_spaces_anywhere_keep_only_the_file_name(text: str, want: str, monkeypatch: pytest.MonkeyPatch):
@@ -366,6 +378,10 @@ def test_paths_with_spaces_anywhere_keep_only_the_file_name(text: str, want: str
 def test_identity_inside_file_names_is_removed_but_short_names_are_ignored(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(feedback, "_identity_words", lambda: ["jdoe"])
     assert feedback.scrub_text("FAIL M000: jdoe_prints/part-jdoe.stl") == "FAIL M000: <user>_prints/part-<user>.stl"
+    assert feedback.scrub_text("jdoe_bracket.stl by jdoe") == "<user>_bracket.stl by <user>"
+    monkeypatch.setattr(feedback, "_identity_words", lambda: ["max", "printer"])
+    for kept in ("config error: --max-faces must be a positive integer", "max_overhang_deg 45", "printlint check owl.stl --printer a1"):
+        assert feedback.scrub_text(kept) == kept
     monkeypatch.undo()
     monkeypatch.setenv("USER", "a")
     monkeypatch.setenv("LOGNAME", "a")
@@ -421,6 +437,15 @@ def test_idea_never_waits_on_an_open_stdin(tmp_path: Path):
                 stream.close()
 
 
+def test_ctrl_c_while_waiting_on_stdin_cancels_cleanly(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    def interrupted() -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(feedback, "_read_stdin", interrupted)
+    assert main(["feedback", "--kind", "wrong", "-m", "x", "--no-open"]) == 1
+    assert "Cancelled. Nothing was sent." in capsys.readouterr().out
+
+
 def test_waiting_on_stdin_says_how_to_stop(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     import threading
 
@@ -438,4 +463,4 @@ def test_waiting_on_stdin_says_how_to_stop(monkeypatch: pytest.MonkeyPatch, caps
     monkeypatch.setattr(feedback.sys, "stdin", SlowPipe())
     threading.Timer(1.0, gate.set).start()
     assert _REAL_READ_STDIN() == "FAIL x\n"
-    assert "If you did not pipe anything in, press" in capsys.readouterr().err
+    assert "To stop, press Ctrl+C, then run: printlint feedback --last" in capsys.readouterr().err
