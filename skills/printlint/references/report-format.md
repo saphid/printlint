@@ -1,6 +1,6 @@
 # printlint JSON report reference
 
-Shapes produced by printlint v0.6.2. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. Over MCP, when `tools/list` shows an `outputSchema` for a tool, its successful results also include this JSON as `structuredContent` (check, inspect, rules, profiles), and `printlint_render` returns the rendered PNG as an inline image block (`printlint render part.stl --from-check` or MCP `from_check: true` draws each failing finding's `location` on it as a red error or yellow warning marker; `--annotate report.json` uses a saved report).
+Shapes produced by printlint v0.6.2. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. Over MCP, when `tools/list` shows an `outputSchema` for a tool, its successful results also include this JSON as `structuredContent` (check, inspect, rules, profiles). `printlint_render` returns the PNG as an inline image block. Prefer `printlint render part.stl --annotate report.json` (MCP `annotate`) to mark locations from a saved check. Red markers indicate errors and yellow markers indicate warnings. Findings without a `location` have no marker. Use the report, not the marker count, for the verdict.
 
 ## `printlint check <target> --json`
 
@@ -55,7 +55,9 @@ Shapes produced by printlint v0.6.2. Run `printlint rules --json` for the full r
 
 ## `printlint inspect <target> --json`
 
-Mesh targets (`kind: "mesh"`): top-level `profile`, `mode`, `pieces`, `est_total_mass_g`, `mass_source`, `parts[]`, `kind`. Each `parts[]` entry includes `file`, `extents_mm`, `z_min_mm`, `volume_mm3`, `surface_area_mm2`, `est_mass_g`, `bed_contact_mm2`, `bed_contact_ratio`, `triangles`, `watertight`, `manifold`, `unsupported_overhang_mm2`, `bridged_area_mm2`, `floating_islands`, and usually `suggested_orientations`.
+Mesh targets (`kind: "mesh"`): top-level `profile`, `mode`, `pieces`, `est_total_mass_g`, `mass_source`, `parts[]`, `kind`. Each `parts[]` entry includes `file`, `extents_mm`, `z_min_mm`, `volume_mm3`, `surface_area_mm2`, `est_mass_g`, `on_bed`, `bed_contact_mm2`, `bed_contact_ratio`, `seated_bed_contact_mm2`, `seated_bed_contact_ratio`, `triangles`, `watertight`, `manifold`, `unsupported_overhang_mm2`, `bridged_area_mm2`, `floating_islands`, and usually `suggested_orientations`.
+
+`z_min_mm` is the file's lowest Z. Positive means above the bed. `on_bed` uses the same height tolerance as P003, not a minimum-area test. `bed_contact_mm2` and `bed_contact_ratio` describe the saved position. The `seated_` fields estimate contact after translating the whole file to Z=0 without rotating it. Inspection does not move the model.
 
 `suggested_orientations[]` (single-body parts and touching multicolor composites up to 50k triangles):
 
@@ -82,5 +84,5 @@ G-code targets (`kind: "gcode"`): `gcode` includes `source`, `layer_count`, `pla
 | Code | Meaning |
 |---|---|
 | `0` | Passed (with `--strict`: also no failing warnings) |
-| `1` | Lint failure |
+| `1` | Lint failure or incomplete inspection (see `load_errors` in inspection JSON) |
 | `2` | Bad arguments, unreadable brief, bad `--bed`, or other config error |
