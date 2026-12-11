@@ -31,7 +31,7 @@ pip install "git+https://github.com/saphid/printlint@v0.6.1"
 pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.6.1"  # adds .step/.stp
 ```
 
-Optional MCP server (same checks as tools instead of shell calls): run `printlint mcp` as a stdio server named `printlint`. It exposes `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_orient`, `printlint_rules` and `printlint_profiles`. Hermes registers them as `mcp_printlint_printlint_check` and so on. Setup snippets for Hermes, Claude Code and Codex are in the printlint README, section "Agent Skill and MCP Setup".
+Optional MCP server (same checks as tools instead of shell calls): run `printlint mcp` as a stdio server named `printlint`. It exposes `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_orient`, `printlint_rules`, `printlint_profiles` and `printlint_feedback`. Hermes registers them as `mcp_printlint_printlint_check` and so on. Setup snippets for Hermes, Claude Code and Codex are in the printlint README, section "Agent Skill and MCP Setup".
 
 ## How to Run
 
@@ -89,6 +89,7 @@ For full CAD submissions (`submission.json`, parametric source, `--rebuild`), fo
 - **Print-in-place and multi-body parts:** `P004` expects one body per file, so a single STL of a print-in-place hinge fails with "2 bodies". Do not fuse the parts to pass: declare the body count in `submission.json` (for example `{"parts": [{"file": "hinge.stl", "bodies": 2}]}`) and check the directory instead. `P009` then checks that separate bodies keep the material's `min_clearance_mm` gap so they do not fuse.
 - **Wrong printer:** the default profile is `p1s` + `pla`. Bed fit (`P002`), overhang limits and G-code drift rules depend on `--printer`, `--material` and `--nozzle`, so set them.
 - **Slow or large meshes:** inputs are capped (about 50 MiB, 500k faces). For a trusted high-poly file, raise the cap with `--max-faces` (MCP `max_faces`); otherwise decimate huge scans before you check them.
+- **User confused, or a result looks wrong:** offer a feedback link. Ask the user to run `printlint feedback --last` (it opens a pre-filled GitHub issue), or call MCP `printlint_feedback` with `kind` (`confusing`, `wrong`, `install` or `idea`), `message`, `command` and `output`, and give the user the returned `url`. It opens and posts nothing; the user submits it on GitHub.
 - **Do not edit the mesh to pass:** fix the parametric source and re-export, or `--rebuild` (M002) will fail.
 
 ## Verification

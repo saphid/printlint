@@ -84,6 +84,7 @@ WARN P003 blocky_primitive_owl.stl: slender bed footprint (height/width=2.6, con
 FAIL P005 blocky_primitive_owl.stl: unsupported overhang 1412 mm^2 (worst: cantilever 1412 mm^2 @ 90 deg, loc [0.0, 0.4, 12.0]) (limit 100.0)
 WARN P008 blocky_primitive_owl.stl: narrow Z-loaded neck (8.0 mm^2, 1.0x8.0 mm over 10.9 mm Z) at [-11.0, 2.2, 87.9] (+1 more) — orient load along XY perimeters, widen neck, or add gussets/ribs (limit 15.0)
 FAIL  score 9.09/10  (10/11 checks)  [2 warning(s)]
+Something unclear or wrong? Run: printlint feedback
 ```
 
 **How to read it.** Each line is one problem. `FAIL` means the print will probably fail as the model is now. `WARN` means it may print, but look at it. The code (for example `P005`) names the check; `printlint rules` describes every code. In plain words, this output says:
@@ -94,7 +95,7 @@ FAIL  score 9.09/10  (10/11 checks)  [2 warning(s)]
 
 Positions such as `[0.0, 0.4, 12.0]` are X, Y, Z in millimetres, in the model's own coordinates (Z is height). The picture marks the same spots, so you do not need to read the numbers. The brim advice is about the whole base, so it has no dot.
 
-The last line is the summary. Any `FAIL` makes the whole result `FAIL`. The score only counts how many checks passed (here 10 of 11, so 9.09 out of 10). A model with no problems ends with a line like `PASS  score 10.0/10  (11/11 checks)`.
+The line with the score is the summary. Any `FAIL` makes the whole result `FAIL`. The score only counts how many checks passed (here 10 of 11, so 9.09 out of 10). A model with no problems ends with a line like `PASS  score 10.0/10  (11/11 checks)`. The last line points to [Feedback](#feedback), if the output does not make sense to you.
 
 **3. Get the picture** with the problems marked. `--from-check` runs the check first; `-o` names the image file it writes in the current folder:
 
@@ -145,7 +146,7 @@ If the assistant says it cannot start printlint, replace `"printlint"` with the 
 
 If you installed with `py -m pip` and `where printlint` finds nothing (the "not recognized" case above), use `"command": "py"` and `"args": ["-m", "printlint", "mcp"]` instead.
 
-Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets six tools: check, inspect (sizes, weight, bed contact), render (the picture), orient (turn the part to its best print orientation), rules and profiles.
+Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets seven tools: check, inspect (sizes, weight, bed contact), render (the picture), orient (turn the part to its best print orientation), rules, profiles, and feedback (a ready-made link to report a problem on GitHub; it opens and posts nothing).
 
 There is also an Agent Skill, a short instruction file that tells an assistant when to run printlint and how to read the results. Setup for Claude Code, Codex and Hermes Agent is in [Agent Skill and MCP Setup](#agent-skill-and-mcp-setup).
 
@@ -164,6 +165,24 @@ There is also an Agent Skill, a short instruction file that tells an assistant w
 **What does it not know?** It checks geometry against your printer and material limits. It does not know your exact slicer settings, unless you check the sliced file. A `PASS` means the model has no problems printlint can find, not that the print cannot fail.
 
 **Can it fix the model for me?** It can turn a part to a better print orientation: `printlint orient part.stl -o part_oriented.stl`. Other fixes you make in your design tool (or your AI assistant makes them).
+
+## Feedback
+
+Something in the output confusing, a result that looks wrong, or printlint will not install? Tell us, in plain words. After a check, type:
+
+```sh
+printlint feedback
+```
+
+It asks what kind of problem it is and for one line about it, then opens a GitHub issue page with your last check, the printlint version, your operating system and Python version already filled in. You can also pipe a check straight into it: `printlint check part.stl --printer a1 | printlint feedback`. Nothing is sent until you press "Create" on GitHub, and you can change any text first.
+
+- Folder paths are cut down to file names, and your user name and computer name are removed.
+- Your model file is not uploaded. To share it, drag it into the issue.
+- GitHub asks you to sign in (a free account) if you are not signed in.
+- On a computer without a browser (for example over SSH), or with `--no-open`, it prints the link instead.
+- After a check with problems, printlint prints one reminder line about this command. Add `--no-feedback-hint`, or set `PRINTLINT_NO_FEEDBACK_HINT=1`, to turn it off. For `--last`, printlint keeps a copy of the last check's text report (not the model) in your cache folder.
+
+Or open an issue form directly: [new issue](https://github.com/saphid/printlint/issues/new/choose) (confusing output, wrong result, install or run problem, or an idea).
 
 Everything below is reference material: every command and option, the full list of checks, and setup details for AI agents.
 
@@ -216,6 +235,10 @@ printlint profiles
 
 # 7. Run as a zero-dependency MCP stdio server for any MCP-compatible LLM agent
 printlint mcp
+
+# 8. Report something confusing or wrong (opens a pre-filled GitHub issue; nothing is sent until you submit it)
+printlint check part.stl --printer a1 | printlint feedback
+printlint feedback --last --kind wrong -m "P003 flags a part that printed fine" --no-open
 ```
 
 ### Epistemic Tiers

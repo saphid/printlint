@@ -1,0 +1,17 @@
+name: Idea or request
+description: A check, a printer, a feature or a change you would like.
+title: "Idea: "
+labels: ["feedback", "idea"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Your idea
+      description: What would help, and when would you use it?
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: printlint version and computer
+      description: Optional. The output of `printlint --version`, and Windows, macOS or Linux.

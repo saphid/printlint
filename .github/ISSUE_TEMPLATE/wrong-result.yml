@@ -1,0 +1,43 @@
+name: Wrong result
+description: printlint flagged a problem that is not real, or missed one that is.
+title: "Wrong result: "
+labels: ["feedback", "wrong-result"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for telling us. Wrong results are the most useful reports we get.
+        Tip: `printlint check part.stl --printer a1 | printlint feedback --kind wrong` fills in this page for you.
+  - type: dropdown
+    id: direction
+    attributes:
+      label: Which way was it wrong?
+      options:
+        - A false alarm (it flagged something that is fine)
+        - It missed a problem (the print failed, or the slicer showed one)
+        - Not sure
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Which line is wrong, and what did you see in the slicer or on the printed part?
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command you ran
+      placeholder: printlint check part.stl --printer a1
+  - type: textarea
+    id: output
+    attributes:
+      label: What printlint printed
+      render: text
+  - type: textarea
+    id: environment
+    attributes:
+      label: printlint version and computer
+      description: The output of `printlint --version`, and Windows, macOS or Linux.
+  - type: markdown
+    attributes:
+      value: A photo of the print or a slicer screenshot helps a lot. If you can share the model, drag the file into any text box above (put it in a .zip first if GitHub does not accept it).

@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Any
+from typing import Any, TextIO, cast
 
 from ._version import __version__
 from .check import check, inspect_target
+from .feedback import KINDS
 from .geometry import face_cap
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .rules import TIER_LABELS, describe_detailed
@@ -136,6 +137,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_plate_and_faces(c)
     c.add_argument("--strict", action="store_true", help="treat warnings as failures (exit non-zero)")
     c.add_argument("--json", action="store_true", help="emit structured JSON report")
+    c.add_argument(
+        "--no-feedback-hint",
+        action="store_true",
+        help="do not print the 'printlint feedback' hint after problems (or set PRINTLINT_NO_FEEDBACK_HINT=1)",
+    )
 
     i = sp.add_parser("inspect", help="measure extents, volume, mass, bed contact, overhangs, or G-code metadata")
     i.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad]), directory, or .gcode/.gcode.3mf")
@@ -180,6 +186,20 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--json", action="store_true")
 
     sp.add_parser("mcp", help="start a zero-dependency MCP stdio server for LLM agents")
+
+    fb = sp.add_parser(
+        "feedback",
+        help="report something confusing or wrong: opens a pre-filled GitHub issue (nothing is sent until you submit it)",
+        description=(
+            "Open a pre-filled GitHub issue in your browser. Pipe a check into it (printlint check part.stl | printlint feedback) "
+            "or add --last to include your last check. Paths are cut to file names, and your user and computer names are "
+            "removed. Your model file is never uploaded."
+        ),
+    )
+    fb.add_argument("--kind", choices=list(KINDS), default=None, help="confusing, wrong, install or idea (asked if omitted)")
+    fb.add_argument("-m", "--message", default=None, help="one line on what happened (asked if omitted)")
+    fb.add_argument("--last", action="store_true", help="include the last `printlint check` command and its text output")
+    fb.add_argument("--no-open", action="store_true", help="print the link instead of opening a browser")
     return ap
 
 
@@ -202,8 +222,46 @@ def main(argv: list[str] | None = None) -> int:
     if max_faces is not None and max_faces <= 0:
         print("config error: --max-faces must be a positive integer", file=sys.stderr)
         return 2
+    if a.cmd == "check" and not a.json:
+        return _check_with_record(a, list(sys.argv[1:] if argv is None else argv), max_faces)
     with face_cap(max_faces):
         return _main(a)
+
+
+class _Recorder:
+    """Pass-through text stream that also keeps a copy of what was written."""
+
+    def __init__(self, stream: TextIO, sink: list[str]) -> None:
+        self._stream = stream
+        self._sink = sink
+
+    def write(self, text: str) -> int:
+        self._sink.append(text)
+        return self._stream.write(text)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _check_with_record(a: argparse.Namespace, argv: list[str], max_faces: int | None) -> int:
+    """Run a human-readable check, save its text for `printlint feedback --last`, and add the feedback hint."""
+    from . import feedback
+
+    written: list[str] = []
+    real_out, real_err = sys.stdout, sys.stderr
+    sys.stdout = cast(TextIO, _Recorder(real_out, written))
+    sys.stderr = cast(TextIO, _Recorder(real_err, written))
+    try:
+        with face_cap(max_faces):
+            code = _main(a)
+    finally:
+        sys.stdout, sys.stderr = real_out, real_err
+    text = "".join(written)
+    feedback.save_last_check(argv, text)
+    problems = any(ln.startswith(("FAIL ", "WARN ")) for ln in text.splitlines())
+    if problems and feedback.hint_enabled(sys.stdout, a.no_feedback_hint):
+        print(feedback.format_hint())
+    return code
 
 
 def _main(a: argparse.Namespace) -> int:
@@ -238,6 +296,10 @@ def _main(a: argparse.Namespace) -> int:
             print(f"render error: {e}", file=sys.stderr)
             return 2
         return 0
+    if a.cmd == "feedback":
+        from . import feedback
+
+        return feedback.run(a.kind, a.message, a.last, a.no_open, sys.stdout)
     if a.cmd == "orient":
         from .orient import orient
 

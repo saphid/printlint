@@ -2,8 +2,8 @@
 
 Usage: python tests/smoke_installed.py <path-to-printlint-executable> <workdir>
 
-Runs ``--version``, ``rules``, ``check`` on the bundled owl STL with ``--printer a1``, ``render --from-check``
-and an MCP stdio handshake (initialize + tools/list), printing the check summary line and the MCP tool names.
+Runs ``--version``, ``rules``, ``check`` on the bundled owl STL with ``--printer a1``, ``feedback`` fed by that check,
+``render --from-check`` and an MCP stdio handshake (initialize + tools/list), printing the check summary line and the MCP tool names.
 """
 
 from __future__ import annotations
@@ -73,6 +73,22 @@ def main(exe: str, workdir: str) -> int:
     if not summary:
         raise SystemExit(f"no summary line in check output:\n{out}")
     print("check summary:", summary[-1].strip())
+
+    # `printlint check ... | printlint feedback --no-open`: the installed command builds the issue link from the pipe.
+    proc = subprocess.run(
+        [exe, "feedback", "--no-open", "--kind", "confusing", "-m", "smoke"],
+        cwd=wd,
+        input=out.encode("utf-8"),
+        capture_output=True,
+        timeout=120,
+    )
+    link = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()[-1] if proc.returncode == 0 else ""
+    if not link.startswith("https://github.com/saphid/printlint/issues/new?template=confusing-output.yml") or "command=printlint%20check%20owl.stl" not in link:
+        sys.stderr.write(proc.stdout.decode("utf-8", errors="replace") + proc.stderr.decode("utf-8", errors="replace"))
+        raise SystemExit("printlint feedback did not print the expected issue link")
+    if str(wd) in link or "my%20models" in link:
+        raise SystemExit("printlint feedback leaked a folder path into the link")
+    print("feedback link:", len(link), "chars")
 
     png = wd / "out.png"
     run(exe, "render", str(stl), "--from-check", "--printer", "a1", "-o", str(png), cwd=wd)

@@ -1,0 +1,28 @@
+name: Install or run problem
+description: printlint will not install, will not start, or stops with an error.
+title: "Install or run problem: "
+labels: ["feedback", "install-problem"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What did you type, and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command you ran
+      placeholder: pipx install printlint
+  - type: textarea
+    id: output
+    attributes:
+      label: The error text
+      description: Paste everything the terminal printed. Remove your user name from any paths.
+      render: text
+  - type: textarea
+    id: environment
+    attributes:
+      label: Your computer
+      description: Windows, macOS or Linux and its version, the Python version (`python3 --version` or `py --version`), and how you installed printlint (pipx, pip, py -m pip).

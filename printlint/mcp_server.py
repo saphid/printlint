@@ -1,8 +1,8 @@
 """Zero-dependency Model Context Protocol (MCP) stdio server for printlint.
 
-Exposes printlint_check, printlint_inspect, printlint_render, printlint_rules, and
-printlint_profiles over standard newline-delimited JSON-RPC 2.0 stdio transport.
-Successful results of check/inspect/rules/profiles carry the JSON payload as
+Exposes printlint_check, printlint_inspect, printlint_render, printlint_orient, printlint_rules,
+printlint_profiles and printlint_feedback (returns a pre-filled issue link; opens and posts nothing) over standard newline-delimited JSON-RPC 2.0 stdio transport.
+Successful results of check/inspect/orient/rules/profiles/feedback carry the JSON payload as
 `structuredContent` next to the text block (non-finite numbers become null).
 `printlint_render` returns the written PNG as an inline image block instead and has no
 outputSchema/structuredContent, because some clients (e.g. Codex) drop content blocks
@@ -18,6 +18,7 @@ import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+from . import feedback
 from ._version import __version__
 from .check import check, inspect_target
 from .geometry import face_cap
@@ -184,6 +185,36 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "printlint_feedback",
+        "description": (
+            "Build a pre-filled GitHub issue link so the user can report confusing output, a wrong result, an install "
+            "problem or an idea. Returns the URL only: it opens nothing and posts nothing. Give the link to the user; "
+            "they review and submit it on GitHub. Paths are cut to file names and user/computer names are removed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["confusing", "wrong", "install", "idea"], "default": "confusing"},
+                "message": {"type": "string", "description": "One line, in the user's words, on what happened"},
+                "command": {"type": "string", "description": "The printlint command that was run, if any"},
+                "output": {"type": "string", "description": "The text report (or error) printlint gave, if any"},
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Pre-filled github.com issue URL for the matching issue form"},
+                "kind": {"type": "string"},
+                "title": {"type": "string"},
+                "fields": {"type": "object", "description": "Form field id -> pre-filled (scrubbed) text"},
+                "trimmed_lines": {"type": "integer", "description": "Output lines cut to fit the URL; ask the user to paste the rest"},
+                "privacy": {"type": "string", "description": "What was removed and what the user should know before submitting"},
+            },
+            "required": ["url", "kind", "title", "fields", "trimmed_lines", "privacy"],
+            "additionalProperties": True,
+        },
+    },
+    {
         "name": "printlint_profiles",
         "description": "List built-in printer and material profiles.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -249,6 +280,8 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 for k, v in MATERIAL_PROFILES.items()
             },
         }
+    if name == "printlint_feedback":
+        return _feedback(args)
     if name == "printlint_render":
         findings: list[Any] | None = None
         if args.get("annotate") and args.get("from_check"):
@@ -328,6 +361,29 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             data["passed"] = rep.passed_strict
         return data
     raise ValueError(f"unknown tool: {name}")
+
+
+def _feedback(args: dict[str, Any]) -> dict[str, Any]:
+    kind = args.get("kind") or "confusing"
+    if kind not in feedback.KINDS:
+        raise ValueError(f"kind must be one of {', '.join(feedback.KINDS)}, got {kind!r}")
+    texts = {}
+    for key in ("message", "command", "output"):
+        val = args.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"{key} must be a string")
+        texts[key] = val or ""
+    command = feedback.scrub_text(" ".join(texts["command"].split()))[: feedback.MAX_COMMAND_CHARS]
+    output = feedback.scrub_text(feedback.strip_hint(texts["output"]))
+    link = feedback.build_link(kind, feedback.scrub_text(texts["message"]), command, output)
+    return {
+        "url": link.url,
+        "kind": link.kind,
+        "title": link.title,
+        "fields": link.fields,
+        "trimmed_lines": link.trimmed_lines,
+        "privacy": feedback.PRIVACY_NOTE,
+    }
 
 
 def _render_image_block(payload: dict[str, Any]) -> dict[str, Any] | None:
