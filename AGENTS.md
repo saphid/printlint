@@ -12,6 +12,14 @@ pytest -v
 
 Every commit must keep all three green. CI runs these plus CLI smoke checks across Python 3.11–3.14.
 
+Locally, use the repo venv: `.venv/bin/pytest -q` (likewise `.venv/bin/ruff`, `.venv/bin/mypy`).
+
+## Review & Release
+
+- Every code change gets an adversarial review loop before it is released.
+- Releases: publish a tagged GitHub Release → [`.github/workflows/publish.yml`](.github/workflows/publish.yml) → PyPI via OIDC Trusted Publishing. Never upload to PyPI by hand.
+- Outside testers retest a release with [`prompts/retest-v0.6.md`](prompts/retest-v0.6.md); update it when a release changes what they should retest.
+
 ## Architecture Map
 
 - `printlint/spec.py` — Typed `Brief`, `Part`, `Fastener`, `Instance`, `Submission` dataclasses and strict manifest/brief validation.
