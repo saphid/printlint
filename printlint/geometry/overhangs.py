@@ -11,7 +11,7 @@ import trimesh
 from shapely.geometry import MultiPoint, Point, Polygon
 from shapely.ops import unary_union
 
-from .mesh import _extract_polygons, slice_xy_polygon
+from .mesh import _extract_polygons, fits_rect_any_yaw, min_footprint_rect, slice_xy_polygon
 
 
 @dataclass(frozen=True)
@@ -647,7 +647,7 @@ def _clean(v: float, nd: int) -> float:
     return round(float(v), nd) + 0.0  # +0.0 folds -0.0
 
 
-def _pose_fields(rmat: np.ndarray, base_verts: np.ndarray) -> dict[str, object]:
+def _pose_fields(rmat: np.ndarray, base_verts: np.ndarray, *, exact: bool = False) -> dict[str, object]:
     """4x4 bed-placement transform, quaternion and extrinsic XYZ Euler angles for rotation `rmat`."""
     rot_verts = base_verts @ rmat.T
     lo0, hi0 = base_verts.min(axis=0), base_verts.max(axis=0)
@@ -662,12 +662,13 @@ def _pose_fields(rmat: np.ndarray, base_verts: np.ndarray) -> dict[str, object]:
     if q[0] < 0.0:
         q = -q
     eul = trimesh.transformations.euler_from_matrix(m4, "sxyz")
+    transform = tuple(tuple(float(v) if exact else _clean(v, 6) for v in row) for row in m4)
     return {
-        "transform": tuple(tuple(_clean(v, 6) for v in row) for row in m4),
-        "rotation_matrix": tuple(tuple(_clean(v, 6) for v in row) for row in rmat),
+        "transform": transform,
+        "rotation_matrix": tuple(row[:3] for row in transform[:3]),
         "quaternion_wxyz": tuple(_clean(v, 6) for v in q),
         "euler_xyz_deg": tuple(_clean(math.degrees(a), 3) for a in eul),
-        "translation_mm": tuple(_clean(v, 4) for v in t),
+        "translation_mm": tuple(float(v) if exact else _clean(v, 4) for v in t),
     }
 
 
@@ -771,6 +772,44 @@ def _candidate_downward_normals(mesh: trimesh.Trimesh, max_candidates: int = 8) 
     return candidates
 
 
+def _bed_yaw(mesh: trimesh.Trimesh, usable_bed_mm: tuple[float, float, float]) -> float | None:
+    """Return the signed yaw in radians, including the axis swap allowed by P002."""
+    width, depth, height = usable_bed_mm
+    if mesh.extents[2] > height + 1e-6 or max(mesh.extents[:2]) > math.hypot(width + 1e-6, depth + 1e-6):
+        return None
+    if mesh.extents[0] <= width and mesh.extents[1] <= depth:
+        return 0.0
+    fits, degrees = fits_rect_any_yaw(mesh, width, depth)
+    if not fits:
+        return None
+    yaw = -math.radians(degrees)
+    cosine, sine = math.cos(yaw), math.sin(yaw)
+    rotated = mesh.vertices[:, :2] @ np.array([[cosine, sine], [-sine, cosine]])
+    span = np.ptp(rotated, axis=0)
+    return yaw if span[0] <= width + 1e-6 and span[1] <= depth + 1e-6 else yaw + math.pi / 2
+
+
+def _bed_contact(mesh: trimesh.Trimesh) -> float:
+    down = (mesh.face_normals[:, 2] < -0.99) & (mesh.triangles[:, :, 2].max(axis=1) < mesh.bounds[0, 2] + 0.15)
+    return float(mesh.area_faces[down].sum())
+
+
+def _adequate_contact(mesh: trimesh.Trimesh, contact: float) -> bool:
+    """P003's hard contact requirement, using this pose's footprint, not the original's."""
+    if contact >= 50.0:
+        return True
+    area, _, _ = min_footprint_rect(mesh)
+    return contact >= (50.0 if area >= 100.0 else max(4.0, 0.4 * area))
+
+
+def _groups_seated(groups: list[trimesh.Trimesh], rotation: np.ndarray, floor: float) -> bool:
+    for group in groups:
+        moved = trimesh.Trimesh(vertices=group.vertices @ rotation.T, faces=group.faces, process=False)
+        if abs(moved.bounds[0, 2] - floor) > 0.05 or not _adequate_contact(moved, _bed_contact(moved)):
+            return False
+    return True
+
+
 def suggest_print_orientations(
     mesh: trimesh.Trimesh,
     *,
@@ -779,20 +818,42 @@ def suggest_print_orientations(
     max_bridge_mm: float = 15.0,
     top_k: int = 3,
     current_overhang_mm2: float | None = None,
+    usable_bed_mm: tuple[float, float, float] | None = None,
 ) -> list[PrintOrientation]:
-    """Evaluate candidate downward print-face normals and rank orientations by overhang reduction and bed contact."""
+    """Rank by overhang and contact. With a usable bed, omit poses failing P002 or hard P003, even from top_k."""
     if len(mesh.faces) == 0 or len(mesh.vertices) == 0 or top_k <= 0:
         return []
+    _, ranked = _rank_orientations(
+        mesh,
+        overhang_deg=overhang_deg,
+        first_layers_mm=first_layers_mm,
+        max_bridge_mm=max_bridge_mm,
+        current_overhang_mm2=current_overhang_mm2,
+        usable_bed_mm=usable_bed_mm,
+        groups=[],
+    )
+    return ranked[:top_k]
 
+
+def _rank_orientations(
+    mesh: trimesh.Trimesh,
+    *,
+    overhang_deg: float,
+    first_layers_mm: float,
+    max_bridge_mm: float,
+    usable_bed_mm: tuple[float, float, float] | None,
+    groups: list[trimesh.Trimesh],
+    current_overhang_mm2: float | None = None,
+) -> tuple[PrintOrientation, list[PrintOrientation]]:
+    """Keep the original for explicit seating, separate from the viable suggestions."""
     candidates = _candidate_downward_normals(mesh, max_candidates=8)
-    if not candidates:
-        return []
 
     base_verts = np.asarray(mesh.vertices, dtype=np.float64)
     faces = mesh.faces
     target_down = np.array([0.0, 0.0, -1.0], dtype=np.float64)
 
     evaluated: list[tuple[np.ndarray, float, float, float, np.ndarray]] = []
+    base_viable = True
     for n in candidates:
         dot = float(np.clip(np.dot(n, target_down), -1.0, 1.0))
         tilt_deg = math.degrees(math.acos(dot))
@@ -800,18 +861,23 @@ def suggest_print_orientations(
         if is_current:
             rmat = np.eye(3, dtype=np.float64)
             rot_mesh = mesh
-            zmin = float(rot_mesh.bounds[0][2])
         else:
             rmat = _rotation_to_neg_z(n)
             rot_verts = base_verts @ rmat.T
-            rot_verts[:, 2] -= float(np.min(rot_verts[:, 2]))
             rot_mesh = trimesh.Trimesh(vertices=rot_verts, faces=faces, process=False)
-            zmin = 0.0
 
-        down_mask = (rot_mesh.face_normals[:, 2] < -0.99) & (
-            rot_mesh.triangles[:, :, 2].max(axis=1) < zmin + 0.15
-        )
-        contact = float(rot_mesh.area_faces[down_mask].sum())
+        contact = _bed_contact(rot_mesh)
+        if usable_bed_mm is not None:
+            yaw = _bed_yaw(rot_mesh, usable_bed_mm)
+            viable = yaw is not None and (
+                _groups_seated(groups, rmat, rot_mesh.bounds[0, 2]) if groups else _adequate_contact(rot_mesh, contact)
+            )
+            if is_current:
+                base_viable = viable
+            elif not viable:
+                continue
+            if yaw:
+                rmat = trimesh.transformations.rotation_matrix(yaw, [0, 0, 1])[:3, :3] @ rmat
 
         if is_current and current_overhang_mm2 is not None:
             oh_area = float(current_overhang_mm2)
@@ -826,7 +892,8 @@ def suggest_print_orientations(
         evaluated.append((n, tilt_deg, contact, oh_area, rmat))
 
     _, _, base_contact, base_oh, _ = evaluated[0]
-    min_oh = min(item[3] for item in evaluated)
+    viable_poses = evaluated if base_viable else evaluated[1:]
+    min_oh = min((item[3] for item in viable_poses), default=0.0)
 
     results: list[PrintOrientation] = []
     for n, tilt_deg, contact, oh, rmat in evaluated:
@@ -839,7 +906,7 @@ def suggest_print_orientations(
                 and (contact - base_contact) >= 20.0 - 1e-6
                 and contact >= base_contact * 1.2 - 1e-6
             )
-            improves = improves_oh or improves_contact
+            improves = not base_viable or improves_oh or improves_contact
 
         nu_tuple = (
             round(float(n[0]), 4) + 0.0,
@@ -853,7 +920,7 @@ def suggest_print_orientations(
                 bed_contact_mm2=round(contact, 1),
                 unsupported_overhang_mm2=round(oh, 2),
                 improves_current=improves,
-                **_pose_fields(rmat, base_verts),  # type: ignore[arg-type]
+                **_pose_fields(rmat, base_verts, exact=usable_bed_mm is not None),  # type: ignore[arg-type]
             )
         )
 
@@ -862,5 +929,8 @@ def suggest_print_orientations(
         band = 0 if delta <= 2.0 else int(math.ceil((delta - 2.0) / 2.0))
         return (band, -po.bed_contact_mm2, po.unsupported_overhang_mm2, po.tilt_from_current_deg)
 
+    current = results[0]
+    if not base_viable:
+        results.pop(0)
     results.sort(key=_rank_key)
-    return results[:top_k]
+    return current, results

@@ -1,0 +1,180 @@
+import json
+import shlex
+import zipfile
+
+import numpy as np
+import pytest
+import trimesh
+
+from printlint.check import check
+from printlint.cli import main
+from printlint.geometry import load_mesh_objects_strict, suggest_print_orientations, write_3mf_objects
+from printlint.orient import orient
+
+
+def _box(path, size):
+    trimesh.creation.box(size).apply_translation((73, -24, size[2] / 2)).export(path)
+    return path
+
+
+def test_panel_suggestions_all_recheck_on_the_selected_printer(tmp_path):
+    source = _box(tmp_path / "panel.stl", (200, 10, 240))
+    assert check(source, printer="ender3").passed
+    result = orient(source, printer="ender3")
+    assert result["suggestions"]
+    for index, pose in enumerate(result["suggestions"]):
+        output = tmp_path / f"panel {index}.stl"
+        written = orient(source, output, printer="ender3", index=index)
+        assert written["chosen"] == pose
+        assert check(output, printer="ender3").passed
+        assert pose["bed_contact_mm2"] != 48000
+    assert orient(source, printer="p1s")["chosen"]["bed_contact_mm2"] == 48000
+
+
+def test_margin_height_and_explicit_override_survive_recheck(tmp_path):
+    source = _box(tmp_path / "panel.stl", (200, 10, 240))
+    profile = tmp_path / "my bed.toml"
+    profile.write_text('[printer]\nbase="p1s"\nbed_mm=[250,250,255]\nbed_margin_mm=10\n')
+    output = tmp_path / "turned panel.stl"
+    result = orient(source, output, profile_file=profile, material="pla")
+    assert result["chosen"]["bed_contact_mm2"] != 48000
+    command = shlex.split(result["recheck"])
+    assert command == ["printlint", "check", str(output), "--material", "pla", "--profile", str(profile)]
+    assert main(command[1:]) == 0
+    assert orient(source, printer="p1s", profile_file=profile)["chosen"]["bed_contact_mm2"] == 48000
+    profile.write_text("[printer]\nbed_mm=[200,200,200]\nbed_margin_mm=5\n")
+    with pytest.raises(ValueError, match="P002"):
+        orient(source, profile_file=profile)
+
+
+def test_diagonal_fit_and_height_rescue(tmp_path):
+    source = _box(tmp_path / "tall.stl", (20, 15, 260))
+    output = tmp_path / "diagonal.stl"
+    assert not check(source, printer="ender3").by_check["P002"]
+    result = orient(source, output, printer="ender3")
+    assert result["chosen"]["improves_current"]
+    assert all(pose["tilt_from_current_deg"] not in (0, 180) for pose in result["suggestions"])
+    assert check(output, printer="ender3").by_check["P002"]
+    assert max(trimesh.load(output).extents[:2]) <= 220
+
+
+def test_only_viable_original_and_its_inverse_remain(tmp_path):
+    source = _box(tmp_path / "post.stl", (100, 100, 240))
+    result = orient(source, printer="ender3")
+    assert result["chosen"]["tilt_from_current_deg"] == 0
+    assert not any(pose["improves_current"] for pose in result["suggestions"])
+    assert len(result["suggestions"]) == 2
+    with pytest.raises(ValueError, match="out of range"):
+        orient(source, printer="ender3", index=2)
+
+
+def test_diagonal_transform_does_not_round_a_tight_fit_out_of_bounds():
+    mesh = trimesh.creation.box((260, 15, 10))
+    width = 275 / np.sqrt(2)
+    pose = suggest_print_orientations(mesh, usable_bed_mm=(width, width, 12))[0]
+    mesh.apply_transform(np.array(pose.transform))
+    assert max(mesh.extents[:2]) <= width + 1e-6
+
+
+@pytest.mark.parametrize("size", [(400, 400, 400), (1, 1, 1)])
+def test_no_fit_does_not_write_or_claim_an_improvement(tmp_path, size):
+    source = _box(tmp_path / "part.stl", size)
+    output = tmp_path / "copy.stl"
+    with pytest.raises(ValueError, match="P003"):
+        orient(source, output)
+    assert not output.exists()
+    seated = orient(source, output, seat=True)
+    assert not seated["suggestions"] and not seated["chosen"]["improves_current"]
+    assert seated["warnings"] and output.exists()
+
+
+def test_contact_threshold_is_for_the_new_footprint(tmp_path):
+    source = _box(tmp_path / "pin.stl", (1, 1, 40))
+    output = tmp_path / "turned.stl"
+    assert not check(source).by_check["P003"]
+    result = orient(source, output)
+    assert result["chosen"]["improves_current"]
+    assert all(pose["bed_contact_mm2"] == 40 for pose in result["suggestions"])
+    assert check(output).by_check["P003"]
+
+
+def test_candidate_uses_its_own_minimum_before_top_k():
+    mesh = trimesh.creation.box((40, 4, 1))
+    assert suggest_print_orientations(mesh, top_k=1)[0].bed_contact_mm2 == 160
+    best = suggest_print_orientations(mesh, usable_bed_mm=(2, 44, 6), top_k=1)
+    assert len(best) == 1 and best[0].bed_contact_mm2 == 40 and best[0].improves_current
+    mesh.apply_transform(np.array(best[0].transform))
+    np.testing.assert_allclose(mesh.extents, [1, 40, 4])
+    assert suggest_print_orientations(mesh, usable_bed_mm=(2, 2, 2)) == []
+
+
+@pytest.mark.parametrize("alias", ["source", "symlink", "hardlink"])
+def test_source_is_never_an_output(tmp_path, alias):
+    source = _box(tmp_path / "source.stl", (40, 10, 60))
+    original = source.read_bytes()
+    output = tmp_path / f"{alias}.stl"
+    if alias == "symlink":
+        output.symlink_to(source)
+    elif alias == "hardlink":
+        output.hardlink_to(source)
+    with pytest.raises(ValueError, match="overwrite"):
+        orient(source, output, seat=True)
+    assert source.read_bytes() == original
+
+
+def test_seat_does_not_apply_diagonal_yaw_or_move_objects_individually(tmp_path):
+    source, output = tmp_path / "project.3mf", tmp_path / "copy.3mf"
+    pieces = [
+        ("rail & base", trimesh.creation.box((260, 10, 8)).apply_translation((82.25, -47, 7.1234567))),
+        ("tab", trimesh.creation.box((10, 10, 8)).apply_translation((54, -25, 9.1234567))),
+    ]
+    write_3mf_objects(source, pieces)
+    with zipfile.ZipFile(source, "a") as archive:
+        archive.writestr("Metadata/project_settings.config", "{}")
+    before = dict(load_mesh_objects_strict(source))
+    result = orient(source, output, seat=True, printer="ender3")
+    warning = " ".join(result["warnings"])
+    assert "Geometry-only" in warning and "project settings" in warning and "P003" in warning
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(output) as exported:
+        assert "Metadata/project_settings.config" in original.namelist()
+        assert "Metadata/project_settings.config" not in exported.namelist()
+    expected = np.eye(4)
+    expected[2, 3] = -before["rail & base"].bounds[0, 2]
+    np.testing.assert_array_equal(result["chosen"]["transform"], expected)
+    np.testing.assert_array_equal(result["chosen"]["rotation_matrix"], np.eye(3))
+    assert result["chosen"]["euler_xyz_deg"] == [0, 0, 0]
+    after = dict(load_mesh_objects_strict(output))
+    assert before.keys() == after.keys()
+    for name, mesh in after.items():
+        np.testing.assert_allclose(mesh.bounds, before[name].bounds + expected[:3, 3], atol=1e-7)
+
+
+def test_project_layout_must_stay_grounded_after_rotation(tmp_path):
+    source, output = tmp_path / "pair.3mf", tmp_path / "pair-copy.3mf"
+    write_3mf_objects(
+        source,
+        [
+            ("one", trimesh.creation.box((40, 4, 10))),
+            ("two", trimesh.creation.box((40, 4, 10)).apply_translation((0, 20, 0))),
+        ],
+    )
+    result = orient(source, output)
+    assert result["chosen"]["tilt_from_current_deg"] == 0
+    assert all(mesh.bounds[0, 2] == 0 for _, mesh in load_mesh_objects_strict(output))
+
+
+def test_seat_writes_even_a_submicron_translation(tmp_path):
+    source, output = tmp_path / "raised.3mf", tmp_path / "seated.3mf"
+    write_3mf_objects(source, [("part", trimesh.creation.box((20, 10, 10)).apply_translation((3, 4, 5 + 1e-9)))])
+    assert load_mesh_objects_strict(source)[0][1].bounds[0, 2] > 0
+    orient(source, output, seat=True)
+    assert load_mesh_objects_strict(output)[0][1].bounds[0, 2] == 0
+
+
+def test_ply_warning_does_not_pollute_json(tmp_path, capsys, caplog):
+    source = _box(tmp_path / "source.stl", (15, 10, 8))
+    output = tmp_path / "copy.ply"
+    assert main(["orient", str(source), "-o", str(output), "--seat", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert output.exists() and result["recheck"] is None
+    assert "cannot read PLY" in caplog.text and "cannot read PLY" in result["warnings"][0]

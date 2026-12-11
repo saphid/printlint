@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import trimesh
 
-from .geometry import load_mesh_objects_strict, suggest_print_orientations, write_3mf_objects
+from .geometry import PrintOrientation, group_touching_objects, load_mesh_objects_strict, union_meshes, write_3mf_objects
+from .geometry.overhangs import _rank_orientations
+from .plain import _shell_arg
 from .profiles import resolve_profile
 from .spec import CAD_SUFFIXES, MESH_SUFFIXES
 
 ORIENT_OUT_SUFFIXES = (".stl", ".obj", ".ply", ".3mf")
-_ALL_CANDIDATES = 64
+_LOG = logging.getLogger(__name__)
 
 
 def orient(
@@ -42,6 +45,10 @@ def orient(
     out_p = Path(out) if out is not None else None
     if out_p is not None and out_p.suffix.lower() not in ORIENT_OUT_SUFFIXES:
         raise ValueError(f"output must end in one of {', '.join(ORIENT_OUT_SUFFIXES)} (got {out_p.name})")
+    if out_p is not None:
+        destination = out_p.resolve()
+        if destination.exists() and destination.samefile(src):
+            raise ValueError("output would overwrite the source; choose a different file")
 
     prof = resolve_profile(
         printer=printer if printer is not None else (None if profile_file else "p1s"),
@@ -51,24 +58,35 @@ def orient(
     objects = load_mesh_objects_strict(src)
     combined = objects[0][1] if len(objects) == 1 else trimesh.util.concatenate([m for _, m in objects])
     assert isinstance(combined, trimesh.Trimesh)
-    top_k = max(3, index + 1)
-    ranked = suggest_print_orientations(
+    groups = []
+    if len(objects) > 1:
+        groups = [union_meshes([objects[idx][1] for idx in group]) for group in group_touching_objects(objects, touch_tol_mm=0.0)]
+    current, ranked = _rank_orientations(
         combined,
         overhang_deg=prof.max_overhang_deg,
         first_layers_mm=prof.first_layers_mm,
         max_bridge_mm=prof.max_bridge_mm,
-        # Every candidate (at most 8, the current pose always among them) when seating, so the current pose is there.
-        top_k=_ALL_CANDIDATES if seat else top_k,
+        usable_bed_mm=prof.usable_bed_mm,
+        groups=groups,
     )
-    suggestions = ranked[:top_k]
+    suggestions = ranked[: max(3, index + 1)]
+    warnings: list[str] = []
     if seat:
-        chosen = next(o for o in ranked if o.tilt_from_current_deg == 0.0)
+        chosen = current
+        if current not in ranked:
+            warnings.append("Seating only changes Z. This pose still fails bed fit (P002) or bed contact (P003).")
+    elif not suggestions:
+        bed = " x ".join(f"{size:g}" for size in prof.usable_bed_mm)
+        raise ValueError(
+            f"{src.name}: no sampled orientation fits the {prof.printer.name} usable bed ({bed} mm, P002) "
+            "and has enough bed contact (P003). Try a wider base, split the model or use a larger printer."
+        )
     elif index >= len(suggestions):
         raise ValueError(f"{src.name}: only {len(suggestions)} orientation suggestion(s); index {index} is out of range")
     else:
         chosen = suggestions[index]
 
-    def _as_dict(o: Any) -> dict[str, Any]:
+    def _as_dict(o: PrintOrientation) -> dict[str, Any]:
         return {
             "normal": list(o.normal),
             "tilt_from_current_deg": o.tilt_from_current_deg,
@@ -84,6 +102,9 @@ def orient(
         transform[2, 3] = -combined.bounds[0, 2]
         pose["transform"] = transform.tolist()
         pose["translation_mm"] = transform[:3, 3].tolist()
+        pose["rotation_matrix"] = np.eye(3).tolist()
+        pose["quaternion_wxyz"] = [1.0, 0.0, 0.0, 0.0]
+        pose["euler_xyz_deg"] = [0.0, 0.0, 0.0]
 
     result: dict[str, Any] = {
         "source": src.name,
@@ -92,14 +113,19 @@ def orient(
         "seat": seat,
         "chosen": pose,
         "suggestions": [_as_dict(o) for o in suggestions],
+        "warnings": warnings,
+        "recheck": None,
     }
     if out_p is not None:
         m4 = np.asarray(pose["transform"], dtype=np.float64)
         moved = []
-        for name, m in objects:
-            mc = m.copy()
-            mc.apply_transform(m4)
-            moved.append((name, mc))
+        for name, mesh in objects:
+            copy = mesh.copy()
+            if seat:
+                copy.vertices[:, 2] += m4[2, 3]
+            else:
+                copy.apply_transform(m4)
+            moved.append((name, copy))
         out_p.parent.mkdir(parents=True, exist_ok=True)
         if out_p.suffix.lower() == ".3mf":
             write_3mf_objects(out_p, moved)  # keeps each object and its name; stdlib writer, no lxml
@@ -107,4 +133,16 @@ def orient(
             merged = moved[0][1] if len(moved) == 1 else trimesh.util.concatenate([mc for _, mc in moved])
             merged.export(str(out_p))
         result["out"] = str(out_p.resolve())
+        if src.suffix.lower() == ".3mf" or out_p.suffix.lower() == ".3mf":
+            warnings.append("Geometry-only export: slicer project settings and metadata are not preserved. Keep the original file.")
+        if out_p.suffix.lower() == ".ply":
+            warnings.append("printlint check cannot read PLY. Export STL, OBJ or 3MF instead to recheck the result.")
+        else:
+            command = ["printlint", "check", _shell_arg(out_p)]
+            for flag, value in (("--printer", printer), ("--material", material), ("--profile", profile_file)):
+                if value is not None:
+                    command.extend((flag, _shell_arg(Path(value))))
+            result["recheck"] = " ".join(command)
+    for warning in warnings:
+        _LOG.warning("%s", warning)
     return result
