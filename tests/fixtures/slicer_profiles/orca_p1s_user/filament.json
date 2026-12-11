@@ -1,0 +1,9 @@
+{
+    "from": "User",
+    "inherits": "Bambu PETG HF @BBL P1S",
+    "name": "Bambu PETG HF @P1S 0.6",
+    "filament_settings_id": ["Bambu PETG HF @P1S 0.6"],
+    "filament_type": ["PETG"],
+    "filament_density": ["1.25"],
+    "version": "2.2.0.4"
+}

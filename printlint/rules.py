@@ -637,8 +637,10 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
 
 @rule("P006", tier=2, severity="error", scope="profile")
 def min_wall(ctx: Context) -> Iterator[Finding]:
-    """Opposing-wall thickness meets min_wall_mm (< 2% thin surface, corner-filtered)."""
-    lim = ctx.profile.min_wall_mm
+    """Opposing-wall thickness meets min_wall_mm, never below the nozzle's min_feature_mm (< 2% thin surface, corner-filtered)."""
+    prof = ctx.profile
+    lim = prof.effective_min_wall_mm
+    feature = prof.min_feature_mm
     sev = "warning" if ctx.brief.mode == "advisory" else "error"
     for f in ctx.meshes:
         for label, m in eval_targets(ctx, f):
@@ -658,12 +660,16 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
                 min_note = f" (min {rep.min_thickness_mm:.2f} mm)" if rep.min_thickness_mm is not None else ""
                 msg = f"{rep.thin_fraction:.1%} of surface thinner than {lim} mm{min_note}"
                 loc = None
+            if not ok and rep.min_thickness_mm is not None and rep.min_thickness_mm < feature:
+                msg += f"; thinner than the {feature:g} mm min feature for a {prof.nozzle_mm:g} mm nozzle, so it may not print at all"
             if not ok and rep.min_thickness_mm is not None:
                 p006_hint = {
                     "min_thickness_mm": round(rep.min_thickness_mm, 3),
                     "required_mm": lim,
                     "deficit_mm": round(max(0.0, lim - rep.min_thickness_mm), 3),
                     "location": list(rep.thinnest_location) if rep.thinnest_location else None,
+                    "nozzle_mm": prof.nozzle_mm,
+                    "min_feature_mm": feature,
                 }
             yield Finding(
                 "P006",

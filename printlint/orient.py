@@ -23,6 +23,10 @@ def orient(
     printer: str | None = None,
     material: str | None = None,
     profile_file: str | Path | None = None,
+    nozzle_mm: float | None = None,
+    layer_height_mm: float | None = None,
+    variant: str | None = None,
+    max_overhang_deg: float | None = None,
 ) -> dict[str, Any]:
     """Rank print orientations for a mesh/STEP file and optionally write it re-oriented onto the bed.
 
@@ -42,6 +46,10 @@ def orient(
         printer=printer if printer is not None else (None if profile_file else "p1s"),
         material=material if material is not None else (None if profile_file else "pla"),
         profile_file=profile_file,
+        nozzle_mm=nozzle_mm,
+        layer_height_mm=layer_height_mm,
+        variant=variant,
+        max_overhang_deg=max_overhang_deg,
     )
     objects = load_mesh_objects_strict(src)
     combined = objects[0][1] if len(objects) == 1 else trimesh.util.concatenate([m for _, m in objects])

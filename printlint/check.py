@@ -82,13 +82,24 @@ def _resolve_effective_profile(
     layer_height_mm: float | None = None,
     bed_mm: tuple[float, float, float] | None = None,
     profile_file: str | Path | None = None,
+    variant: str | None = None,
+    line_width_mm: float | None = None,
+    min_wall_mm: float | None = None,
+    min_feature_mm: float | None = None,
+    max_overhang_deg: float | None = None,
 ) -> PrintProfile:
-    """Resolve the active PrintProfile, merging brief defaults, profile TOML, and explicit CLI overrides."""
+    """Resolve the active PrintProfile, merging brief defaults, profile TOML, and explicit CLI overrides.
+
+    Explicit arguments win over the brief's keys, which win over the profile file (see ``printlint.profiles``).
+    """
     base_printer = printer if printer is not None else (brief.printer if brief is not None else (None if profile_file else "p1s"))
     base_material = material if material is not None else (brief.material if brief is not None else (None if profile_file else "pla"))
     eff_nozzle = nozzle_mm if nozzle_mm is not None else (brief.nozzle_mm if brief is not None else None)
     eff_layer = layer_height_mm if layer_height_mm is not None else (brief.layer_height_mm if brief is not None else None)
     eff_bed = bed_mm if bed_mm is not None else (brief.bed_mm_override if brief is not None else None)
+
+    def pick(explicit: Any, brief_value: Any) -> Any:
+        return explicit if explicit is not None else brief_value
 
     return resolve_profile(
         printer=base_printer,
@@ -99,11 +110,14 @@ def _resolve_effective_profile(
         infill=(brief.infill if brief is not None else None),
         bed_mm=eff_bed,
         bed_margin_mm=(brief.bed_margin_mm if brief is not None else None),
-        max_overhang_deg=(brief.max_overhang_deg if brief is not None else None),
+        max_overhang_deg=pick(max_overhang_deg, brief.max_overhang_deg if brief is not None else None),
         max_bridge_mm=(brief.max_bridge_mm if brief is not None else None),
-        min_wall_mm=(brief.min_wall_mm if brief is not None else None),
+        min_wall_mm=pick(min_wall_mm, brief.min_wall_mm if brief is not None else None),
         min_clearance_mm=(brief.min_clearance_mm if brief is not None else None),
         profile_file=profile_file,
+        variant=pick(variant, brief.variant if brief is not None else None),
+        line_width_mm=pick(line_width_mm, brief.line_width_mm if brief is not None else None),
+        min_feature_mm=pick(min_feature_mm, brief.min_feature_mm if brief is not None else None),
     )
 
 
@@ -188,10 +202,17 @@ def check(
     mode: str | None = None,
     multicolor: bool | None = None,
     plate: int | None = None,
+    variant: str | None = None,
+    line_width_mm: float | None = None,
+    min_wall_mm: float | None = None,
+    min_feature_mm: float | None = None,
+    max_overhang_deg: float | None = None,
 ) -> Report:
     """Check a submission directory, single mesh file (.stl/.3mf/.obj/.step/.stp), or sliced G-code (.gcode/.gcode.3mf).
 
-    ``plate`` checks only that plate of a multi-plate .gcode.3mf.
+    ``plate`` checks only that plate of a multi-plate .gcode.3mf. ``variant`` selects a named nozzle/toolhead
+    variant of the printer; ``line_width_mm``, ``min_wall_mm``, ``min_feature_mm`` and ``max_overhang_deg``
+    override the nozzle-derived or material thresholds.
     """
     target = Path(root)
     _check_plate_arg(target, plate)
@@ -208,6 +229,11 @@ def check(
         layer_height_mm=layer_height_mm,
         bed_mm=bed_mm,
         profile_file=profile_file,
+        variant=variant,
+        line_width_mm=line_width_mm,
+        min_wall_mm=min_wall_mm,
+        min_feature_mm=min_feature_mm,
+        max_overhang_deg=max_overhang_deg,
     )
 
     # Direct G-code readback path
@@ -219,7 +245,7 @@ def check(
                 max_mass_g=(brief.mass_limit_g if brief is not None else None),
                 multicolor=multicolor,
                 explicit_printer=(printer is not None),
-                explicit_nozzle=(nozzle_mm is not None),
+                explicit_nozzle=(nozzle_mm is not None or variant is not None),
                 plate=plate,
             )
         except Exception as e:
@@ -239,6 +265,7 @@ def check(
             max_bridge_mm=prof.max_bridge_mm,
             supports=supports,
             mode=eff_mode,
+            profile=prof,
         )
     else:
         eff_brief = replace(brief, supports=bool(brief.supports or supports), mode=eff_mode)
@@ -307,6 +334,11 @@ def inspect_target(
     bed_mm: tuple[float, float, float] | None = None,
     profile_file: str | Path | None = None,
     plate: int | None = None,
+    variant: str | None = None,
+    line_width_mm: float | None = None,
+    min_wall_mm: float | None = None,
+    min_feature_mm: float | None = None,
+    max_overhang_deg: float | None = None,
 ) -> dict[str, Any]:
     """Return structured geometric or G-code measurements for any mesh, directory, or G-code."""
     target = Path(root)
@@ -318,6 +350,11 @@ def inspect_target(
         layer_height_mm=layer_height_mm,
         bed_mm=bed_mm,
         profile_file=profile_file,
+        variant=variant,
+        line_width_mm=line_width_mm,
+        min_wall_mm=min_wall_mm,
+        min_feature_mm=min_feature_mm,
+        max_overhang_deg=max_overhang_deg,
     )
     if target.is_file() and is_gcode_path(target):
         return {"kind": "gcode", "profile": prof.to_dict(), "gcode": parse_gcode(target, plate=plate).to_metrics()}
