@@ -55,10 +55,10 @@ printlint is a command-line program, with no app or website: you type commands i
 <summary><b>Linux</b></summary>
 
 1. Most distributions already have Python 3. Check with `python3 --version`; if it is older than 3.11 or missing, install your distribution's `python3` package (for example `sudo apt install python3` on Debian and Ubuntu).
-2. Install printlint with [pipx](https://pipx.pypa.io/). A plain `pip install` on a recent distribution stops with **"error: externally-managed-environment"**; pipx avoids that:
+2. Install printlint with [pipx](https://pipx.pypa.io/). A plain `pip install` on recent distributions such as Ubuntu 24.04 stops with **"error: externally-managed-environment"**; pipx avoids that. On Debian or Ubuntu:
 
    ```sh
-   sudo apt install pipx      # Fedora: sudo dnf install pipx
+   sudo apt install pipx
    pipx ensurepath
    pipx install printlint
    ```

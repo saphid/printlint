@@ -105,4 +105,3 @@ jobs:
           pipx install "$(ls "$GITHUB_WORKSPACE"/dist/*.whl)"
           printlint --version
           if [ "$RUNNER_OS" = "Windows" ]; then where.exe printlint; else which printlint; fi
-          if [ "$RUNNER_OS" = "Linux" ]; then /usr/bin/python3 -m pip install --dry-run printlint 2>&1 | head -3 || true; fi
