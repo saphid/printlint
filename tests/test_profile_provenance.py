@@ -146,6 +146,27 @@ def test_profile_only_marks_selected_fields_explicit(tmp_path, source, expected)
     assert [row.severity for row in report.findings if row.rule == "G008"] == expected
 
 
+@pytest.mark.parametrize(
+    "base,label,sliced_model,drift",
+    [
+        ("p1s", "Workshop", "P1S", []),
+        ("a1mini", "p1s", "P1S", ["error"]),
+        ("a1mini", "p1s", "A1 mini", []),
+        (None, "Workshop", "P1S", []),
+        (None, "a1mini", "A1 mini", ["warning"]),
+        ("generic", "Workshop", "P1S", []),
+        ("a1mini", "generic", "P1S", ["error"]),
+    ],
+)
+def test_g008_compares_printer_base_not_display_name(tmp_path, base, label, sliced_model, drift):
+    profile = tmp_path / "printer.toml"
+    profile.write_text(f'[printer]\nname="{label}"\n' + (f'base="{base}"\n' if base else ""))
+    report = check(sliced(tmp_path, sliced_model), profile_file=profile)
+    assert report.metrics["profile"]["printer"] == label
+    assert [row.severity for row in report.findings if row.rule == "G008" and not row.ok] == drift
+    assert report.passed is ("error" not in drift)
+
+
 @pytest.mark.parametrize("flag,key,value", [("--nozzle", "nozzle_mm", float("nan")), ("--layer-height", "layer_height_mm", 0)])
 def test_invalid_scale_is_config_error(tmp_path, capsys, flag, key, value):
     target = sliced(tmp_path)

@@ -36,6 +36,7 @@ class PrinterProfile:
     exclusion_zones_mm: tuple[tuple[float, float, float, float], ...] = ()
     active_chamber_cooling: bool = False
     aux_fan_zones_mm: tuple[tuple[float, float, float, float], ...] = ()
+    base: str | None = None
 
 
 @dataclass(frozen=True)
@@ -391,6 +392,7 @@ def resolve_profile(
     if p_sec:
         p_prof = replace(
             p_prof,
+            base=p_name,
             name=p_sec.get("name", p_prof.name),
             bed_mm=_bed_dimensions(p_sec["bed_mm"]) if "bed_mm" in p_sec else p_prof.bed_mm,
             bed_margin_mm=_number("bed_margin_mm", p_sec.get("bed_margin_mm", p_prof.bed_margin_mm)),
@@ -448,7 +450,7 @@ def resolve_profile(
         max_bridge_mm_override=_number("max_bridge_mm", max_bridge_mm) if max_bridge_mm is not None else None,
         min_wall_mm_override=_number("min_wall_mm", min_wall_mm) if min_wall_mm is not None else None,
         min_clearance_mm_override=_number("min_clearance_mm", min_clearance_mm) if min_clearance_mm is not None else None,
-        explicit_printer=printer is not None or "base" in p_sec or "name" in p_sec,
+        explicit_printer=printer is not None or "base" in p_sec,
         explicit_nozzle=nozzle_mm is not None or "nozzle_mm" in proc or "nozzle_mm" in p_sec,
     )
     derived_scales = (profile.wall_mm, profile.min_wall_mm, profile.first_layers_mm)

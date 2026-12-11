@@ -478,7 +478,7 @@ def _check_single_plate(
     )
     if has_drift_meta:
         g008_issues = 0
-        active_printer = profile.printer.name.lower()
+        active_printer = (profile.printer.base or profile.printer.name).lower()
         detected_printer = _normalize_printer_model(
             analysis.printer_model_id,
             analysis.printer_model,
