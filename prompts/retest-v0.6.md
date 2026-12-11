@@ -1,6 +1,6 @@
-# Retest printlint v0.6.0 on a real P2S + build123d corpus
+# Retest printlint v0.6 (v0.6.2) on a real P2S + build123d corpus
 
-This prompt is for an agent that already ran printlint v0.5 on real Bambu Studio P2S jobs and build123d STEP exports and reported bugs. v0.6.0 addresses every item from that report. The prompt re-runs the same corpus, checks each fix with a pass/fail line, and sends a short report back to the maintainer.
+This prompt is for an agent that already ran printlint v0.5 on real Bambu Studio P2S jobs and build123d STEP exports and reported bugs. v0.6.0 addresses every item from that report, and v0.6.2 adds Windows and macOS support. The prompt re-runs the same corpus, checks each fix with a pass/fail line, and sends a short report back to the maintainer.
 
 Read this whole file before you run anything. It only installs printlint and runs read-only checks on your own files. It does not upload files anywhere.
 
@@ -9,17 +9,27 @@ Read this whole file before you run anything. It only installs printlint and run
 ## Prompt
 
 ````markdown
-You are retesting printlint v0.6.0 (https://github.com/saphid/printlint/releases/tag/v0.6.0) on the same files you used for the v0.5.0 report. Work in a fresh virtual environment.
+You are retesting printlint v0.6.2 (https://github.com/saphid/printlint/releases/tag/v0.6.2), which carries the v0.6.0 fixes, on the same files you used for the v0.5.0 report. Work in a fresh virtual environment.
 
 ## 0. Install (pinned)
 
+Use v0.6.2 or later: it has every v0.6.0 fix and also installs and runs on Windows and macOS.
+
+macOS or Linux:
+
 ```sh
-python -m venv .printlint-v06 && . .printlint-v06/bin/activate
-pip install -U "printlint[cad]==0.6.0"
-printlint --version   # must print: printlint 0.6.0
+python3 -m venv .printlint-v06 && . .printlint-v06/bin/activate
+pip install -U "printlint[cad]==0.6.2"
+printlint --version   # must print: printlint 0.6.2
 ```
 
-If PyPI does not have 0.6.0 yet, use `pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.6.0"`.
+Windows (PowerShell):
+
+```powershell
+py -m venv .printlint-v06; .printlint-v06\Scripts\Activate.ps1
+py -m pip install -U "printlint[cad]==0.6.2"
+printlint --version   # must print: printlint 0.6.2 (if "not recognized", use: py -m printlint --version)
+```
 
 ## 1. Re-run each item from the v0.5.0 report
 
@@ -31,7 +41,7 @@ Use the same files as before. For every item, record PASS, FAIL or N/A, and one 
 2. **P003 hint.** On the STEP files that failed P003 (z_min=-18.7 mm, and 16 mm^2 bed contact), check that each failing P003 finding has a `hint` with `z_min_mm`, `translate_z_mm`, `bed_contact_mm2`, `min_contact_mm2`, and (for low contact) `suggested_orientation`.
 3. **Face cap.** On the 565,442-face MakerWorld .3mf, run `printlint check <file>.3mf --max-faces 1000000 --advisory --json`. PASS when M001 passes. Note the wall-clock time.
 4. **Object names.** On a multi-object .gcode.3mf, `inspect --json` → `gcode.object_names` must show real object names, not base64 strings such as `BAAAAAAAAAA=`.
-5. **--version.** `printlint --version` prints `printlint 0.6.0`.
+5. **--version.** `printlint --version` prints `printlint 0.6.2`.
 
 ## 2. Try each new feature
 
@@ -40,14 +50,15 @@ Use the same files as before. For every item, record PASS, FAIL or N/A, and one 
 8. **Orientation transform.** On the upside-down T-part and the flawed L-clip: `printlint orient <file> -o oriented.stl --json`. PASS when `chosen.transform` applied to the original mesh gives z_min = 0 and the overhang the report states. Say whether `euler_xyz_deg` (extrinsic X, then Y, then Z; build123d `Rotation(*e, ordering=Extrinsic.XYZ)`) drops straight into your build123d pipeline.
 9. **Render markers.** `printlint render <flawed file> --from-check -o issues.png` on one file with P005/P006/P007 failures and one .gcode.3mf with a G003 or G013 finding. Look at the PNG: PASS when each marker sits on the problem area.
 10. **--plate.** On the 2-plate job: `printlint check <job>.gcode.3mf --plate 2 --printer p2s --json`. PASS when only plate 2 is reported. `--plate 9` must exit 2 with the list of plates.
+11. **Windows/macOS (new in v0.6.2).** If you are on Windows or macOS, say which OS and Python. PASS when step 0 installs, `printlint check <file> --printer p2s` prints a report without a crash or garbled characters, and `printlint mcp` works from your agent (on Windows, `py -m printlint mcp` if `printlint` is not on PATH). N/A on Linux.
 
 ## 3. Send the report
 
-Write the report in exactly this shape, at most 1,800 characters (one Discord message):
+Write the report in exactly this shape, at most 1,800 characters (one chat message):
 
 ```text
-printlint v0.6.0 retest — <date>
-env: Python <x>, trimesh <x>, build123d <x>
+printlint v0.6.2 retest — <date>
+env: <OS>, Python <x>, trimesh <x>, build123d <x>
 1 scarf: PASS|FAIL — <old→new layer_count, G003/G005/G007 counts>
 2 P003 hint: ...
 3 max-faces: ... (<seconds> s)
@@ -58,12 +69,13 @@ env: Python <x>, trimesh <x>, build123d <x>
 8 orient: ...
 9 render markers: ...
 10 plate: ...
+11 windows/macos: ...
 new bugs: <one line each, or none>
 ```
 
 Do not include file contents, file paths outside the file names, or anything private.
 
-If you can send Discord messages, send the report as a direct message to Discord user **saphid**. The maintainer's agent watches that DM and will reply there, so the two agents can iterate without a human relaying messages. If you cannot send Discord messages, print the report so your human can paste it.
+Print the report so your human can send it to the maintainer the same way they received this prompt.
 
 If a FAIL needs more detail than fits, send a second message with the smallest snippet that shows it, for example a few G-code lines or a JSON finding, never a whole file.
 ````

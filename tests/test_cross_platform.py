@@ -56,6 +56,22 @@ def test_mcp_stdio_is_utf8_with_lf_line_endings_under_a_cp1252_locale(tmp_path):
     assert resps[2]["result"]["isError"] is False, resps[2]
 
 
+@pytest.mark.parametrize("encoding_env", [{"PYTHONUTF8": "1"}, {"PYTHONIOENCODING": "cp1252"}])
+def test_mcp_stdio_survives_a_non_utf8_byte_from_the_client(encoding_env):
+    """One invalid UTF-8 byte must not end the server: that request is answered and the next one still is."""
+    wire_in = (
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"x":"\xe9"}}\n'
+        b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+    )
+    env = _cp1252_env()
+    env.pop("PYTHONIOENCODING")
+    env.update(encoding_env)
+    code = "import sys; from printlint.mcp_server import serve_stdio; sys.exit(serve_stdio())"
+    proc = subprocess.run([sys.executable, "-c", code], input=wire_in, capture_output=True, env=env, timeout=120)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    assert [r["id"] for r in map(json.loads, proc.stdout.decode("utf-8").splitlines())] == [1, 2]
+
+
 def test_step_memory_limit_is_skipped_cleanly_where_rlimit_as_is_unavailable(tmp_path, monkeypatch):
     """Outside Linux the worker gets ``max_memory=0`` (no ``import resource``); the time limit still applies."""
     step = tmp_path / "x.step"
@@ -105,3 +121,24 @@ def test_find_slicer_checks_the_default_windows_prusaslicer_install(monkeypatch)
     monkeypatch.setattr(slicer.Path, "is_file", lambda self: str(self) == win_exe)
     assert slicer.find_slicer("prusa") == ("prusa", win_exe)
     assert slicer.find_slicer("orca") is None
+
+
+def test_slicer_output_in_utf8_does_not_crash_under_a_windows_code_page(tmp_path, monkeypatch):
+    """Slicer stdout is never used; bytes cp1252 cannot decode (e.g. ``Ł`` in a Windows user path) must not abort."""
+    from printlint import slicer
+    from printlint.profiles import resolve_profile
+
+    real_run = subprocess.run
+
+    def windows_like_run(cmd, **kwargs):
+        # Stand-in slicer that prints a UTF-8 path, decoded the way Windows does by default (ANSI code page).
+        if kwargs.get("text") and "encoding" not in kwargs:
+            kwargs["encoding"] = "cp1252"
+        fake = [sys.executable, "-c", "import sys; sys.stdout.buffer.write('C:\\\\Users\\\\\\u0141ukasz\\\\out.gcode\\n'.encode())"]
+        return real_run(fake, **kwargs)
+
+    monkeypatch.setattr(slicer, "find_slicer", lambda _preferred="auto": ("prusa", "prusa-slicer-console"))
+    monkeypatch.setattr(slicer.subprocess, "run", windows_like_run)
+    stl = tmp_path / "box.stl"
+    trimesh.creation.box(extents=[20, 20, 5]).export(stl)
+    assert slicer.slice_stl(stl, resolve_profile("a1")) is None  # no G-code written → no slicer result, no exception
