@@ -101,6 +101,31 @@ def _add_plate_and_faces(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--max-faces", type=int, default=None, help="raise the 500000 face safety cap for trusted high-poly files")
 
 
+def _add_check_options(parser: argparse.ArgumentParser | argparse._ArgumentGroup) -> None:
+    parser.add_argument("--brief", default=None, help="optional typed brief.toml (omit for universal printability mode)")
+    parser.add_argument("--rebuild", action="store_true", help="re-run CAD source (model.py / rebuild_cmd) and compare (M002)")
+    parser.add_argument("--printer", default=None, help="printer profile override (default: brief printer or p1s)")
+    parser.add_argument("--material", default=None, help="material profile override (default: brief material or pla)")
+    parser.add_argument("--nozzle", type=float, default=None, help="nozzle diameter in mm (default: 0.4)")
+    parser.add_argument("--layer-height", type=float, default=None, help="layer height in mm (default: 0.2)")
+    parser.add_argument("--bed", default=None, help="custom bed size WxDxH in mm (e.g. 220x220x250)")
+    parser.add_argument("--profile", default=None, help="custom TOML printer/material profile file")
+    parser.add_argument("--slicer", default="off", choices=["off", "auto", "prusa", "orca", "bambu"], help="optional Tier-2 slicer backend")
+    parser.add_argument("--supports", action="store_true", help="model is intentionally printed with supports (downgrade overhang/island errors to warnings)")
+    parser.add_argument(
+        "--mode",
+        default=None,
+        choices=["cad", "advisory"],
+        help="check mode: 'cad' (strict default) or 'advisory' (downgrade P005/P006/P007 to warnings)",
+    )
+    parser.add_argument(
+        "--advisory",
+        action="store_true",
+        help="shorthand for --mode advisory (decorative/supported models)",
+    )
+    parser.add_argument("--multicolor", action="store_true", default=None, help="allow intentional AMS/multicolor filament changes (G006)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``printlint`` argument parser (shared by :func:`main` and drift tests)."""
     ap = argparse.ArgumentParser(
@@ -112,28 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     c = sp.add_parser("check", help="lint a mesh/STEP file, submission directory, or .gcode/.gcode.3mf")
     c.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad]), submission directory, or .gcode/.gcode.3mf")
-    c.add_argument("--brief", default=None, help="optional typed brief.toml (omit for universal printability mode)")
-    c.add_argument("--rebuild", action="store_true", help="re-run CAD source (model.py / rebuild_cmd) and compare (M002)")
-    c.add_argument("--printer", default=None, help="printer profile override (default: brief printer or p1s)")
-    c.add_argument("--material", default=None, help="material profile override (default: brief material or pla)")
-    c.add_argument("--nozzle", type=float, default=None, help="nozzle diameter in mm (default: 0.4)")
-    c.add_argument("--layer-height", type=float, default=None, help="layer height in mm (default: 0.2)")
-    c.add_argument("--bed", default=None, help="custom bed size WxDxH in mm (e.g. 220x220x250)")
-    c.add_argument("--profile", default=None, help="custom TOML printer/material profile file")
-    c.add_argument("--slicer", default="off", choices=["off", "auto", "prusa", "orca", "bambu"], help="optional Tier-2 slicer backend")
-    c.add_argument("--supports", action="store_true", help="model is intentionally printed with supports (downgrade overhang/island errors to warnings)")
-    c.add_argument(
-        "--mode",
-        default=None,
-        choices=["cad", "advisory"],
-        help="check mode: 'cad' (strict default) or 'advisory' (downgrade P005/P006/P007 to warnings)",
-    )
-    c.add_argument(
-        "--advisory",
-        action="store_true",
-        help="shorthand for --mode advisory (decorative/supported models)",
-    )
-    c.add_argument("--multicolor", action="store_true", default=None, help="allow intentional AMS/multicolor filament changes (G006)")
+    _add_check_options(c)
     _add_plate_and_faces(c)
     c.add_argument("--strict", action="store_true", help="treat warnings as failures (exit non-zero)")
     c.add_argument("--json", action="store_true", help="emit structured JSON report")
@@ -156,13 +160,9 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--blind", action="store_true", help="omit filenames from header for blind judging")
     r.add_argument("--explode", action="store_true", help="explode multi-part assembled views")
     ann = r.add_mutually_exclusive_group()
-    ann.add_argument("--from-check", action="store_true", help="run check first and mark every failing finding's location")
+    ann.add_argument("--from-check", action="store_true", help="run check with the supplied settings and mark located failures")
     ann.add_argument("--annotate", default=None, metavar="REPORT_JSON", help="mark failing locations from a saved `check --json` report")
-    r.add_argument("--printer", default=None, help="printer profile for --from-check")
-    r.add_argument("--material", default=None, help="material profile for --from-check")
-    r.add_argument("--profile", default=None, help="custom TOML profile for --from-check")
-    r.add_argument("--advisory", action="store_true", help="--from-check in advisory mode")
-    r.add_argument("--supports", action="store_true", help="--from-check with intentional supports")
+    _add_check_options(r.add_argument_group("Settings for --from-check"))
     _add_plate_and_faces(r)
 
     o = sp.add_parser("orient", help="rank print orientations and write the mesh re-oriented onto the bed")
@@ -213,6 +213,26 @@ def main(argv: list[str] | None = None) -> int:
         return _main(a)
 
 
+def _cmd_render(args: argparse.Namespace, report: Report | None = None) -> int:
+    from .render import load_report_findings, render_with_markers
+
+    try:
+        findings: list[Any] | None = report.findings if report is not None else None
+        if args.annotate:
+            findings = load_report_findings(args.annotate)
+        out, drawn = render_with_markers(
+            args.target, args.out, blind=args.blind, explode=args.explode, plate=args.plate, findings=findings
+        )
+    except (SpecError, ValueError, OSError) as error:
+        print(f"render error: {error}", file=sys.stderr)
+        return 2
+    print(out)
+    if findings is not None:
+        note = "" if drawn else " (no located findings shown; see the check report for the verdict)"
+        print(f"Markers: {drawn}{note}", file=sys.stderr)
+    return 0
+
+
 def _main(a: argparse.Namespace) -> int:
 
     if a.cmd == "rules":
@@ -223,28 +243,8 @@ def _main(a: argparse.Namespace) -> int:
         from .mcp_server import serve_stdio
 
         return serve_stdio()
-    if a.cmd == "render":
-        from .render import load_report_findings, render
-
-        try:
-            findings: list[Any] | None = None
-            if a.annotate:
-                findings = load_report_findings(a.annotate)
-            elif a.from_check:
-                findings = check(
-                    a.target,
-                    printer=a.printer,
-                    material=a.material,
-                    profile_file=a.profile,
-                    mode="advisory" if a.advisory else None,
-                    supports=a.supports,
-                    plate=a.plate,
-                ).findings
-            print(render(a.target, a.out, blind=a.blind, explode=a.explode, plate=a.plate, findings=findings))
-        except (SpecError, ValueError, OSError) as e:
-            print(f"render error: {e}", file=sys.stderr)
-            return 2
-        return 0
+    if a.cmd == "render" and not a.from_check:
+        return _cmd_render(a)
     if a.cmd == "orient":
         from .orient import orient
 
@@ -292,6 +292,9 @@ def _main(a: argparse.Namespace) -> int:
         except (SpecError, ValueError, OSError) as e:
             print(f"inspect error: {e}", file=sys.stderr)
             return 2
+        load_errors = info.get("load_errors", {})
+        for filename, reason in load_errors.items():
+            print(f"inspect error: could not load {filename}: {reason}", file=sys.stderr)
         if a.json:
             print(json.dumps(info, indent=2))
         elif info["kind"] == "gcode":
@@ -303,15 +306,22 @@ def _main(a: argparse.Namespace) -> int:
                 f"{g['arc_moves']} arcs / {g['linear_moves']} linear"
             )
         else:
-            print(f"Total: {info['pieces']} piece(s), ~{info['est_total_mass_g']} g ({info['mass_source']})")
+            if not load_errors:
+                print(f"Total: {info['pieces']} piece(s), ~{info['est_total_mass_g']} g ({info['mass_source']})")
             for p in info["parts"]:
+                position = f"bottom Z={p['z_min_mm']:g} mm"
+                contact = f"bed contact {p['bed_contact_mm2']} mm^2 ({p['bed_contact_ratio']:.0%})"
+                if not p["on_bed"]:
+                    side = "above" if p["z_min_mm"] > 0 else "below"
+                    position = f"bottom {abs(p['z_min_mm']):g} mm {side} the bed"
+                    contact += f", if seated {p['seated_bed_contact_mm2']} mm^2 ({p['seated_bed_contact_ratio']:.0%})"
                 print(
                     f"  {p['file']}: {p['extents_mm']} mm, ~{p['est_mass_g']} g, "
-                    f"bed {p['bed_contact_mm2']} mm^2 ({p['bed_contact_ratio']:.0%}), "
+                    f"{position}, {contact}, "
                     f"overhang {p.get('unsupported_overhang_mm2', 0)} mm^2, "
                     f"islands {p.get('floating_islands', 0)}, manifold={p['manifold']}"
                 )
-        return 0
+        return 1 if load_errors else 0
 
     brief = None
     if a.brief:
@@ -347,6 +357,8 @@ def _main(a: argparse.Namespace) -> int:
         print(f"config error: {e}", file=sys.stderr)
         return 2
 
+    if a.cmd == "render":
+        return _cmd_render(a, rep)
     if a.json:
         data = rep.to_dict(strict=a.strict)
         print(json.dumps(data, indent=2))

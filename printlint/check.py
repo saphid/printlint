@@ -17,7 +17,17 @@ from .geometry import (
 from .plain import words
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
-from .rules import _ORIENT_FACE_CAP, Context, Finding, estimate_mass_g, eval_targets, load_scene_meshes, run_rules, scene_manifold_status
+from .rules import (
+    _ORIENT_FACE_CAP,
+    BED_TOL_MM,
+    Context,
+    Finding,
+    estimate_mass_g,
+    eval_targets,
+    load_scene_meshes,
+    run_rules,
+    scene_manifold_status,
+)
 from .slicer import find_slicer, slice_stl
 from .spec import MODES, Brief, SpecError, is_cad_path, is_gcode_path, load_brief, load_submission
 
@@ -328,6 +338,9 @@ def inspect_target(
 
     sub = load_submission(target, require_manifest=False)
     meshes, scene_objects, load_errors = load_scene_meshes(sub)
+    for part in sub.parts:
+        if part.file not in meshes:
+            load_errors.setdefault(part.file, "file not found")
     brief = Brief.default(printer=printer or "p1s", material=material or "pla")
     ctx = Context(
         brief=brief,
@@ -341,6 +354,12 @@ def inspect_target(
     for part_m in metrics["parts"]:
         f_key = part_m["file"]
         if f_key in meshes:
+            part_m["seated_bed_contact_mm2"] = part_m["bed_contact_mm2"]
+            part_m["seated_bed_contact_ratio"] = part_m["bed_contact_ratio"]
+            part_m["on_bed"] = abs(float(meshes[f_key].bounds[0][2])) <= BED_TOL_MM
+            if not part_m["on_bed"]:
+                part_m["bed_contact_mm2"] = 0.0
+                part_m["bed_contact_ratio"] = 0.0
             unsup_tot = 0.0
             bridge_tot = 0.0
             isl_tot = 0
