@@ -375,8 +375,9 @@ def _feedback(args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{key} must be a string")
         texts[key] = val or ""
     # Paths in the command are known exactly (quotes and spaces included), so cut them in the output and message too.
+    # Not for Windows paths: POSIX shlex reads ``\`` as an escape and would join ``C:\a\b.stl`` into one name.
     try:
-        argv = shlex.split(texts["command"], posix=True)
+        argv = [] if "\\" in texts["command"] else shlex.split(texts["command"], posix=True)
     except ValueError:  # unbalanced quotes: fall back to the free-text scrubber
         argv = []
     known = [a.split("=", 1)[-1] if a.startswith("--") else a for a in argv]

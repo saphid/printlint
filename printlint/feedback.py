@@ -8,6 +8,7 @@ built. The only file written is a small cache of the last human-readable ``check
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import platform
@@ -21,7 +22,7 @@ import threading
 import urllib.parse
 import webbrowser
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -190,8 +191,25 @@ def _basename(path: str) -> str:
     return name or path
 
 
-def _keep_flag(repl: str, m: re.Match[str]) -> str:
-    return m.group(1) or repl
+@lru_cache(maxsize=1)
+def _printlint_flags() -> frozenset[str]:
+    """Every ``--option`` of the printlint CLI: kept whole even when a user or computer name is inside (``--max-faces``)."""
+    from .cli import build_parser
+
+    parser = build_parser()
+    flags = {o for a in parser._actions for o in a.option_strings}
+    for action in parser._actions:
+        for sub in (getattr(action, "choices", None) or {}).values():
+            if isinstance(sub, argparse.ArgumentParser):
+                flags.update(o for a in sub._actions for o in a.option_strings)
+    return frozenset(f for f in flags if f.startswith("--"))
+
+
+def _replace_identity(word: re.Pattern[str], repl: str, m: re.Match[str]) -> str:
+    token = m.group(0)
+    if token.startswith("--"):  # a printlint flag stays; any other ``--name`` is prose (a sign-off) or a file name part
+        return token if token in _printlint_flags() else word.sub(repl, token)
+    return repl
 
 
 def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
@@ -200,13 +218,13 @@ def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
     text = _ANSI_RE.sub("", text)
     for p in sorted(known_paths or [], key=len, reverse=True):
         if _looks_like_path(p):
-            text = text.replace(p, _basename(p))
             try:
                 resolved = str(Path(p).expanduser().resolve())
             except (OSError, RuntimeError, ValueError):
                 resolved = ""
-            if len(resolved) > 1:
-                text = text.replace(resolved, _basename(resolved))
+            for full in (p, resolved) if len(resolved) > 1 else (p,):
+                # Whole paths only: ``/a/x`` must not cut ``/a/x2/b/y.stl`` to ``x2/b/y.stl`` (the regex then skips it).
+                text = re.sub(rf"{re.escape(full)}(?![\w.\-\\/])", _basename(full).replace("\\", "\\\\"), text)
     for home in _home_variants():
         text = re.sub(re.escape(home), "~", text, flags=re.IGNORECASE)
     text = _FILE_URI_RE.sub("", text)
@@ -214,10 +232,11 @@ def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
     host_words = {socket.gethostname(), platform.node()}
     for word in _identity_words():
         repl = "<computer>" if word in host_words or any(word == h.split(".")[0] for h in host_words if h) else "<user>"
-        # Only letters and digits join a name, so ``jdoe_bracket v2.stl`` and ``lxso1_scan (1).stl`` are caught; command
-        # flags such as ``--max-faces`` or ``--printer`` are skipped whole.
-        pattern = re.compile(rf"(--[\w-]+)|(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", re.IGNORECASE)
-        text = pattern.sub(partial(_keep_flag, repl), text)
+        # Only letters and digits join a name, so ``jdoe_bracket v2.stl`` and ``lxso1_scan (1).stl`` are caught; real
+        # printlint flags such as ``--max-faces`` or ``--printer`` are kept whole.
+        alone = rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])"
+        pattern = re.compile(rf"(?<!\S)--[\w-]+(?=[\s=]|$)|{alone}", re.IGNORECASE)
+        text = pattern.sub(partial(_replace_identity, re.compile(alone, re.IGNORECASE), repl), text)
     return text
 
 

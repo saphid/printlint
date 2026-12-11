@@ -423,6 +423,29 @@ def test_mcp_command_paths_with_spaces_are_cut_exactly_everywhere(monkeypatch: p
     assert sc["fields"]["description"] == "my part.stl is fine"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [r"printlint check C:\Clients\AcmeCorp\Secret\bracket.stl", r"printlint check \\fileserver\acme-share\bracket.stl",
+     r"printlint check C:\Users\jdoe\Acme Models\bracket.stl"],
+)
+def test_mcp_windows_paths_without_quotes_are_cut(command: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(feedback, "_identity_words", lambda: ["jdoe"])
+    assert _mcp({"kind": "wrong", "command": command})["structuredContent"]["fields"]["command"] == "printlint check bracket.stl"
+
+
+def test_known_path_is_not_cut_inside_a_longer_path(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(feedback, "_identity_words", lambda: [])
+    sc = _mcp({"kind": "wrong", "command": "printlint check /srv/proj/x", "output": "/srv/proj/x2/ClientAcme/y.stl: FAIL"})["structuredContent"]
+    assert sc["fields"]["output"] == "y.stl: FAIL"
+
+
+def test_only_real_flags_protect_a_name(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(feedback, "_identity_words", lambda: ["jdoe", "max"])
+    assert feedback.scrub_text("bracket--jdoe.stl failed") == "bracket--<user>.stl failed"
+    assert feedback.scrub_text("Thanks for the tool!\n--jdoe") == "Thanks for the tool!\n--<user>"
+    assert feedback.scrub_text("use --max-faces 600000") == "use --max-faces 600000"
+
+
 def test_scrub_is_linear_on_long_lines():
     import time
 
