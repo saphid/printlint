@@ -35,13 +35,13 @@ Optional MCP server (same checks as tools instead of shell calls): run `printlin
 
 ## How to Run
 
-Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` to `check` and `inspect` and parse stdout. Exit codes: `0` pass, `1` lint failure, `2` bad arguments, brief or config. Exit `2` prints no JSON: read the error on stderr and fix the command or input.
+Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` to `check` and `inspect` and parse stdout. Exit codes: `0` pass, `1` lint failure or incomplete inspection, `2` bad arguments, brief or config. Exit `2` prints no JSON: read the error on stderr and fix the command or input. If `inspect` reports `load_errors`, fix those files first. The measurements cover only the files that loaded.
 
 ```sh
 printlint check part.stl --json
 ```
 
-If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`, `plate`, `max_faces`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Successful `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules` and `printlint_profiles` results also include the same JSON as `structuredContent`; `printlint_render` returns the PNG as an inline image block (no `structuredContent`). Pass absolute paths for `target`, `brief`, `profile` and `out`; relative paths resolve against the MCP server's working directory, not yours.
+If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`, `plate`, `max_faces`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too). If `isError: true`, read the diagnostic and fix the input or settings. Successful `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules` and `printlint_profiles` results also include the same JSON as `structuredContent`; `printlint_render` returns the PNG as an inline image block (no `structuredContent`). Pass absolute paths for `target`, `brief`, `profile`, `annotate` and `out`; relative paths resolve against the MCP server's working directory, not yours.
 
 ## Quick Reference
 
@@ -61,7 +61,7 @@ If the `printlint` MCP tools are available, prefer them: `printlint_check` takes
 | Try a suggested orientation | `printlint orient part.stl -o part_oriented.stl --json` |
 | Move the whole file to Z=0 without rotating or changing XY | `printlint orient part.stl --seat -o part_on_bed.stl --json` |
 | Visual check (8-view PNG) | `printlint render ./my_part -o preview.png --explode` |
-| Failing spots marked on the PNG | `printlint render part.stl --from-check -o issues.png` |
+| Mark locations from the saved check | `printlint render part.stl --annotate report.json -o issues.png` |
 | Rule catalog / profiles | `printlint rules --json` · `printlint profiles --json` |
 
 Built-in printers: `p2s`, `p1s` (default), `x1c`, `a1`, `a1mini`, `mk4`, `ender3`, `voron24_350`, `generic`. Run `printlint profiles` for materials (default `pla`).
@@ -77,7 +77,7 @@ Built-in printers: `p2s`, `p1s` (default), `x1c`, `a1`, `a1mini`, `mk4`, `ender3
    - Field-by-field details: [references/report-format.md](references/report-format.md).
 4. For overhang or bed-contact failures, run `printlint inspect <target> --json` and check `parts[].suggested_orientations`. A candidate with `improves_current: true` names a face `normal` to put down on the bed and carries a ready-to-apply `transform` (4x4), `quaternion_wxyz` and `euler_xyz_deg`. Apply that pose in your CAD source, or run `printlint orient <target> -o oriented.stl` for a re-oriented mesh.
 5. Change the CAD source (parameters, wall thickness, fillets/chamfers, orientation), re-export, and re-run `check`. Repeat until the exit code is `0` (MCP: `passed: true`). Do not mute rules with `--advisory` or `--supports` unless the user really intends a supported or decorative print. If passing would need a design change the user may not want (a different shape, orientation or a split part), stop and ask, including whether supports are acceptable, before you use `--supports`.
-6. For assemblies and internal features, render `printlint render <target> -o preview.png` and look at the image before you hand off. Add `--from-check` to mark every failing finding's `location` on the image.
+6. For assemblies and internal features, run `printlint render <target> -o preview.png` and inspect the image before handoff. To mark problems, prefer `--annotate report.json` (MCP `annotate`): save the check's JSON stdout or `structuredContent` and use the same unchanged target and plate. Without a saved report, `--from-check` (MCP `from_check: true`) reruns the check. Repeat the original settings, including nozzle, bed, layer height and brief. Zero markers means no located findings were shown, not that the model passed. Read `passed` and the findings in the report.
 7. After slicing, run `check` on the `.gcode` / `.gcode.3mf` with the same `--printer` and `--material` (G001–G013 readback rules, including AMS material mixes, flush waste, bed plate type and missing brims). Add `--multicolor` for intentional AMS/filament changes, and `--plate N` to check one plate.
 
 For full CAD submissions (`submission.json`, parametric source, `--rebuild`), follow the [CAD agent prompt template](https://github.com/saphid/printlint/blob/v0.6.2/docs/cad-agent-prompt.md). For a SolidCraft MCP + printlint MCP edit loop, see the [README section](https://github.com/saphid/printlint/blob/v0.6.2/README.md#solidcraft-mcp--printlint-mcp).

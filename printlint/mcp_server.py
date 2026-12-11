@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from ._version import __version__
-from .check import check, inspect_target
+from .check import Report, check, inspect_target
 from .geometry import face_cap
 from .orient import orient
 from .probes import PROBES
@@ -34,6 +34,26 @@ MAX_RENDER_IMAGE_BYTES = 4 * 1024 * 1024  # raw PNG bytes (base64 adds ~33%)
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 SERVER_INFO = {"name": "printlint", "version": __version__}
 
+_CHECK_OPTIONS: dict[str, Any] = {
+    "brief": {"type": "string", "description": "Optional path to typed brief.toml"},
+    "rebuild": {"type": "boolean", "default": False, "description": "Re-run CAD source and compare (M002)"},
+    "printer": {"type": "string", "description": "Printer profile override (e.g. p2s, p1s, a1mini, mk4)"},
+    "material": {"type": "string", "description": "Material profile override (e.g. pla, pla_silk, petg, asa, tpu)"},
+    "nozzle_mm": {"type": "number", "description": "Nozzle diameter in mm (default 0.4)"},
+    "layer_height_mm": {"type": "number", "description": "Layer height in mm (default 0.2)"},
+    "bed": {"type": "string", "description": "Custom bed WxDxH in mm (e.g. 220x220x250)"},
+    "profile": {"type": "string", "description": "Optional custom TOML profile path"},
+    "slicer": {"type": "string", "enum": ["off", "auto", "prusa", "orca", "bambu"], "default": "off"},
+    "supports": {"type": "boolean", "default": False, "description": "Downgrade overhang/island errors to warnings"},
+    "mode": {
+        "type": "string",
+        "enum": ["cad", "advisory"],
+        "description": "Check mode: 'cad' (strict default) or 'advisory' (downgrade P005/P006/P007 to warnings)",
+    },
+    "advisory": {"type": "boolean", "default": False, "description": "Shorthand for mode='advisory'"},
+    "multicolor": {"type": "boolean", "description": "Allow intentional AMS/multicolor filament changes (G006); auto-detected when omitted"},
+}
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "printlint_check",
@@ -45,23 +65,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "Path to mesh/STEP file, submission directory, or .gcode/.gcode.3mf"},
-                "brief": {"type": "string", "description": "Optional path to typed brief.toml"},
-                "rebuild": {"type": "boolean", "default": False, "description": "Re-run CAD source and compare (M002)"},
-                "printer": {"type": "string", "description": "Printer profile override (e.g. p2s, p1s, a1mini, mk4)"},
-                "material": {"type": "string", "description": "Material profile override (e.g. pla, pla_silk, petg, asa, tpu)"},
-                "nozzle_mm": {"type": "number", "description": "Nozzle diameter in mm (default 0.4)"},
-                "layer_height_mm": {"type": "number", "description": "Layer height in mm (default 0.2)"},
-                "bed": {"type": "string", "description": "Custom bed WxDxH in mm (e.g. 220x220x250)"},
-                "profile": {"type": "string", "description": "Optional custom TOML profile path"},
-                "slicer": {"type": "string", "enum": ["off", "auto", "prusa", "orca", "bambu"], "default": "off"},
-                "supports": {"type": "boolean", "default": False, "description": "Downgrade overhang/island errors to warnings"},
-                "mode": {
-                    "type": "string",
-                    "enum": ["cad", "advisory"],
-                    "description": "Check mode: 'cad' (strict default) or 'advisory' (downgrade P005/P006/P007 to warnings)",
-                },
-                "advisory": {"type": "boolean", "default": False, "description": "Shorthand for mode='advisory'"},
-                "multicolor": {"type": "boolean", "description": "Allow intentional AMS/multicolor filament changes (G006); auto-detected when omitted"},
+                **_CHECK_OPTIONS,
                 "strict": {"type": "boolean", "default": False, "description": "Treat warnings as failures"},
                 "plate": {"type": "integer", "minimum": 1, "description": "Only this plate of a multi-plate .gcode.3mf (plate_N)"},
                 "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
@@ -105,7 +109,10 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "kind": {"type": "string", "description": "Target kind: 'mesh' or 'gcode'"},
                 "profile": {"type": "object", "description": "Resolved printer/material profile"},
-                "parts": {"type": "array", "description": "Per-body measurements: extents_mm, volume_mm3, bed contact, suggested_orientations"},
+                "parts": {
+                    "type": "array",
+                    "description": "Per-file measurements: z_min_mm, current bed_contact_mm2, seated_bed_contact_mm2, suggested_orientations",
+                },
                 "objects": {"type": "array", "description": "Named scene objects found in the target (e.g. 3MF object names)"},
                 "est_total_mass_g": {"type": ["number", "null"], "description": "Estimated total mass in grams (null if not finite)"},
                 "gcode": {"type": "object", "description": "G-code stats for kind='gcode' targets"},
@@ -124,13 +131,13 @@ TOOLS: list[dict[str, Any]] = [
                 "out": {"type": "string", "default": "preview.png", "description": "Output PNG file path"},
                 "blind": {"type": "boolean", "default": False},
                 "explode": {"type": "boolean", "default": False},
-                "from_check": {"type": "boolean", "default": False, "description": "Run check first and mark every failing finding's location"},
+                "from_check": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Run check with the supplied settings and mark located failures. Zero markers does not mean a pass.",
+                },
                 "annotate": {"type": "string", "description": "Path to a saved `check --json` report whose failing locations to mark"},
-                "printer": {"type": "string", "description": "Printer profile for from_check"},
-                "material": {"type": "string", "description": "Material profile for from_check"},
-                "profile": {"type": "string", "description": "Custom TOML profile for from_check"},
-                "advisory": {"type": "boolean", "default": False, "description": "from_check in advisory mode"},
-                "supports": {"type": "boolean", "default": False, "description": "from_check with intentional supports"},
+                **_CHECK_OPTIONS,
                 "plate": {"type": "integer", "minimum": 1, "description": "Only this plate of a multi-plate .gcode.3mf (plate_N)"},
                 "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
             },
@@ -220,6 +227,32 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return _call_tool(name, args)
 
 
+def _run_check(args: dict[str, Any]) -> Report:
+    bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
+    brief = load_brief(args["brief"]) if args.get("brief") else None
+    req_mode = args.get("mode")
+    if args.get("advisory"):
+        if req_mode is not None and str(req_mode).lower() == "cad":
+            raise ValueError("cannot combine advisory=True with mode='cad'")
+        req_mode = "advisory"
+    return check(
+        args["target"],
+        brief,
+        do_rebuild=bool(args.get("rebuild", False)),
+        printer=args.get("printer"),
+        material=args.get("material"),
+        nozzle_mm=args.get("nozzle_mm"),
+        layer_height_mm=args.get("layer_height_mm"),
+        bed_mm=bed_tuple,
+        slicer=str(args.get("slicer", "off")),
+        profile_file=args.get("profile"),
+        supports=bool(args.get("supports", False)),
+        mode=str(req_mode) if req_mode is not None else None,
+        multicolor=args.get("multicolor"),
+        plate=_opt_int(args, "plate"),
+    )
+
+
 def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "printlint_rules":
         return {
@@ -261,15 +294,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("annotate"):
             findings = load_report_findings(str(args["annotate"]))
         elif args.get("from_check"):
-            findings = check(
-                args["target"],
-                printer=args.get("printer"),
-                material=args.get("material"),
-                profile_file=args.get("profile"),
-                mode="advisory" if args.get("advisory") else None,
-                supports=bool(args.get("supports", False)),
-                plate=_opt_int(args, "plate"),
-            ).findings
+            findings = _run_check(args).findings
         out, drawn = render_with_markers(
             args["target"],
             args.get("out", "preview.png"),
@@ -295,7 +320,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
     if name == "printlint_inspect":
         bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
-        return inspect_target(
+        info = inspect_target(
             args["target"],
             printer=args.get("printer"),
             material=args.get("material"),
@@ -305,30 +330,11 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             profile_file=args.get("profile"),
             plate=_opt_int(args, "plate"),
         )
+        if errors := info.get("load_errors"):
+            raise ValueError("could not load " + "; ".join(f"{filename}: {reason}" for filename, reason in errors.items()))
+        return info
     if name == "printlint_check":
-        bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
-        brief = load_brief(args["brief"]) if args.get("brief") else None
-        req_mode = args.get("mode")
-        if args.get("advisory"):
-            if req_mode is not None and str(req_mode).lower() == "cad":
-                raise ValueError("cannot combine advisory=True with mode='cad'")
-            req_mode = "advisory"
-        rep = check(
-            args["target"],
-            brief,
-            do_rebuild=bool(args.get("rebuild", False)),
-            printer=args.get("printer"),
-            material=args.get("material"),
-            nozzle_mm=args.get("nozzle_mm"),
-            layer_height_mm=args.get("layer_height_mm"),
-            bed_mm=bed_tuple,
-            slicer=str(args.get("slicer", "off")),
-            profile_file=args.get("profile"),
-            supports=bool(args.get("supports", False)),
-            mode=str(req_mode) if req_mode is not None else None,
-            multicolor=args.get("multicolor"),
-            plate=_opt_int(args, "plate"),
-        )
+        rep = _run_check(args)
         return rep.to_dict(strict=bool(args.get("strict")))
     raise ValueError(f"unknown tool: {name}")
 
