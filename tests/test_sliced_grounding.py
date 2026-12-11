@@ -64,7 +64,7 @@ def test_every_layer_after_the_first_needs_support(tmp_path, start_of_island):
     assert failure.location == (100, 40, heights[start_of_island])
 
 
-def _two_perimeters(first_layer: int, *, split: bool = False, small_first: bool = False) -> str:
+def _two_paths(first_layer: int, feature: str, *, split: bool = False, small_first: bool = False) -> str:
     small = "G1 X110 Y40\nG1 X113 E1\nG1 Y43 E1\nG1 X110 E1\nG1 Y40 E1\n"
     if split:
         small = (
@@ -74,7 +74,7 @@ def _two_perimeters(first_layer: int, *, split: bool = False, small_first: bool 
     layers = []
     for layer, height in enumerate((0.2, 0.4, 0.6, 0.8), start=1):
         base = ";TYPE:External perimeter\n" + _square(height)
-        key = ";TYPE:Overhang perimeter\n" + small if layer >= first_layer else ""
+        key = f";TYPE:{feature}\n{small}" if layer >= first_layer else ""
         layers.append(f"G1 Z{height}\n" + (key + base if small_first else base + key))
     return _job("".join(layers))
 
@@ -82,9 +82,10 @@ def _two_perimeters(first_layer: int, *, split: bool = False, small_first: bool 
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("small_first", [False, True])
 @pytest.mark.parametrize("first_layer", [1, 2, 3])
-def test_small_perimeter_needs_its_own_anchor(tmp_path, first_layer, small_first, split):
+@pytest.mark.parametrize("feature", ["Overhang perimeter", "Support material", "Bridge infill"])
+def test_small_path_needs_its_own_anchor(tmp_path, feature, first_layer, small_first, split):
     path = tmp_path / "pair.gcode"
-    path.write_text(_two_perimeters(first_layer, split=split, small_first=small_first))
+    path.write_text(_two_paths(first_layer, feature, split=split, small_first=small_first))
     if first_layer == 1:
         assert check(path, printer="a1").passed_strict
     else:
@@ -105,11 +106,23 @@ def test_small_island_is_not_diluted_by_exempt_infill_or_partial_gaps(tmp_path):
     assert failure.rule == "G003" and failure.location == (110.5, 40, 0.4)
 
 
-def test_small_island_cannot_borrow_support_from_another_plate(tmp_path):
+def test_short_infill_inside_a_perimeter_is_exempt_but_detached_support_is_not(tmp_path):
+    path = tmp_path / "interior.gcode"
+    walls = ";TYPE:External perimeter\n" + _square(0.2) + _square(0.4)
+    stroke = "G1 X48 Y50\nG1 X51 E1\n"
+    path.write_text(_job(walls + ";TYPE:Internal infill\n" + stroke))
+    assert check(path, printer="a1").passed_strict
+    path.write_text(_job(walls + ";TYPE:Support material interface\n" + stroke))
+    failure = _failure(path)
+    assert failure.rule == "G003" and failure.location == (48, 50, 0.4)
+
+
+@pytest.mark.parametrize("feature", ["Overhang perimeter", "Support material"])
+def test_small_island_cannot_borrow_support_from_another_plate(tmp_path, feature):
     path = tmp_path / "pair.gcode.3mf"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("Metadata/plate_1.gcode", _two_perimeters(1))
-        archive.writestr("Metadata/plate_2.gcode", _two_perimeters(3))
+        archive.writestr("Metadata/plate_1.gcode", _two_paths(1, feature))
+        archive.writestr("Metadata/plate_2.gcode", _two_paths(3, feature))
     assert check(path, printer="a1", plate=1).passed_strict
     for plate in (None, 2):
         failure = _failure(path, plate=plate)

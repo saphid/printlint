@@ -155,25 +155,22 @@ def _significant_gap(unsupported: int, total: int) -> bool:
     return unsupported == total or (unsupported >= _MIN_GAP_SAMPLES and (unsupported / total >= 0.20 or unsupported >= 20))
 
 
-def _gap_witness(
-    points: np.ndarray, unsupported: list[int], segments: list[ToolpathSegment], segment_ids: list[int], xy_tol_mm: float
-) -> int | None:
-    """Keep the noise floor for partial gaps, but never for an entirely unsupported wall component.
+def _gap_witness(points: np.ndarray, unsupported: list[int], xy_tol_mm: float) -> int | None:
+    """Keep the noise floor for partial gaps, but never for an entirely unsupported component.
 
     Only sub-threshold gaps (at most 19 samples) need a component graph. Look for contact
     with the rest of this layer by nearest neighbor, not an all-pairs scan of the layer.
     """
+    if not unsupported:
+        return None
     if _significant_gap(len(unsupported), len(points)):
         return unsupported[0]
-    wall_samples = {sample for sample in unsupported if segments[segment_ids[sample]].role in ("outer_wall", "perimeter")}
-    if not wall_samples:
-        return None
     gap = points[unsupported]
     _, components = connected_components(cdist(gap, gap) <= xy_tol_mm, directed=False)
     distances, _ = cKDTree(np.delete(points, unsupported, axis=0)).query(gap)
     anchored = set(components[distances <= xy_tol_mm])
     for sample, component in zip(unsupported, components, strict=True):
-        if sample in wall_samples and component not in anchored:
+        if component not in anchored:
             return sample
     return None
 
@@ -267,8 +264,6 @@ def _check_layer_connectivity(
                 infill_far.append(int(pt_idx))
             else:
                 non_infill_far.append(int(pt_idx))
-        if not non_infill_far and not _significant_gap(len(far), len(curr)):
-            continue
 
         # 1. Endpoint-anchored infill/bridge segments (both endpoints sit on prev_pts) are supported
         anchored_infill_segs: set[int] = set()
@@ -308,7 +303,7 @@ def _check_layer_connectivity(
                 unsupported_infill = unanchored_infill_far
 
         unsupported = sorted(non_infill_far + unsupported_infill)
-        witness = _gap_witness(curr, unsupported, segs_z, seg_idx_z, xy_tol_mm)
+        witness = _gap_witness(curr, unsupported, xy_tol_mm)
         if witness is not None:
             pt = curr[witness]
             floating.append((round(float(pt[0]), 1), round(float(pt[1]), 1), round(z, 2)))
