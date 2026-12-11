@@ -2,8 +2,8 @@
 
 The importer reads files the slicer has already written; it never runs a slicer or fetches
 presets. It maps the settings printlint uses (nozzle, bed size and height, bed exclusion area,
-layer height and layer range, wall line width, wall loops, infill, support threshold angle,
-filament type and density) into the same ``{"printer", "material", "process"}`` tables as a
+layer height, wall line width, wall loops, infill, support threshold angle, filament type and
+density) into the same ``{"printer", "material", "process"}`` tables as a
 printlint TOML profile, so they follow the same precedence and validation.
 
 Supported sources:
@@ -11,7 +11,7 @@ Supported sources:
 * PrusaSlicer ``.ini``: *File > Export > Export Config* (one flat file), and config bundles
   (``[printer:..]``, ``[print:..]``, ``[filament:..]`` sections; the preset named in
   ``[presets]`` is used, or the only one of its kind; ``inherits`` between presets in the same
-  bundle are followed).
+  bundle are followed; a selected preset the bundle does not hold is never swapped for another).
 * OrcaSlicer / Bambu Studio preset ``.json`` files (machine, process, filament), or a directory
   holding up to one of each, for example copied from the slicer's ``user/<id>/`` folder.
 * Project ``.3mf`` and sliced ``.gcode.3mf`` files: Bambu Studio / OrcaSlicer
@@ -31,12 +31,13 @@ import json
 import math
 import re
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .gcode.metadata import _material_family, _normalize_printer_model
-from .profiles import MAX_PROFILE_BYTES, PRINTER_PROFILES, read_profile_text
+from .profiles import MAX_PROFILE_BYTES, PRINTER_PROFILES, derived_layer_height_range_mm, read_profile_text
 
 MAX_INI_LINES = 200_000
 MAX_INI_SECTIONS = 5_000
@@ -44,11 +45,11 @@ MAX_INHERITS_DEPTH = 8
 MAX_DIR_FILES = 32
 MAX_3MF_ENTRIES = 10_000
 MAX_BED_POINTS = 1_000
+MAX_EXCLUSION_BOXES = 256
 UNSUPPORTED_BUNDLE_SUFFIXES = (".orca_printer", ".orca_filament", ".bbscfg", ".bbsflmt", ".zip")
 
 _KEY_RE = re.compile(r"[A-Za-z0-9_]{1,80}")
 _NOZZLE_IN_NAME_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:mm\s*)?nozzle", re.IGNORECASE)
-_MODEL_FALLBACK = {"x1": "x1c", "x1e": "x1c"}
 _KINDS = ("machine", "filament", "process")
 
 
@@ -104,13 +105,31 @@ def _strip_quotes(s: str) -> str:
     return s[1:-1] if len(s) >= 2 and s[0] == s[-1] == '"' else s
 
 
-def _bundle_preset(sections: dict[str, dict[str, str]], kind: str, name: str) -> tuple[dict[str, str], str] | None:
-    """Pick one ``[kind:Name]`` preset from a PrusaSlicer bundle and merge its in-bundle ``inherits`` chain."""
+def _bundle_preset(
+    sections: dict[str, dict[str, str]], kind: str, name: str, notes: list[str]
+) -> tuple[dict[str, str], str] | None:
+    """Pick one ``[kind:Name]`` preset from a PrusaSlicer bundle and merge its in-bundle ``inherits`` chain.
+
+    A ``[presets]`` selection is never swapped for another preset: if it names a preset that is not in the
+    bundle (a system preset), a printer or filament selection is an error and a print selection is noted.
+    """
     prefix = f"{kind}:"
     names = [s[len(prefix) :] for s in sections if s.startswith(prefix)]
+    selected = _strip_quotes(sections.get("presets", {}).get(kind, ""))
+    if selected and selected not in names:
+        if kind in ("printer", "filament"):
+            raise ValueError(
+                f"{name}: [presets] selects {kind} preset '{selected}', which is not stored in this bundle "
+                "(a bundle only holds user presets, not system presets); export the active settings with "
+                "File > Export > Export Config and pass that file instead"
+            )
+        notes.append(
+            f"{name}: [presets] selects {kind} preset '{selected}', which is not stored in this bundle; "
+            "layer height, walls and infill use printlint defaults (File > Export > Export Config has them)"
+        )
+        return None
     if not names:
         return None
-    selected = _strip_quotes(sections.get("presets", {}).get(kind, ""))
     if selected not in names:
         if len(names) > 1:
             shown = ", ".join(sorted(names)[:8])
@@ -135,11 +154,11 @@ def _bundle_preset(sections: dict[str, dict[str, str]], kind: str, name: str) ->
     return merged(selected, 0, frozenset()), selected
 
 
-def _read_prusa_ini(text: str, name: str, *, semicolon_keys: bool = False) -> list[_Preset]:
+def _read_prusa_ini(text: str, name: str, notes: list[str], *, semicolon_keys: bool = False) -> list[_Preset]:
     sections = _parse_ini(text, name, semicolon_keys=semicolon_keys)
     presets: list[_Preset] = []
     for kind, ours in (("printer", "machine"), ("filament", "filament"), ("print", "process")):
-        picked = _bundle_preset(sections, kind, name)
+        picked = _bundle_preset(sections, kind, name, notes)
         if picked is not None:
             presets.append(_Preset(ours, picked[0], picked[1]))
     if presets:
@@ -163,31 +182,65 @@ def _loads_json(raw: str | bytes, name: str) -> dict[str, Any]:
     return data
 
 
-def _json_kind(data: dict[str, Any]) -> str:
+# Keys that only ever appear in one kind of OrcaSlicer / Bambu Studio preset. A user preset stores only the
+# settings changed from its parent and often omits "type", so the kind is read from these.
+_KIND_ID_KEYS = {"printer_settings_id": "machine", "filament_settings_id": "filament", "print_settings_id": "process"}
+_MACHINE_KEY_RE = re.compile(
+    r"^(?:printer_|machine_|printable_|bed_|extruder_|retract|nozzle_(?:diameter|type|hrc|volume|height)$|z_hop|"
+    r"gcode_flavor$|min_layer_height$|max_layer_height$|change_filament_gcode$|layer_change_gcode$|thumbnails)"
+)
+_FILAMENT_KEY_RE = re.compile(
+    r"^(?:filament_|nozzle_temperature|(?:hot|cool|textured|eng|supertack)_plate_temp|fan_|slow_down_|"
+    r"overhang_fan|close_fan|full_fan|additional_cooling|temperature_vitrification|required_nozzle_hrc)"
+)
+_PROCESS_KEY_RE = re.compile(
+    r"^(?:layer_height$|initial_layer_|wall_|inner_wall_|outer_wall_|line_width$|sparse_infill|internal_solid_|"
+    r"top_|bottom_|support_|infill_|seam_|brim_|skirt_|ironing_|bridge_|enable_support|raft_|print_sequence)"
+)
+
+
+def _json_kind(data: dict[str, Any], name: str, notes: list[str]) -> str | None:
+    """machine | filament | process, from ``type``, the ``*_settings_id`` key, or the settings the preset holds."""
     t = data.get("type")
     if isinstance(t, str) and t.lower() in ("machine", "printer"):
         return "machine"
     if isinstance(t, str) and t.lower() in _KINDS:
         return t.lower()
-    if any(k in data for k in ("printable_area", "nozzle_diameter", "printer_model", "printable_height")):
-        return "machine"
-    if any(k in data for k in ("filament_type", "filament_density")):
-        return "filament"
-    return "process"
+    by_id = {kind for key, kind in _KIND_ID_KEYS.items() if key in data}
+    if len(by_id) == 1:
+        return by_id.pop()
+    scores = {
+        "machine": sum(1 for k in data if _MACHINE_KEY_RE.match(k)),
+        "filament": sum(1 for k in data if _FILAMENT_KEY_RE.match(k)),
+        "process": sum(1 for k in data if _PROCESS_KEY_RE.match(k)),
+    }
+    best = max(scores.values())
+    winners = [k for k, v in scores.items() if v == best]
+    if best > 0 and len(winners) == 1:
+        return winners[0]
+    notes.append(f"{name}: could not tell whether this is a machine, filament or process preset; skipped")
+    return None
 
 
-def _read_orca_json(text: str, name: str) -> list[_Preset]:
+def _read_orca_json(text: str, name: str, notes: list[str]) -> list[_Preset]:
     data = _loads_json(text, name)
     label = data.get("name") if isinstance(data.get("name"), str) else name
-    return [_Preset(_json_kind(data), data, str(label), partial=True)]
+    kind = _json_kind(data, name, notes)
+    return [] if kind is None else [_Preset(kind, data, str(label), partial=True)]
 
 
-def _read_3mf(path: Path) -> tuple[list[_Preset], str]:
+def _read_3mf(path: Path, notes: list[str]) -> tuple[list[_Preset], str]:
     try:
-        zf = zipfile.ZipFile(path, "r")
-    except (zipfile.BadZipFile, OSError) as e:
-        raise ValueError(f"{path.name}: not a readable 3MF/ZIP archive ({e})") from None
-    with zf:
+        return _read_3mf_unchecked(path, notes)
+    except ValueError:
+        raise
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, NotImplementedError, RuntimeError, OSError, EOFError) as e:
+        # Corrupt, truncated, encrypted or unsupported-compression archives are bad input, not a crash.
+        raise ValueError(f"{path.name}: not a readable 3MF/ZIP archive ({type(e).__name__}: {e})") from None
+
+
+def _read_3mf_unchecked(path: Path, notes: list[str]) -> tuple[list[_Preset], str]:
+    with zipfile.ZipFile(path, "r") as zf:
         infos = zf.infolist()
         if len(infos) > MAX_3MF_ENTRIES:
             raise ValueError(f"{path.name}: more than {MAX_3MF_ENTRIES} archive entries")
@@ -207,7 +260,7 @@ def _read_3mf(path: Path) -> tuple[list[_Preset], str]:
                 raise ValueError(f"{path.name}: {info.filename} exceeds the {MAX_PROFILE_BYTES // (1024 * 1024)} MiB cap")
             text = raw.decode("utf-8-sig", errors="replace")
             if fmt.startswith("PrusaSlicer"):
-                return _read_prusa_ini(text, f"{path.name}:{info.filename}", semicolon_keys=True), fmt
+                return _read_prusa_ini(text, f"{path.name}:{info.filename}", notes, semicolon_keys=True), fmt
             data = _loads_json(text, f"{path.name}:{info.filename}")
             label = data.get("printer_settings_id") if isinstance(data.get("printer_settings_id"), str) else path.name
             return [_Preset("project", data, str(label))], fmt
@@ -217,12 +270,12 @@ def _read_3mf(path: Path) -> tuple[list[_Preset], str]:
     )
 
 
-def _read_file(path: Path) -> tuple[list[_Preset], str]:
+def _read_file(path: Path, notes: list[str]) -> tuple[list[_Preset], str]:
     suf = path.suffix.lower()
     if suf in UNSUPPORTED_BUNDLE_SUFFIXES:
         raise ValueError(f"{path.name}: zipped preset bundles are not read directly; unzip it and pass the folder")
     if suf == ".3mf":
-        return _read_3mf(path)
+        return _read_3mf(path, notes)
     text = read_profile_text(path)
     if suf == ".config" and text.lstrip().startswith("{"):
         # A project_settings.config pulled out of a Bambu Studio / OrcaSlicer 3MF: complete, flattened settings.
@@ -230,13 +283,13 @@ def _read_file(path: Path) -> tuple[list[_Preset], str]:
         label = data.get("printer_settings_id") if isinstance(data.get("printer_settings_id"), str) else path.name
         return [_Preset("project", data, str(label))], "Bambu Studio/OrcaSlicer project"
     if suf == ".json":
-        return _read_orca_json(text, path.name), "OrcaSlicer/Bambu Studio JSON"
+        return _read_orca_json(text, path.name, notes), "OrcaSlicer/Bambu Studio JSON"
     if suf in (".ini", ".config"):
-        return _read_prusa_ini(text, path.name), "PrusaSlicer INI"
+        return _read_prusa_ini(text, path.name, notes), "PrusaSlicer INI"
     raise ValueError(f"{path.name}: unsupported slicer profile type (use .ini, .json, .3mf or a folder of them)")
 
 
-def _read_dir(path: Path) -> tuple[list[_Preset], str]:
+def _read_dir(path: Path, notes: list[str]) -> tuple[list[_Preset], str]:
     files: list[Path] = []
     for depth_glob in ("*", "*/*"):
         for f in sorted(path.glob(depth_glob)):
@@ -248,7 +301,7 @@ def _read_dir(path: Path) -> tuple[list[_Preset], str]:
         raise ValueError(f"{path.name}: folder has no slicer .json or .ini presets")
     presets: list[_Preset] = []
     for f in files:
-        presets.extend(_read_file(f)[0])
+        presets.extend(_read_file(f, notes)[0])
     return presets, "slicer preset folder"
 
 
@@ -287,13 +340,26 @@ def _float(raw: Any, key: str, label: str) -> float | None:
     return v
 
 
-def _points(raw: Any, key: str, label: str) -> list[tuple[float, float]]:
-    items = raw if isinstance(raw, list) else str(raw).split(",")
-    if len(items) > MAX_BED_POINTS:
-        raise ValueError(f"{label}: {key} has more than {MAX_BED_POINTS} points")
-    pts: list[tuple[float, float]] = []
+def _point_tokens(raw: Any, key: str, label: str) -> list[str]:
+    """``XxY`` tokens from a JSON list (whose entries may themselves be comma-joined) or a comma-joined string."""
+    items = raw if isinstance(raw, list) else [raw]
+    tokens: list[str] = []
     for item in items:
-        a, sep, b = str(item).strip().lower().partition("x")
+        if isinstance(item, (dict, list)):
+            raise ValueError(f"{label}: {key} entry {item!r} is not 'XxY'")
+        for tok in str(item).split(","):
+            tok = tok.strip()
+            if tok:
+                tokens.append(tok)
+        if len(tokens) > MAX_BED_POINTS:
+            raise ValueError(f"{label}: {key} has more than {MAX_BED_POINTS} points")
+    return tokens
+
+
+def _points(raw: Any, key: str, label: str) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    for item in _point_tokens(raw, key, label):
+        a, sep, b = item.lower().partition("x")
         try:
             x, y = float(a), float(b)
         except ValueError:
@@ -307,6 +373,62 @@ def _points(raw: Any, key: str, label: str) -> list[tuple[float, float]]:
 def _bbox(pts: list[tuple[float, float]]) -> tuple[float, float, float, float]:
     xs, ys = [p[0] for p in pts], [p[1] for p in pts]
     return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _exclusion_boxes(pts: list[tuple[float, float]], label: str, notes: list[str]) -> list[tuple[float, float, float, float]] | None:
+    """Exact axis-aligned boxes covering a slicer ``bed_exclude_area`` polygon, or ``None`` (with a note).
+
+    The slicer stores one polygon. It may trace an outer ring and then an inner ring joined by a bridge edge
+    that is walked once in each direction (Anycubic Kobra 3: a 2 mm keep-out border around the whole bed).
+    Bridge edges cancel; what is left is filled with the even-odd rule, so holes stay printable. Only
+    rectilinear polygons are converted; printlint's exclusion zones are axis-aligned boxes.
+    """
+    if len(pts) < 3:
+        notes.append(f"{label}: bed_exclude_area has fewer than 3 points; ignored")
+        return None
+    edges: dict[tuple[tuple[float, float], tuple[float, float]], int] = {}
+    for a, b in zip(pts, pts[1:] + pts[:1], strict=True):
+        if a == b:
+            continue
+        if edges.get((b, a), 0) > 0:
+            edges[(b, a)] -= 1
+        else:
+            edges[(a, b)] = edges.get((a, b), 0) + 1
+    live = [e for e, n in edges.items() for _ in range(n)]
+    if not live:
+        notes.append(f"{label}: bed_exclude_area encloses no area; ignored")
+        return None
+    if any(a[0] != b[0] and a[1] != b[1] for a, b in live):
+        notes.append(
+            f"{label}: bed_exclude_area is not made of axis-aligned edges, so it was not imported "
+            "(add exclusion_zones_mm boxes to a printlint TOML profile instead)"
+        )
+        return None
+    vertical = [(a[0], min(a[1], b[1]), max(a[1], b[1])) for a, b in live if a[0] == b[0]]
+    ys = sorted({y for _, y0, y1 in vertical for y in (y0, y1)})
+    boxes: list[tuple[float, float, float, float]] = []
+    open_boxes: dict[tuple[float, float], float] = {}  # (x0, x1) -> y0 of a box still growing upwards
+    for y_lo, y_hi in zip(ys[:-1], ys[1:], strict=True):
+        cy = 0.5 * (y_lo + y_hi)
+        xs = sorted(x for x, y0, y1 in vertical if y0 < cy < y1)
+        if len(xs) % 2:
+            notes.append(f"{label}: bed_exclude_area is not a closed outline; not imported")
+            return None
+        spans = {(x0, x1) for x0, x1 in zip(xs[0::2], xs[1::2], strict=True) if x1 > x0}
+        for span in list(open_boxes):
+            if span not in spans:
+                boxes.append((span[0], open_boxes.pop(span), span[1], y_lo))
+        for span in spans:
+            open_boxes.setdefault(span, y_lo)
+        if len(boxes) + len(open_boxes) > MAX_EXCLUSION_BOXES:
+            notes.append(f"{label}: bed_exclude_area needs more than {MAX_EXCLUSION_BOXES} boxes; not imported")
+            return None
+    if ys:
+        boxes.extend((span[0], y0, span[1], ys[-1]) for span, y0 in open_boxes.items())
+    if not boxes:
+        notes.append(f"{label}: bed_exclude_area encloses no area; ignored")
+        return None
+    return sorted(boxes)
 
 
 def _pick(values: dict[str, Any], *keys: str) -> tuple[str, Any] | tuple[None, None]:
@@ -325,11 +447,82 @@ def _material_base(ftype: str, names: str) -> str | None:
     return fam if fam in ("petg", "tpu") else None
 
 
+# Exact model names only. Broader matching (any "Ender-3", any "Voron 2.4") would import the wrong bed for
+# an Ender-3 S1 Plus or a Voron 2.4 250 whose user preset does not store the bed size.
+_IMPORT_MODELS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\ba1[\s_-]*mini\b"), "a1mini"),
+    (re.compile(r"\bp2s\b"), "p2s"),
+    (re.compile(r"\bp1s\b"), "p1s"),
+    (re.compile(r"\bx1[\s_-]*carbon\b|\bx1c\b|\bx1e\b|\bbambu[\s_-]*lab[\s_-]*x1\b"), "x1c"),
+    (re.compile(r"\bbambu[\s_-]*lab[\s_-]*a1\b"), "a1"),
+    (re.compile(r"\bmk4(?:s|is)?\b"), "mk4"),
+    (re.compile(r"\bvoron[\s_-]*2\.?4(?:[\s_-]*r2)?[\s_-]*350\b"), "voron24_350"),
+)
+_ENDER3_RE = re.compile(r"\bender[\s_-]*3(?:[\s_-]*(?:pro|v2[\s_-]*neo|v2|neo))?")
+# What may follow an exact Ender-3 / Pro / V2 / Neo name: nothing, a nozzle size, or a "(...)"/"@..." suffix.
+_ENDER3_TAIL_RE = re.compile(r"\s*(?:$|\d+(?:\.\d+)?\s*(?:mm\s*)?nozzle\b|[(@])")
+
+
+def _import_model(name: str) -> str | None:
+    """The built-in printer whose hardware exactly matches this slicer printer name, else ``None``."""
+    low = name.strip().lower()
+    for pattern, base in _IMPORT_MODELS:
+        if pattern.search(low):
+            return base
+    m = _ENDER3_RE.search(low)
+    if m and _ENDER3_TAIL_RE.match(low, m.end()):
+        return "ender3"
+    return None
+
+
+def _line_width(
+    flat: dict[str, Any], nozzle: float | None, layer: float | None, label: str, notes: list[str]
+) -> float | None:
+    """Wall line width the slicer prints, following its 0 (auto) fallbacks and percent bases.
+
+    OrcaSlicer / Bambu Studio: ``inner_wall_line_width``, 0 falls back to ``line_width``; ``%`` is of the nozzle.
+    PrusaSlicer: ``perimeter_extrusion_width``, 0 falls back to ``extrusion_width``, 0 again is automatic
+    (1.125 x nozzle); ``%`` is of the layer height.
+    """
+    chain = (
+        ("inner_wall_line_width", "nozzle"),
+        ("line_width", "nozzle"),
+        ("perimeter_extrusion_width", "layer"),
+        ("extrusion_width", "layer"),
+    )
+    auto: list[str] = []
+    for key, pct_base in chain:
+        s = _first_item(flat.get(key))
+        if s is None or s.lower() in ("nil", "none"):
+            continue
+        v = _float(s, key, label)
+        if v is None:
+            continue
+        if v < 0:
+            raise ValueError(f"{label}: {key} = {s!r} must not be negative")
+        if v == 0:
+            auto.append(key)
+            continue
+        if s.endswith("%"):
+            base = nozzle if pct_base == "nozzle" else layer
+            if base is None:
+                notes.append(f"{label}: {key} = {s} is a percentage of the {pct_base} height/diameter, which is unknown; ignored")
+                return None
+            return round(base * v / 100.0, 4)
+        return v
+    if auto and auto[-1] in ("perimeter_extrusion_width", "extrusion_width") and nozzle is not None:
+        lw = round(1.125 * nozzle, 4)
+        notes.append(f"{label}: {', '.join(auto)} = 0 (automatic); using PrusaSlicer's automatic width {lw:g} mm (1.125 x nozzle)")
+        return lw
+    if auto:
+        notes.append(f"{label}: {', '.join(auto)} = 0 (automatic); line width derived from the nozzle")
+    return None
+
+
 # --- Normalization -----------------------------------------------------------------
 
 
-def _normalize(presets: list[_Preset], fmt: str, label: str) -> ImportedProfile:
-    notes: list[str] = []
+def _normalize(presets: list[_Preset], fmt: str, label: str, notes: list[str]) -> ImportedProfile:
     by_kind: dict[str, _Preset] = {}
     for pr in presets:
         if pr.kind in by_kind:
@@ -369,16 +562,21 @@ def _normalize(presets: list[_Preset], fmt: str, label: str) -> ImportedProfile:
         ),
     ]
     model = None
+    family = None
     for cand in (c for c in ident if c):
-        model = _normalize_printer_model(None, cand, None)
+        model = _import_model(cand)
         if model:
             break
-    base = _MODEL_FALLBACK.get(model or "", model or "generic")
-    if base not in PRINTER_PROFILES:
-        notes.append(f"{label}: printer model '{model}' has no built-in profile; using 'generic' as the base")
-        base = "generic"
-    elif model is None and machine is not None:
-        notes.append(f"{label}: printer model not recognised; using 'generic' as the base")
+        family = family or _normalize_printer_model(None, cand, None)
+    base = model or "generic"
+    if model is None and machine is not None:
+        if family:
+            notes.append(
+                f"{label}: printer '{next(c for c in ident if c)}' is not an exact match for a built-in profile "
+                f"(it resembles '{family}' but its hardware may differ); using 'generic' as the base"
+            )
+        else:
+            notes.append(f"{label}: printer model not recognised; using 'generic' as the base")
     if machine is not None:
         printer["base"] = base
 
@@ -392,50 +590,71 @@ def _normalize(presets: list[_Preset], fmt: str, label: str) -> ImportedProfile:
                 break
     if nozzle is not None and nozzle > 0:
         printer["nozzle_mm"] = nozzle
+    else:
+        nozzle = None
 
+    origin = (0.0, 0.0)
     area_key, area = _pick(flat, "printable_area", "bed_shape")
     if area_key is not None:
         pts = _points(area, area_key, label)
         if len(pts) < 3:
             raise ValueError(f"{label}: {area_key} needs at least 3 points")
         x0, y0, x1, y1 = _bbox(pts)
+        origin = (x0, y0)
         height = _float(_pick(flat, "printable_height", "max_print_height")[1], "printable_height", label)
         if height is None or height <= 0:
             height = PRINTER_PROFILES[base].bed_mm[2]
             notes.append(f"{label}: no print height in file; using {height:g} mm from '{base}'")
         printer["bed_mm"] = [round(x1 - x0, 3), round(y1 - y0, 3), round(height, 3)]
-        excl = flat.get("bed_exclude_area")
-        if excl and _first(excl) is not None:
-            ex_pts = _points(excl, "bed_exclude_area", label)
-            if len(ex_pts) >= 3:
-                ex0, ey0, ex1, ey1 = _bbox(ex_pts)
-                printer["exclusion_zones_mm"] = [[ex0 - x0, ey0 - y0, ex1 - x0, ey1 - y0]]
+    elif machine is not None and model is None:
+        bed = "x".join(f"{v:g}" for v in PRINTER_PROFILES[base].bed_mm)
+        notes.append(
+            f"{label}: bed size unknown (not stored in this file); using the generic {bed} mm bed. "
+            "Pass --bed WxDxH, or import a project .3mf, which stores it"
+        )
+    excl = flat.get("bed_exclude_area")
+    if excl and _first(excl) is not None:
+        if area_key is None:
+            notes.append(f"{label}: bed_exclude_area read relative to (0, 0) because the file has no printable_area")
+        boxes = _exclusion_boxes(_points(excl, "bed_exclude_area", label), label, notes)
+        if boxes is not None:
+            ox, oy = origin
+            printer["exclusion_zones_mm"] = [[round(v, 3) for v in (bx0 - ox, by0 - oy, bx1 - ox, by1 - oy)] for bx0, by0, bx1, by1 in boxes]
 
+    layer = _float(flat.get("layer_height"), "layer_height", label)
+    if layer is not None and layer < 0:
+        raise ValueError(f"{label}: layer_height = {layer:g} must not be negative")
+    if layer is not None and layer > 0:
+        process["layer_height_mm"] = layer
+    else:
+        layer = None
+
+    # Slicer min/max_layer_height only bound variable (adaptive) layer heights and support layers; the fixed
+    # layer height may lie outside them, so they are not a hard range.
     lo = _float(flat.get("min_layer_height"), "min_layer_height", label)
     hi = _float(flat.get("max_layer_height"), "max_layer_height", label)
-    if (lo or 0) > 0 or (hi or 0) > 0:
-        if nozzle is None and not ((lo or 0) > 0 and (hi or 0) > 0):
-            notes.append(f"{label}: layer height range needs the nozzle size; ignored")
-        else:
-            n = nozzle or 0.0
-            printer["layer_height_range_mm"] = [
-                lo if lo and lo > 0 else round(0.15 * n, 3),
-                hi if hi and hi > 0 else round(0.8 * n, 3),
-            ]
+    for key, v in (("min_layer_height", lo), ("max_layer_height", hi)):
+        if v is not None and v < 0:
+            raise ValueError(f"{label}: {key} = {v:g} must not be negative")
+    if (lo or 0) > 0 or hi is not None:
+        hi_txt = f"{hi:g} mm" if hi else "automatic (75% of the nozzle)"
+        notes.append(
+            f"{label}: slicer variable-layer limits (min {lo or 0:g} mm, max {hi_txt}) are adaptive-layer limits, "
+            "not a hard layer range; printlint keeps its nozzle-derived range"
+        )
+    if layer is not None:
+        eff_nozzle = nozzle if nozzle is not None else PRINTER_PROFILES[base].nozzle_mm
+        dlo, dhi = derived_layer_height_range_mm(eff_nozzle)
+        if not dlo <= layer <= dhi and layer <= eff_nozzle:
+            process["layer_height_range_mm"] = [min(dlo, layer), max(dhi, layer)]
+            notes.append(
+                f"{label}: the slicer's {layer:g} mm layer height is outside printlint's default {dlo:g}..{dhi:g} mm range "
+                f"for a {eff_nozzle:g} mm nozzle; the range is widened to include it"
+            )
 
-    lw_key, lw_raw = _pick(flat, "inner_wall_line_width", "perimeter_extrusion_width", "line_width", "extrusion_width")
-    if lw_key is not None:
-        s = _first_item(lw_raw) or ""
-        lw = _float(lw_raw, lw_key, label)
-        if lw is not None and lw > 0:
-            if s.endswith("%"):
-                if nozzle is None:
-                    notes.append(f"{label}: {lw_key} = {s} is relative to the nozzle, which is unknown; ignored")
-                    lw = None
-                else:
-                    lw = round(nozzle * lw / 100.0, 4)
-            if lw is not None:
-                printer["line_width_mm"] = lw
+    lw = _line_width(flat, nozzle, layer, label, notes)
+    if lw is not None:
+        printer["line_width_mm"] = lw
 
     thr_key, thr_raw = _pick(flat, "support_threshold_angle", "support_material_threshold")
     if thr_key is not None:
@@ -444,9 +663,6 @@ def _normalize(presets: list[_Preset], fmt: str, label: str) -> ImportedProfile:
             # Slicers measure this from the horizontal; printlint measures overhangs from vertical.
             printer["max_overhang_deg"] = round(90.0 - thr, 3)
 
-    layer = _float(flat.get("layer_height"), "layer_height", label)
-    if layer is not None and layer > 0:
-        process["layer_height_mm"] = layer
     loops_key, loops_raw = _pick(flat, "wall_loops", "perimeters")
     if loops_key is not None:
         loops = _float(loops_raw, loops_key, label)
@@ -477,6 +693,10 @@ def _normalize(presets: list[_Preset], fmt: str, label: str) -> ImportedProfile:
             density = _float(flat.get("filament_density"), "filament_density", label)
             if density is not None and density > 0:
                 material["density_g_cm3"] = density
+    elif "filament" in by_kind:
+        notes.append(
+            f"{label}: filament preset '{by_kind['filament'].label}' does not store its filament type; using the default material"
+        )
 
     data: dict[str, Any] = {}
     if printer:
@@ -489,7 +709,7 @@ def _normalize(presets: list[_Preset], fmt: str, label: str) -> ImportedProfile:
         raise ValueError(f"{label}: no settings printlint uses were found in this {fmt} file")
     src = machine.label if machine is not None else label
     notes.insert(0, f"imported {fmt} settings from {label} (printer preset '{src}' -> base '{printer.get('base', '-')}')")
-    return ImportedProfile(data=data, notes=tuple(notes), source_format=fmt)
+    return ImportedProfile(data=data, notes=tuple(dict.fromkeys(notes)), source_format=fmt)
 
 
 def import_slicer_profile(path: str | Path) -> ImportedProfile:
@@ -497,5 +717,6 @@ def import_slicer_profile(path: str | Path) -> ImportedProfile:
     p = Path(path)
     if not p.exists():
         raise ValueError(f"{p}: profile not found")
-    presets, fmt = _read_dir(p) if p.is_dir() else _read_file(p)
-    return _normalize(presets, fmt, p.name)
+    notes: list[str] = []
+    presets, fmt = _read_dir(p, notes) if p.is_dir() else _read_file(p, notes)
+    return _normalize(presets, fmt, p.name, notes)

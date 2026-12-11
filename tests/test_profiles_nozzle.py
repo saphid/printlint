@@ -129,14 +129,19 @@ def test_thin_wall_passes_on_0_2_nozzle_but_not_0_4(tmp_path):
     assert check(stl, printer="p1s", variant="0.2").by_check["P006"] is True
 
 
-def test_wall_below_min_feature_fails_even_with_low_min_wall(tmp_path):
+def test_explicit_min_wall_is_kept_unless_min_feature_is_configured(tmp_path):
     stl = _sheet(tmp_path, 0.5)
-    # A 0.3 mm min wall cannot lower the limit below what a 0.6 mm nozzle prints at all.
+    # An explicit min wall is the P006 limit; the derived min feature (the nozzle) never raises it.
     rep = check(stl, printer="p1s", variant="0.6", min_wall_mm=0.3)
+    assert rep.by_check["P006"] is True
+    assert rep.metrics["profile"]["min_wall_mm"] == 0.3 and rep.metrics["profile"]["effective_min_wall_mm"] == 0.3
+    # A configured min feature is a floor under the wall limit.
+    rep = check(stl, printer="p1s", variant="0.6", min_wall_mm=0.3, min_feature_mm=0.6)
     assert rep.by_check["P006"] is False
     bad = [f for f in _p006(rep) if not f.ok][0]
     assert bad.hint["required_mm"] == 0.6 and bad.hint["min_feature_mm"] == 0.6
     assert "min feature" in bad.message
+    assert rep.metrics["profile"]["effective_min_wall_mm"] == 0.6
     # Lowering min feature explicitly (e.g. an Arachne setup) is honoured.
     assert check(stl, printer="p1s", variant="0.6", min_wall_mm=0.3, min_feature_mm=0.3).by_check["P006"] is True
 
@@ -298,12 +303,13 @@ def test_import_prusa_flat_config():
         "base": "mk4",
         "nozzle_mm": 0.6,
         "bed_mm": [250.0, 210.0, 220.0],
-        "layer_height_range_mm": [0.1, 0.45],
         "line_width_mm": 0.68,
         "max_overhang_deg": 40.0,
     }
     assert imp.data["material"] == {"base": "petg", "density_g_cm3": 1.27}
     assert imp.data["process"] == {"layer_height_mm": 0.3, "wall_loops": 3, "infill": 0.2}
+    # min/max_layer_height are adaptive-layer limits: noted, not imported as a hard layer range.
+    assert any("adaptive-layer limits" in n for n in imp.notes)
     p = resolve_profile(None, None, profile_file=SP / "prusa_mk4_0.6_config.ini")
     assert (p.printer.name, p.nozzle_mm, p.min_wall_mm, p.max_overhang_deg, p.wall_loops) == ("mk4", 0.6, 1.8, 40.0, 3)
 
@@ -336,7 +342,7 @@ def test_import_bambu_project_3mf_and_extracted_config(tmp_path):
         zf.writestr("Metadata/project_settings.config", json.dumps(settings))
     p = resolve_profile(None, None, profile_file=proj)
     assert p.printer.name == "p1s" and p.exclusion_zones_mm == ((0.0, 0.0, 18.0, 28.0),)
-    assert (p.nozzle_mm, p.line_width_mm, p.wall_loops, p.layer_height_range_mm) == (0.4, 0.45, 2, (0.08, 0.28))
+    assert (p.nozzle_mm, p.line_width_mm, p.wall_loops, p.layer_height_range_mm) == (0.4, 0.45, 2, (0.06, 0.32))
     q = resolve_profile(None, None, profile_file=SP / "bambu_p2s_project_settings.config")
     assert q.printer.name == "p2s" and q.material.name == "pla" and q.density == 1.26
     assert q.max_overhang_deg == 50.0  # Bambu's 30 deg support threshold (60 from vertical) does not loosen PLA

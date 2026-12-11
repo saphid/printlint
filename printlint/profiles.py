@@ -7,13 +7,19 @@ Nozzle-dependent thresholds (line width, layer-height range, minimum wall, minim
 feature) are derived from the effective nozzle unless set explicitly. Precedence, highest
 first:
 
-1. explicit arguments (CLI flags, MCP arguments, API keyword arguments, brief keys);
-2. the profile file's ``[process]`` section;
-3. the selected nozzle/toolhead variant (``--variant``), then the printer (built-in or the
+1. explicit arguments (CLI flags, MCP arguments, API keyword arguments);
+2. brief keys (``brief_values``);
+3. the profile file's ``[process]`` section;
+4. the selected nozzle/toolhead variant's hardware values, then the printer (built-in or the
    profile file's ``[printer]`` section). Values tied to a nozzle (line width, layer range,
    min wall, min feature) only apply while the effective nozzle matches that variant's or
    printer's nozzle; an explicit ``--nozzle`` that differs re-derives them;
-4. values derived from the nozzle (see ``derived_*`` below) or the material.
+5. values derived from the nozzle (see ``derived_*`` below) or the material.
+
+The nozzle itself comes from the highest tier that sets a nozzle or a variant. Within one tier
+a nozzle beats a variant; a variant beats a nozzle from a lower tier, and then its own layer
+height also beats lower-tier layer heights (so a 0.6 mm variant never runs with a 0.4 mm
+profile's nozzle or layer).
 """
 
 from __future__ import annotations
@@ -332,9 +338,20 @@ class PrintProfile:
         return self.min_feature_mm
 
     @property
+    def min_feature_configured(self) -> bool:
+        """True when the minimum feature was set (explicitly, in ``[process]``, or by the printer/variant), not derived."""
+        return self.min_feature_mm_override is not None or self._hw(self.printer.min_feature_mm) is not None
+
+    @property
     def effective_min_wall_mm(self) -> float:
-        """The P006 thin-wall limit: ``min_wall_mm``, but never below what the nozzle can print at all."""
-        return max(self.min_wall_mm, self.min_feature_mm)
+        """The P006 thin-wall limit.
+
+        ``min_wall_mm``, raised to ``min_feature_mm`` only when the minimum feature was configured. A derived
+        minimum feature never raises a minimum wall you set (the derived wall is always above it anyway).
+        """
+        if self.min_feature_configured:
+            return max(self.min_wall_mm, self.min_feature_mm)
+        return self.min_wall_mm
 
     @property
     def layer_height_range_mm(self) -> tuple[float, float]:
@@ -431,6 +448,7 @@ class PrintProfile:
             "infill": self.effective_infill,
             "density_g_cm3": self.density,
             "min_wall_mm": self.min_wall_mm,
+            "effective_min_wall_mm": self.effective_min_wall_mm,
             "max_overhang_deg": self.max_overhang_deg,
             "max_bridge_mm": self.max_bridge_mm,
             "min_clearance_mm": self.min_clearance_mm,
@@ -575,6 +593,10 @@ _PROCESS_KEYS = frozenset(
     }
 )  # fmt: skip
 _SECTIONS = {"printer": _PRINTER_KEYS, "material": _MATERIAL_KEYS, "process": _PROCESS_KEYS}
+# Brief keys that rank between explicit arguments and the profile file (see ``resolve_profile(brief_values=...)``).
+_BRIEF_TIER_KEYS = frozenset(
+    {"nozzle_mm", "variant", "layer_height_mm", "line_width_mm", "min_wall_mm", "min_feature_mm", "max_overhang_deg", "bed_mm"}
+)
 
 
 def read_profile_text(path: str | Path, max_bytes: int = MAX_PROFILE_BYTES) -> str:
@@ -749,12 +771,29 @@ def resolve_profile(
     line_width_mm: float | None = None,
     min_feature_mm: float | None = None,
     variant: str | None = None,
+    brief_values: Mapping[str, Any] | None = None,
 ) -> PrintProfile:
     """Resolve printer + material + process settings into one validated :class:`PrintProfile`.
 
-    See the module docstring for precedence. Raises ``ValueError`` on unknown names, malformed
-    files, non-finite or out-of-range values, and an explicit layer height outside the nozzle's range.
+    See the module docstring for precedence. ``brief_values`` holds a brief's keys (``nozzle_mm``,
+    ``variant``, ``layer_height_mm``, ``line_width_mm``, ``min_wall_mm``, ``min_feature_mm``,
+    ``max_overhang_deg``, ``bed_mm``): they rank below the keyword arguments and above the profile file.
+    Raises ``ValueError`` on unknown names, malformed files, non-finite or out-of-range values, and an
+    explicit layer height outside the nozzle's range.
     """
+    bv = {k: v for k, v in (brief_values or {}).items() if v is not None}
+    unknown_brief = set(bv) - _BRIEF_TIER_KEYS
+    if unknown_brief:
+        raise TypeError(f"resolve_profile: unsupported brief_values keys {sorted(unknown_brief)}")
+
+    def kw_or_brief(kwarg: Any, key: str) -> Any:
+        return kwarg if kwarg is not None else bv.get(key)
+
+    line_width_mm = kw_or_brief(line_width_mm, "line_width_mm")
+    min_wall_mm = kw_or_brief(min_wall_mm, "min_wall_mm")
+    min_feature_mm = kw_or_brief(min_feature_mm, "min_feature_mm")
+    max_overhang_deg = kw_or_brief(max_overhang_deg, "max_overhang_deg")
+    bed_mm = kw_or_brief(bed_mm, "bed_mm")
     notes: list[str] = []
     raw_file: dict[str, Any] = {}
     where = ""
@@ -786,21 +825,49 @@ def resolve_profile(
         notes.append(f"{where}: [material] section ignored because material '{m_name}' was given explicitly")
 
     pw = f"{where}: [process]"
-    var_raw = variant if variant is not None else proc.get("variant")
-    var_name: str | None = None
-    layer_is_builtin_default = printer is not None or "layer_height_mm" not in p_sec
-    if var_raw is not None:
-        var_name = p_prof.variant(_str(var_raw, "variant", 40)).name
-        p_prof = p_prof.with_variant(var_name)
-        layer_is_builtin_default = False
 
-    if nozzle_mm is not None:
-        eff_nozzle = _nozzle(nozzle_mm, "nozzle_mm")
-    elif "nozzle_mm" in proc:
-        eff_nozzle = _nozzle(proc["nozzle_mm"], f"{pw} nozzle_mm")
+    # Nozzle, variant and layer height each come from the highest tier that sets them:
+    # 0 = explicit argument, 1 = brief, 2 = the file's [process] section.
+    def tiered(kwarg: Any, key: str) -> tuple[Any, int | None, str]:
+        if kwarg is not None:
+            return kwarg, 0, key
+        if key in bv:
+            return bv[key], 1, f"brief {key}"
+        if key in proc:
+            return proc[key], 2, f"{pw} {key}"
+        return None, None, key
+
+    var_raw, var_tier, var_what = tiered(variant, "variant")
+    noz_raw, noz_tier, noz_what = tiered(nozzle_mm, "nozzle_mm")
+    layer_raw, layer_tier, layer_src = tiered(layer_height_mm, "layer_height_mm")
+    tier_name = {0: "explicit", 1: "brief", 2: "profile [process]"}
+    base_layer = p_prof.layer_height_mm
+    layer_is_builtin_default = printer is not None or "layer_height_mm" not in p_sec
+    var_name: str | None = None
+    if var_raw is not None:
+        var_name = p_prof.variant(_str(var_raw, var_what, 40)).name
+        p_prof = p_prof.with_variant(var_name)
+
+    parsed_nozzle = _nozzle(noz_raw, noz_what) if noz_raw is not None else None
+    # A nozzle wins over a variant set at the same or a lower tier; a variant wins over a lower-tier nozzle.
+    if parsed_nozzle is not None and (var_tier is None or (noz_tier is not None and noz_tier <= var_tier)):
+        eff_nozzle = parsed_nozzle
     else:
         eff_nozzle = p_prof.nozzle_mm
+        if parsed_nozzle is not None and abs(parsed_nozzle - eff_nozzle) > _TIE_TOL_MM:
+            notes.append(
+                f"{noz_what} {parsed_nozzle:g} mm ignored: the {tier_name[var_tier or 0]} variant '{var_name}' "
+                f"sets the nozzle to {eff_nozzle:g} mm"
+            )
     tied = abs(eff_nozzle - p_prof.nozzle_mm) <= _TIE_TOL_MM
+    # A variant chosen above the profile file replaces the file's layer height and layer range with its own.
+    variant_layer_applies = var_name is not None and tied
+    variant_outranks_file = variant_layer_applies and var_tier is not None and var_tier < 2
+    if variant_outranks_file and "layer_height_range_mm" in proc:
+        notes.append(
+            f"{pw} layer_height_range_mm ignored: the {tier_name[var_tier or 0]} variant '{var_name}' sets the nozzle"
+        )
+        proc = {k: v for k, v in proc.items() if k != "layer_height_range_mm"}
     if not tied and any(
         v is not None for v in (p_prof.line_width_mm, p_prof.layer_height_range_mm, p_prof.min_wall_mm, p_prof.min_feature_mm)
     ):
@@ -848,21 +915,30 @@ def resolve_profile(
     if hi > eff_nozzle + 1e-9:
         raise ValueError(f"layer height range {lo:g}..{hi:g} mm exceeds the {eff_nozzle:g} mm nozzle diameter")
 
-    if layer_height_mm is not None:
-        eff_layer, layer_what = _num(layer_height_mm, "layer_height_mm", 0.0, NOZZLE_MM_RANGE[1]), "layer height"
-    elif "layer_height_mm" in proc:
-        eff_layer, layer_what = _num(proc["layer_height_mm"], f"{pw} layer_height_mm", 0.0, NOZZLE_MM_RANGE[1]), "profile layer height"
+    parsed_layer = _num(layer_raw, layer_src, 0.0, NOZZLE_MM_RANGE[1]) if layer_raw is not None else None
+    layer_wins = parsed_layer is not None and (
+        not variant_layer_applies or (layer_tier is not None and var_tier is not None and layer_tier <= var_tier)
+    )
+    if parsed_layer is not None and layer_wins:
+        eff_layer = parsed_layer
+        layer_what = {0: "layer height", 1: "brief layer height", 2: "profile layer height"}[layer_tier or 0]
+    elif variant_layer_applies:
+        eff_layer = p_prof.layer_height_mm
+        layer_what = f"variant '{var_name}' layer height"
+        if parsed_layer is not None:
+            notes.append(
+                f"{layer_src} {parsed_layer:g} mm ignored: the {tier_name[var_tier or 0]} variant '{var_name}' "
+                f"sets the nozzle and its {eff_layer:g} mm layer height"
+            )
     elif layer_is_builtin_default:
         # The built-in 0.2 mm default follows the nozzle into its printable range (e.g. 0.16 mm on a 0.2 mm nozzle).
-        eff_layer = min(max(p_prof.layer_height_mm, lo), hi)
-        if eff_layer != p_prof.layer_height_mm:
-            notes.append(
-                f"default layer height {p_prof.layer_height_mm:g} mm clamped to {eff_layer:g} mm for the {eff_nozzle:g} mm nozzle"
-            )
+        eff_layer = min(max(base_layer, lo), hi)
+        if eff_layer != base_layer:
+            notes.append(f"default layer height {base_layer:g} mm clamped to {eff_layer:g} mm for the {eff_nozzle:g} mm nozzle")
         layer_what = ""
     else:
-        eff_layer = p_prof.layer_height_mm
-        layer_what = f"variant '{var_name}' layer height" if var_name else "printer layer height"
+        eff_layer = base_layer
+        layer_what = "printer layer height"
     if layer_what and not lo - 1e-9 <= eff_layer <= hi + 1e-9:
         raise ValueError(
             f"{layer_what} {eff_layer:g} mm is outside the {lo:g}..{hi:g} mm range for a {eff_nozzle:g} mm nozzle "

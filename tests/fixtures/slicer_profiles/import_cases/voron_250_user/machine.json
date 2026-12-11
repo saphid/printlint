@@ -1,0 +1,1 @@
+{"from": "User", "inherits": "Voron 2.4 250 0.4 nozzle", "name": "My Voron 250", "printer_settings_id": "My Voron 250", "nozzle_diameter": ["0.4"], "retraction_length": ["0.5"], "version": "2.2.0.4"}

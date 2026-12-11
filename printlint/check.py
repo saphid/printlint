@@ -91,33 +91,41 @@ def _resolve_effective_profile(
     """Resolve the active PrintProfile, merging brief defaults, profile TOML, and explicit CLI overrides.
 
     Explicit arguments win over the brief's keys, which win over the profile file (see ``printlint.profiles``).
+    The brief's keys are passed as their own tier so that, for example, an explicit variant beats a brief nozzle.
     """
     base_printer = printer if printer is not None else (brief.printer if brief is not None else (None if profile_file else "p1s"))
     base_material = material if material is not None else (brief.material if brief is not None else (None if profile_file else "pla"))
-    eff_nozzle = nozzle_mm if nozzle_mm is not None else (brief.nozzle_mm if brief is not None else None)
-    eff_layer = layer_height_mm if layer_height_mm is not None else (brief.layer_height_mm if brief is not None else None)
-    eff_bed = bed_mm if bed_mm is not None else (brief.bed_mm_override if brief is not None else None)
-
-    def pick(explicit: Any, brief_value: Any) -> Any:
-        return explicit if explicit is not None else brief_value
+    brief_values: dict[str, Any] = {}
+    if brief is not None:
+        brief_values = {
+            "nozzle_mm": brief.nozzle_mm,
+            "variant": brief.variant,
+            "layer_height_mm": brief.layer_height_mm,
+            "line_width_mm": brief.line_width_mm,
+            "min_wall_mm": brief.min_wall_mm,
+            "min_feature_mm": brief.min_feature_mm,
+            "max_overhang_deg": brief.max_overhang_deg,
+            "bed_mm": brief.bed_mm_override,
+        }
 
     return resolve_profile(
         printer=base_printer,
         material=base_material,
-        nozzle_mm=eff_nozzle,
-        layer_height_mm=eff_layer,
+        nozzle_mm=nozzle_mm,
+        layer_height_mm=layer_height_mm,
         wall_loops=(brief.wall_loops if brief is not None else 4),
         infill=(brief.infill if brief is not None else None),
-        bed_mm=eff_bed,
+        bed_mm=bed_mm,
         bed_margin_mm=(brief.bed_margin_mm if brief is not None else None),
-        max_overhang_deg=pick(max_overhang_deg, brief.max_overhang_deg if brief is not None else None),
+        max_overhang_deg=max_overhang_deg,
         max_bridge_mm=(brief.max_bridge_mm if brief is not None else None),
-        min_wall_mm=pick(min_wall_mm, brief.min_wall_mm if brief is not None else None),
+        min_wall_mm=min_wall_mm,
         min_clearance_mm=(brief.min_clearance_mm if brief is not None else None),
         profile_file=profile_file,
-        variant=pick(variant, brief.variant if brief is not None else None),
-        line_width_mm=pick(line_width_mm, brief.line_width_mm if brief is not None else None),
-        min_feature_mm=pick(min_feature_mm, brief.min_feature_mm if brief is not None else None),
+        variant=variant,
+        line_width_mm=line_width_mm,
+        min_feature_mm=min_feature_mm,
+        brief_values=brief_values,
     )
 
 

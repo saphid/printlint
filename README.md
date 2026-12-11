@@ -153,7 +153,7 @@ There is also an Agent Skill, a short instruction file that tells an assistant w
 
 **Which printers are built in?** Bambu Lab P2S (`p2s`), P1S (`p1s`), X1C (`x1c`), A1 (`a1`) and A1 mini (`a1mini`), Prusa MK4 (`mk4`), Creality Ender-3 (`ender3`), Voron 2.4 350 (`voron24_350`), and a `generic` 220 mm printer. If you do not give `--printer`, printlint uses `p1s`. For any other printer, give your bed size with `--bed 220x220x250`, write a [custom profile](#custom-printer--material-profiles), or pass your slicer's exported settings with `--profile` (PrusaSlicer `.ini`, OrcaSlicer/Bambu Studio `.json` presets, or a saved project `.3mf`).
 
-**Which nozzles?** Every built-in printer has named nozzle variants (`printlint profiles` lists them, for example `--variant 0.6`). The thin-wall limit is three nozzle widths (1.2 mm on a 0.4 mm nozzle, 1.8 mm on a 0.6 mm), the smallest printable feature is one nozzle width, and the layer height must be between 15% and 80% of the nozzle. Override any of them with `--min-wall`, `--min-feature` or `--line-width`. `printlint profiles --printer p1s --variant 0.6` shows the values in use and where each one came from.
+**Which nozzles?** Every built-in printer has named nozzle variants (`printlint profiles` lists them, for example `--variant 0.6`). The thin-wall limit is three nozzle widths (1.2 mm on a 0.4 mm nozzle, 1.8 mm on a 0.6 mm), the smallest printable feature is one nozzle width, and the layer height must be between 15% and 80% of the nozzle. Override any of them with `--min-wall`, `--min-feature` or `--line-width`. A `--min-wall` you set is used as given. Only a `--min-feature` you set (or one from a profile or variant) puts a floor under it. `printlint profiles --printer p1s --variant 0.6` shows the values in use and where each one came from.
 
 **Which materials?** `pla` (the default), `pla_silk`, `petg`, `asa`, `abs` and `tpu`, chosen with `--material`. Each has its own limits for overhang angle, bridge length and the gap moving parts need.
 
@@ -246,7 +246,7 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `P003` | T1/T3 | universal | Seated flat on `Z = 0` with adequate bed contact; warns when slender footprint needs a brim and flags tilted nearby base faces |
 | `P004` | T1 | universal | Connected body count equals declared `bodies` (default 1; `>1` for print-in-place) with zero floating bodies; multi-object `.3mf` scenes preserve per-object structure |
 | `P005` | T2 | profile | Unsupported overhangs & cantilevers past profile angle (true two-sided bridges `<= max_bridge_mm` exempt; warning with `--supports` or `--advisory`) |
-| `P006` | T2 | profile | Corner-filtered opposing-wall thickness meets `min_wall_mm` (3 x nozzle by default), never below the nozzle's `min_feature_mm`, reporting exact `[x, y, z]` of thinnest region (warning with `--advisory`) |
+| `P006` | T2 | profile | Corner-filtered opposing-wall thickness meets `effective_min_wall_mm`: `min_wall_mm` (3 x nozzle by default), raised to `min_feature_mm` only when you set the minimum feature, reporting exact `[x, y, z]` of thinnest region (warning with `--advisory`) |
 | `P007` | T1 | universal | Zero mid-air local Z-minima (layer-by-layer slice connectivity proof; warning with `--supports` or `--advisory`) |
 | `P008` | T3 | universal | Advisory for narrow Z-loaded necks (`< 15 mm²`) and slender cantilevered clips/fingers prone to flexing or layer delamination |
 | `P009` | T1 | universal | Separate bodies (print-in-place shells, multi-object 3MF/STEP solids) keep at least the material's `min_clearance_mm`, so hinges and gears do not fuse (no brief needed) |
@@ -298,7 +298,7 @@ layer_height_mm = 0.16
 wall_loops = 4
 ```
 
-Values not set are derived from the nozzle: line width 1.05 x nozzle, minimum wall 3 x nozzle (never under two line widths), minimum feature 1 x nozzle, layer range 15%..80% of the nozzle. Explicit flags win over the brief, the brief wins over the file's `[process]` section, and that wins over the variant and printer. A nozzle given with `--nozzle` that differs from the variant's re-derives the variant's line width, layer range and wall limits. `--profile` also reads PrusaSlicer `.ini`, OrcaSlicer/Bambu Studio preset `.json` files (or a folder of them) and project `.3mf` files. See [docs/profiles.md](docs/profiles.md) for the threshold audit, the full precedence and which slicer exports work.
+Values not set are derived from the nozzle: line width 1.05 x nozzle, minimum wall 3 x nozzle (never under two line widths), minimum feature 1 x nozzle, layer range 15%..80% of the nozzle. Explicit flags win over the brief, the brief wins over the file's `[process]` section, and that wins over the variant and printer. The nozzle comes from the highest of these that sets a nozzle or a variant. So `--variant 0.6` beats a brief's or profile's `nozzle_mm`, but `--nozzle` beats every variant. A nozzle given with `--nozzle` that differs from the variant's re-derives the variant's line width, layer range and wall limits. `--profile` also reads PrusaSlicer `.ini`, OrcaSlicer/Bambu Studio preset `.json` files (or a folder of them) and project `.3mf` files. See [docs/profiles.md](docs/profiles.md) for the threshold audit, the full precedence and which slicer exports work.
 
 #### Multi-Object `.3mf` & Advisory Mode
 

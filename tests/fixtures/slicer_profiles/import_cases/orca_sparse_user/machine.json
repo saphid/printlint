@@ -1,0 +1,11 @@
+{
+    "from": "User",
+    "inherits": "Bambu Lab P1S 0.6 nozzle",
+    "is_custom_defined": "0",
+    "name": "My P1S 0.6 CHT",
+    "printer_settings_id": "My P1S 0.6 CHT",
+    "nozzle_diameter": ["0.6"],
+    "max_layer_height": ["0.42"],
+    "min_layer_height": ["0.12"],
+    "version": "2.2.0.4"
+}

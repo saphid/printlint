@@ -1,0 +1,36 @@
+{
+    "type": "machine",
+    "name": "Anycubic Kobra 3 0.4 nozzle",
+    "inherits": "fdm_machine_common",
+    "from": "system",
+    "printer_model": "Anycubic Kobra 3",
+    "printer_settings_id": "Anycubic Kobra 3 0.4 nozzle",
+    "nozzle_diameter": [
+        "0.4"
+    ],
+    "printable_area": [
+        "0x0",
+        "255x0",
+        "255x255",
+        "0x255"
+    ],
+    "printable_height": "260",
+    "bed_exclude_area": [
+        "0x0",
+        "255x0",
+        "255x255",
+        "0x255",
+        "0x0",
+        "2x2",
+        "2x253",
+        "253x253",
+        "253x2",
+        "2x2"
+    ],
+    "min_layer_height": [
+        "0.08"
+    ],
+    "max_layer_height": [
+        "0.28"
+    ]
+}
