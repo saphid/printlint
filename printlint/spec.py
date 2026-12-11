@@ -16,6 +16,12 @@ from .profiles import (
     PRINTER_PROFILES,
     PRINTERS,
     PrintProfile,
+    _bed_dimensions,
+    _DefaultLoops,
+    _DefaultName,
+    _DefaultScale,
+    _number,
+    _wall_loops,
     resolve_profile,
 )
 
@@ -102,8 +108,8 @@ class Brief:
     title: str
     request: str
     archetype: str
-    printer: str = "p1s"
-    material: str = "petg"
+    printer: str = _DefaultName("p1s")
+    material: str = _DefaultName("petg")
     held_mass_kg: float | None = None
     max_pieces: int | None = 2
     max_mass_g: float | None = None
@@ -115,7 +121,7 @@ class Brief:
     # Extended v0.2 options (all optional with backward-compatible defaults)
     nozzle_mm: float | None = None
     layer_height_mm: float | None = None
-    wall_loops: int = 4
+    wall_loops: int = _DefaultLoops(4)
     infill: float | None = None
     bed_mm_override: tuple[float, float, float] | None = None
     bed_margin_mm: float | None = None
@@ -136,8 +142,8 @@ class Brief:
     def default(
         cls,
         *,
-        printer: str = "p1s",
-        material: str = "pla",
+        printer: str = _DefaultName("p1s"),
+        material: str = _DefaultName("pla"),
         nozzle_mm: float | None = None,
         layer_height_mm: float | None = None,
         bed_mm: tuple[float, float, float] | None = None,
@@ -168,8 +174,8 @@ class Brief:
             title="Ad-hoc printability check",
             request="",
             archetype="structural",
-            printer=prof.printer.name,
-            material=prof.material.name,
+            printer=printer if isinstance(printer, _DefaultName) else prof.printer.name,
+            material=material if isinstance(material, _DefaultName) else prof.material.name,
             held_mass_kg=None,
             max_pieces=None,
             max_mass_g=None,
@@ -177,8 +183,8 @@ class Brief:
             max_overhang_mm2=max_overhang_mm2,
             min_wall_mm=prof.min_wall_mm,
             free_standing=False,
-            nozzle_mm=prof.nozzle_mm,
-            layer_height_mm=prof.layer_height_mm,
+            nozzle_mm=_DefaultScale(prof.nozzle_mm) if nozzle_mm is None else prof.nozzle_mm,
+            layer_height_mm=_DefaultScale(prof.layer_height_mm) if layer_height_mm is None else prof.layer_height_mm,
             bed_mm_override=bed_mm,
             bed_margin_mm=bed_margin_mm,
             max_overhang_deg=max_overhang_deg,
@@ -230,10 +236,10 @@ def load_brief(path: str | Path) -> Brief:
     archetype = _need(raw, "archetype", str, w)
     if archetype not in ARCHETYPES:
         raise SpecError(f"{w}: archetype must be one of {ARCHETYPES}")
-    printer = str(raw.get("printer", "p1s")).lower()
+    printer = str(raw["printer"]).lower() if "printer" in raw else Brief.printer
     if printer not in PRINTER_PROFILES:
         raise SpecError(f"{w}: unknown printer '{printer}' (known: {sorted(PRINTER_PROFILES)})")
-    material = str(raw.get("material", "petg")).lower()
+    material = str(raw["material"]).lower() if "material" in raw else Brief.material
     if material not in MATERIAL_PROFILES:
         raise SpecError(f"{w}: unknown material '{material}' (known: {sorted(MATERIAL_PROFILES)})")
     budget = raw.get("budget", {})
@@ -245,7 +251,10 @@ def load_brief(path: str | Path) -> Brief:
         )
         for pr in raw.get("probes", [])
     )
-    bed_override = _parse_vec3(raw["bed_mm"], f"{w}: bed_mm") if "bed_mm" in raw else None
+    try:
+        bed_override = _bed_dimensions(raw["bed_mm"]) if "bed_mm" in raw else None
+    except ValueError as exc:
+        raise SpecError(f"{w}: {exc}") from exc
     use_rot = _parse_vec3(raw["use_rotate_deg"], f"{w}: use_rotate_deg") if "use_rotate_deg" in raw else None
     load_pt = _parse_vec3(raw["load_point_mm"], f"{w}: load_point_mm") if "load_point_mm" in raw else None
     rebuild_raw = raw.get("rebuild_cmd")
@@ -264,6 +273,9 @@ def load_brief(path: str | Path) -> Brief:
     if mode not in MODES:
         raise SpecError(f"{w}: mode must be one of {MODES}")
 
+    def optional_number(name: str) -> float | None:
+        return _number(name, raw[name]) if raw.get(name) is not None else None
+
     return Brief(
         title=_need(raw, "title", str, w),
         request=_need(raw, "request", str, w),
@@ -274,19 +286,19 @@ def load_brief(path: str | Path) -> Brief:
         max_pieces=int(budget.get("max_pieces", 2)) if budget.get("max_pieces", 2) is not None else None,
         max_mass_g=float(budget["max_mass_g"]) if budget.get("max_mass_g") is not None else None,
         max_fasteners=int(budget.get("max_fasteners", 8)) if budget.get("max_fasteners", 8) is not None else None,
-        max_overhang_mm2=float(raw.get("max_overhang_mm2", 100.0)),
-        min_wall_mm=float(raw.get("min_wall_mm", 1.2)),
+        max_overhang_mm2=_number("max_overhang_mm2", raw.get("max_overhang_mm2", 100.0)),
+        min_wall_mm=_number("min_wall_mm", raw.get("min_wall_mm", 1.2)),
         free_standing=bool(raw.get("free_standing", False)),
         probes=probes,
-        nozzle_mm=float(raw["nozzle_mm"]) if raw.get("nozzle_mm") is not None else None,
-        layer_height_mm=float(raw["layer_height_mm"]) if raw.get("layer_height_mm") is not None else None,
-        wall_loops=int(raw.get("wall_loops", 4)),
-        infill=float(raw["infill"]) if raw.get("infill") is not None else None,
+        nozzle_mm=optional_number("nozzle_mm"),
+        layer_height_mm=optional_number("layer_height_mm"),
+        wall_loops=_wall_loops(raw["wall_loops"]) if "wall_loops" in raw else Brief.wall_loops,
+        infill=optional_number("infill"),
         bed_mm_override=bed_override,
-        bed_margin_mm=float(raw["bed_margin_mm"]) if raw.get("bed_margin_mm") is not None else None,
-        max_overhang_deg=float(raw["max_overhang_deg"]) if raw.get("max_overhang_deg") is not None else None,
-        max_bridge_mm=float(raw["max_bridge_mm"]) if raw.get("max_bridge_mm") is not None else None,
-        min_clearance_mm=float(raw["min_clearance_mm"]) if raw.get("min_clearance_mm") is not None else None,
+        bed_margin_mm=optional_number("bed_margin_mm"),
+        max_overhang_deg=optional_number("max_overhang_deg"),
+        max_bridge_mm=optional_number("max_bridge_mm"),
+        min_clearance_mm=optional_number("min_clearance_mm"),
         min_com_margin_mm=float(raw.get("min_com_margin_mm", 3.0)),
         min_tip_angle_deg=float(raw.get("min_tip_angle_deg", 10.0)),
         use_rotate_deg=use_rot,
