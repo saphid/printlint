@@ -14,6 +14,8 @@ from scipy.spatial import ConvexHull, cKDTree
 from shapely.geometry import MultiPoint, MultiPolygon, Polygon
 from shapely.ops import unary_union
 
+from ._spatial import section_polygons
+
 
 def count_degenerate_faces(mesh: trimesh.Trimesh, area_tol: float = 1e-9) -> int:
     """Count triangles with non-finite or near-zero area (<= area_tol mm^2)."""
@@ -268,8 +270,8 @@ def slice_xy_polygon(mesh: trimesh.Trimesh, z: float) -> shapely.Geometry:
     try:
         # Project directly onto XY using world coordinates (avoid arbitrary section_to_planar basis flips!)
         polys: list[Polygon] = []
-        planar, to_3d = sec.to_2D()
-        for poly in planar.polygons_full:
+        planar, to_3d = sec.to_2D() if hasattr(sec, "to_2D") else sec.to_planar()
+        for poly in section_polygons(planar):
             ext2 = np.asarray(poly.exterior.coords, dtype=np.float64)
             ext3 = trimesh.transformations.transform_points(
                 np.c_[ext2, np.zeros(len(ext2))], to_3d
