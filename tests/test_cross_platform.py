@@ -84,6 +84,9 @@ def test_step_worker_without_memory_limit_never_imports_resource(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "resource", None)  # any import now raises ImportError
     _step_worker._apply_memory_limit(0)
+    # Even if a limit is passed on Windows, the worker skips it instead of crashing on the missing module.
+    monkeypatch.setattr(_step_worker.sys, "platform", "win32")
+    _step_worker._apply_memory_limit(128 * 1024 * 1024)
 
 
 def test_python_dash_m_printlint_runs_the_cli():

@@ -166,8 +166,11 @@ def run(step_path: str, out_path: str, linear_mm: float, angular_rad: float, max
 
 
 def _apply_memory_limit(max_memory_bytes: int) -> None:
-    """Cap address space (and disable core dumps) before numpy/OCP are imported."""
-    if max_memory_bytes <= 0:
+    """Cap address space (and disable core dumps) before numpy/OCP are imported.
+
+    POSIX only: Windows has no ``resource`` module, so the parent passes 0 there and only the time limit applies.
+    """
+    if max_memory_bytes <= 0 or sys.platform == "win32":
         return
     import resource
 
