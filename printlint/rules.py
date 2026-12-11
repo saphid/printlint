@@ -12,6 +12,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,9 @@ FIRST_LAYERS_MM = 1.0  # legacy constant retained for backwards compatibility
 BRIDGE_MM = 5.0
 OVERHANG_DEG = 46.0
 _ORIENT_FACE_CAP = 50_000  # orientation search re-runs overhang analysis per candidate; skip on dense meshes
+_MAX_CLEARANCE_BODIES = 64
+_MAX_CLEARANCE_PAIRS = 200
+_MAX_GAP_TOLERANCE_MM = 1e-4
 
 TIER_LABELS = {1: "T1:math", 2: "T2:slice", 3: "T3:empirical"}
 
@@ -88,6 +92,23 @@ class SceneGroup:
 
 
 @dataclass
+class _Body:
+    part: str
+    name: str
+    mesh: trimesh.Trimesh
+
+
+@dataclass
+class _BodyChecks:
+    counts: dict[str, int] = field(default_factory=dict)
+    floating: list[_Body] = field(default_factory=list)
+    near: list[tuple[float, _Body, _Body]] = field(default_factory=list)
+    min_gap: float | None = None
+    incomplete: str | None = None
+    unverified_support: bool = False
+
+
+@dataclass
 class Context:
     brief: Brief
     sub: Submission
@@ -98,6 +119,7 @@ class Context:
     _profile: PrintProfile | None = None
     scene_objects: dict[str, list[tuple[str, trimesh.Trimesh]]] = field(default_factory=dict)
     _scene_groups_cache: dict[str, list[SceneGroup]] = field(default_factory=dict, repr=False)
+    _body_checks_cache: dict[str, _BodyChecks] = field(default_factory=dict, repr=False)
 
     @property
     def profile(self) -> PrintProfile:
@@ -209,6 +231,104 @@ def eval_targets(ctx: Context, f: str) -> list[tuple[str, trimesh.Trimesh]]:
     if _is_multi_object_file(ctx, f):
         return [(g.label, g.composite) for g in _scene_groups(ctx, f)]
     return [(f, ctx.meshes[f])]
+
+
+def _gap_tolerance(first: trimesh.Trimesh, second: trimesh.Trimesh) -> float:
+    """Allow float32 manifold coordinate roundoff, never a printable gap."""
+    scale = max(float(np.abs(first.bounds).max()), float(np.abs(second.bounds).max()))
+    return min(_MAX_GAP_TOLERANCE_MM, max(1e-6, scale * float(np.finfo(np.float32).eps)))
+
+
+def _body_checks(ctx: Context, filename: str) -> _BodyChecks:
+    """Measure each candidate once. Only contact, not scene proximity, propagates bed support."""
+    if filename in ctx._body_checks_cache:
+        return ctx._body_checks_cache[filename]
+    result = _BodyChecks()
+    ctx._body_checks_cache[filename] = result
+    objects = ctx.scene_objects.get(filename) or [(filename, ctx.meshes[filename])]
+    bodies: list[_Body] = []
+    for name, mesh in objects:
+        shells = mesh.split(only_watertight=False)
+        part = f"{filename}::{name}" if len(objects) > 1 else filename
+        result.counts[part] = len(shells)
+        if len(bodies) + len(shells) > _MAX_CLEARANCE_BODIES:
+            result.incomplete = f"more than {_MAX_CLEARANCE_BODIES} bodies"
+        if result.incomplete:
+            result.unverified_support |= any(shell.bounds[0, 2] > BED_TOL_MM for shell in shells)
+            continue
+        label = name if len(objects) > 1 else filename
+        if len(shells) == 1:
+            bodies.append(_Body(part, label, mesh))
+        else:
+            for index, shell in enumerate(shells, 1):
+                shell_part = part if len(objects) > 1 else f"{filename}::body {index}"
+                bodies.append(_Body(shell_part, f"{label}#{index}", shell))
+    if result.incomplete:
+        result.unverified_support |= any(body.mesh.bounds[0, 2] > BED_TOL_MM for body in bodies)
+        return result
+    if len(bodies) < 2:
+        return result
+
+    limit = ctx.profile.min_clearance_mm
+    contacts: list[list[int]] = [[] for _ in bodies]
+    solids = [trimesh_to_manifold(body.mesh)[0] for body in bodies]
+    checked = 0
+    for left, right in combinations(range(len(bodies)), 2):
+        first, second = bodies[left], bodies[right]
+        if aabb_distance(first.mesh, second.mesh) >= max(limit, _MAX_GAP_TOLERANCE_MM):
+            continue
+        if checked >= _MAX_CLEARANCE_PAIRS:
+            result.incomplete = f"more than {_MAX_CLEARANCE_PAIRS} candidate pairs"
+            break
+        checked += 1
+        solid_left, solid_right = solids[left], solids[right]
+        gap = math.nan
+        try:
+            if solid_left is not None and solid_right is not None:
+                gap = float(solid_left.min_gap(solid_right, limit + 1.0))
+        except (AttributeError, RuntimeError, ValueError):
+            pass
+        tolerance = _gap_tolerance(first.mesh, second.mesh)
+        if not math.isfinite(gap):
+            result.incomplete = "could not measure an exact surface gap"
+        elif gap <= tolerance:
+            contacts[left].append(right)
+            contacts[right].append(left)
+        else:
+            result.min_gap = gap if result.min_gap is None else min(result.min_gap, gap)
+            if gap + tolerance < limit:
+                result.near.append((gap, first, second))
+
+    frontier = [index for index, body in enumerate(bodies) if abs(float(body.mesh.bounds[0, 2])) <= BED_TOL_MM]
+    grounded = set(frontier)
+    while frontier:
+        for neighbor in contacts[frontier.pop()]:
+            if neighbor not in grounded:
+                grounded.add(neighbor)
+                frontier.append(neighbor)
+    if grounded:
+        unresolved = [body for index, body in enumerate(bodies) if index not in grounded and body.mesh.bounds[0, 2] > BED_TOL_MM]
+        if result.incomplete:
+            result.unverified_support = bool(unresolved)
+        else:
+            result.floating = unresolved
+    return result
+
+
+def _unverified_support(rule_id: str, filename: str, checks: _BodyChecks) -> Finding:
+    return Finding(
+        rule_id, False, f"grounding check incomplete: {checks.incomplete}", filename,
+        plain=f"Could not verify that every raised piece connects to the bed ({checks.incomplete}).",
+        fix="Check the connections in CAD, or split the plate into smaller jobs and recheck.",
+    )
+
+
+def _seating_targets(ctx: Context, filename: str, floating: list[_Body]) -> Iterator[tuple[str, trimesh.Trimesh]]:
+    for body in floating:
+        yield body.part, body.mesh
+    for label, mesh in eval_targets(ctx, filename):
+        if not floating or mesh.bounds[0, 2] <= BED_TOL_MM:
+            yield label, mesh
 
 
 def _find_object_overlaps(
@@ -447,7 +567,11 @@ def _tilted_hint(tilted: Any) -> dict[str, Any]:
 def seated(ctx: Context) -> Iterator[Finding]:
     """Each mesh sits flat on Z = 0 with adequate bed contact (advises brim on slender/narrow bases)."""
     for f in ctx.meshes:
-        for label, m in eval_targets(ctx, f):
+        checks = _body_checks(ctx, f)
+        if checks.unverified_support:
+            yield _unverified_support("P003", f, checks)
+            continue
+        for label, m in _seating_targets(ctx, f, checks.floating):
             zmin = float(m.bounds[0][2])
             down = (m.face_normals[:, 2] < -0.99) & (m.triangles[:, :, 2].max(axis=1) < zmin + max(BED_TOL_MM, 0.15))
             contact = float(m.area_faces[down].sum())
@@ -461,6 +585,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
             p003_hint: dict[str, Any] | None = None
             plain: str | None = None
             fix: str | None = None
+            location = None
             if not ok:
                 # `contact` is measured at the part's own lowest point, so for a raised part it is the contact it
                 # would have once seated on the bed: report it so a good base is not mistaken for a poor one.
@@ -472,9 +597,11 @@ def seated(ctx: Context) -> Iterator[Finding]:
                     "seated_contact_ok": contact_ok,
                 }
                 # `orient` moves the whole file as one, so only offer it when this finding is about the whole file.
-                whole = label == f
+                whole = label == f and not checks.floating
                 src = ctx.sub.root / f
                 if not on_bed:
+                    if not whole:
+                        location = (round(float(m.centroid[0]), 1), round(float(m.centroid[1]), 1), round(zmin, 3))
                     side = "above" if zmin > 0 else "below"
                     plain = (
                         f"{'The model' if whole else 'This object'} is saved {mm(abs(zmin))} {side} the print bed."
@@ -486,14 +613,14 @@ def seated(ctx: Context) -> Iterator[Finding]:
                             plain += " The base is narrow for its height; consider a brim."
                         fix = (
                             f"Set the base to Z=0 when exporting, or run: {orient_cmd(src, seat=True)}"
-                            if whole else "Move this object's base to Z=0 in your CAD program."
+                            if whole else "Move just this object's base to Z=0 in your CAD program, or join it to a grounded part."
                         )
                     else:
                         plain += f" Even at Z=0, only {mm2(contact)} would touch the bed (minimum {mm2(min_req)})."
                         fix = (
                             f"Place a wider face on the bed at Z=0. To try a suggested orientation, run: {orient_cmd(src)}"
                             if whole
-                            else "Move it to Z=0 and stand it on a bigger flat face in your CAD program."
+                            else "Move this object to Z=0 and stand it on a bigger flat face in your CAD program."
                         )
                 else:
                     plain = f"Only {mm2(contact)} touches the print bed (minimum {mm2(min_req)})."
@@ -541,6 +668,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                 round(contact, 1),
                 round(min_req, 1),
                 tier=1,
+                location=location,
                 hint=p003_hint,
                 plain=plain,
                 fix=fix,
@@ -587,21 +715,10 @@ def seated(ctx: Context) -> Iterator[Finding]:
                     )
 
 
-_FLOATING_FIX = "Connect it to the main body, or move it down onto the bed."
 _BODIES_FIX = (
     "Join the pieces into one body in your CAD program (union). If separate pieces are on purpose"
     " (print-in-place), set `bodies` for this file in submission.json."
 )
-
-
-def _floating_plain(count: int, up_mm: float, loc: tuple[float, float, float], m: trimesh.Trimesh) -> str:
-    what = "A separate piece" if count == 1 else f"{count} separate pieces"
-    verb = "floats" if count == 1 else "float"
-    lowest = "it starts" if count == 1 else "the lowest starts"
-    return (
-        f"{what} of the model {verb} in mid-air: {lowest} {mm(up_mm)} above the bed with nothing holding it up,"
-        f" {where(loc, *m.bounds)}. It will print as loose strands."
-    )
 
 
 def _bodies_plain(n: int, want: int) -> str:
@@ -611,109 +728,52 @@ def _bodies_plain(n: int, want: int) -> str:
 @rule("P004", tier=1, severity="error", scope="universal")
 def one_body(ctx: Context) -> Iterator[Finding]:
     """Each mesh has its declared connected body count (default 1; >1 for print-in-place) with zero floating bodies."""
-    want = {p.file: p.bodies for p in ctx.sub.parts}
-    for f, m in ctx.meshes.items():
-        if _is_multi_object_file(ctx, f):
-            objs = ctx.scene_objects[f]
-            groups = _scene_groups(ctx, f)
-            plate_zmin = min(float(om.bounds[0][2]) for _, om in objs)
-            for grp in groups:
-                if grp.z_min > plate_zmin + 0.35:
-                    loc = grp.composite.centroid
-                    loc3 = (round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1))
-                    yield Finding(
-                        "P004",
-                        False,
-                        f"{len(grp.objects)} object(s) (floating at z={grp.z_min:.2f} mm)",
-                        grp.label,
-                        float(len(grp.objects)),
-                        1.0,
-                        tier=1,
-                        location=loc3,
-                        plain=(
-                            f"This object floats in mid-air: it starts {mm(grp.z_min - plate_zmin)} above the bed with"
-                            f" nothing under it, {where(loc3, *m.bounds, thing='the model')}."
-                        ),
-                        fix="Move it down onto the bed, or connect it to the rest of the model.",
-                    )
-                    continue
-                grp_ok = True
-                for obj_name, om in grp.objects:
-                    bodies = om.split(only_watertight=False)
-                    n = len(bodies)
-                    if n != 1:
-                        grp_ok = False
-                        others = [m2 for n2, m2 in grp.objects if n2 != obj_name]
-                        grounded_sub = [b for b in bodies if float(b.bounds[0][2]) <= plate_zmin + 0.35]
-                        support_pool = others + grounded_sub
-                        floating_sub = [
-                            b
-                            for b in bodies
-                            if float(b.bounds[0][2]) > plate_zmin + 0.35
-                            and not any(
-                                aabb_distance(b, sp) <= 0.5 + 1e-6
-                                and min_surface_distance(b, sp, n_points=400, search_limit_mm=1.0) <= 0.5 + 1e-4
-                                for sp in support_pool
-                            )
-                        ]
-                        obj_label = f"{f}::{obj_name}"
-                        if floating_sub:
-                            loc = floating_sub[0].centroid
-                            loc3 = (round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1))
-                            yield Finding(
-                                "P004",
-                                False,
-                                f"{n} bodies ({len(floating_sub)} floating at z={float(floating_sub[0].bounds[0][2]):.2f} mm)",
-                                obj_label,
-                                float(n),
-                                1.0,
-                                tier=1,
-                                location=loc3,
-                                plain=_floating_plain(len(floating_sub), float(floating_sub[0].bounds[0][2]) - plate_zmin, loc3, m),
-                                fix=_FLOATING_FIX,
-                            )
-                        else:
-                            yield Finding(
-                                "P004", False, f"{n} bodies", obj_label, float(n), 1.0, tier=1,
-                                plain=_bodies_plain(n, 1), fix=_BODIES_FIX,
-                            )
-                if grp_ok:
-                    msg = "1 bodies" if len(grp.objects) == 1 else f"{len(grp.objects)} objects (1 body each)"
-                    yield Finding(
-                        "P004",
-                        True,
-                        msg,
-                        grp.label,
-                        float(len(grp.objects)),
-                        float(len(grp.objects)),
-                        tier=1,
-                    )
+    want = {part.file: part.bodies for part in ctx.sub.parts}
+    for filename, mesh in ctx.meshes.items():
+        checks = _body_checks(ctx, filename)
+        if checks.unverified_support:
+            yield _unverified_support("P004", filename, checks)
             continue
-
-        bodies = m.split(only_watertight=False)
-        n = len(bodies)
-        zmin = float(m.bounds[0][2])
-        floating = [b for b in bodies if float(b.bounds[0][2]) > zmin + 0.35]
-        ok = (n == want[f]) and (len(floating) == 0)
-        if floating:
-            loc = floating[0].centroid
-            loc3 = (round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1))
+        multi = _is_multi_object_file(ctx, filename)
+        total = sum(checks.counts.values())
+        for body in checks.floating:
+            bottom = float(body.mesh.bounds[0, 2])
+            center = body.mesh.centroid
+            location = (round(float(center[0]), 1), round(float(center[1]), 1), round(bottom, 3))
+            count = checks.counts[body.part] if multi else total
             yield Finding(
-                "P004",
-                False,
-                f"{n} bodies ({len(floating)} floating at z={float(floating[0].bounds[0][2]):.2f} mm)",
-                f,
-                float(n),
-                float(want[f]),
-                tier=1,
-                location=loc3,
-                plain=_floating_plain(len(floating), float(floating[0].bounds[0][2]) - zmin, loc3, m),
-                fix=_FLOATING_FIX,
+                "P004", False, f"{plural(count, 'body', 'bodies')} (floating at z={bottom:.2f} mm)", body.part,
+                float(count), 1.0 if multi else float(want[filename]), location=location,
+                plain=(
+                    f"This object floats in mid-air: it starts {mm(bottom)} above the bed without a connection to a"
+                    f" grounded part, {where(location, *mesh.bounds, thing='the model')}."
+                ),
+                fix="Connect this object to a grounded part, or place it on a free area of the bed.",
             )
-        else:
+        if multi:
+            floating_parts = {body.part for body in checks.floating}
+            for group in _scene_groups(ctx, filename):
+                group_ok = True
+                for name, _ in group.objects:
+                    label = f"{filename}::{name}"
+                    count = checks.counts[label]
+                    if label in floating_parts:
+                        group_ok = False
+                    elif count != 1:
+                        group_ok = False
+                        yield Finding(
+                            "P004", False, f"{count} bodies", label, float(count), 1.0,
+                            plain=_bodies_plain(count, 1), fix=_BODIES_FIX,
+                        )
+                if group_ok:
+                    size = len(group.objects)
+                    message = "1 body" if size == 1 else f"{size} objects (1 body each)"
+                    yield Finding("P004", True, message, group.label, float(size), float(size))
+        elif not checks.floating:
+            ok = total == want[filename]
             yield Finding(
-                "P004", ok, f"{n} bodies", f, float(n), float(want[f]), tier=1,
-                plain=None if ok else _bodies_plain(n, want[f]), fix=None if ok else _BODIES_FIX,
+                "P004", ok, f"{total} bodies", filename, float(total), float(want[filename]),
+                plain=None if ok else _bodies_plain(total, want[filename]), fix=None if ok else _BODIES_FIX,
             )
 
 
@@ -803,6 +863,14 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
                 )
                 continue
             rep = analyze_wall_thickness(m, lim)
+            if rep.samples == 0:
+                yield Finding(
+                    "P006", False, "wall thickness unmeasured (0 valid opposing-wall samples)", label, severity=sev, tier=2,
+                    hint={"samples": 0, "required_mm": lim},
+                    plain="Wall thickness could not be measured: no sample reached an opposing wall.",
+                    fix=f"Check the model's units and measure its walls in CAD against the {lim:g} mm minimum, then re-export and recheck.",
+                )
+                continue
             ok = rep.thin_fraction <= 0.02
             p006_hint: dict[str, Any] | None = None
             if not ok and rep.min_thickness_mm is not None and rep.thinnest_location is not None:
@@ -963,91 +1031,52 @@ def slender_features(ctx: Context) -> Iterator[Finding]:
                 )
 
 
-# --- Right-sizing ----------------------------------------------------------
-
-
-_MAX_CLEARANCE_BODIES = 64
-_MAX_CLEARANCE_PAIRS = 200
-_TOUCH_GAP_MM = 0.01  # at or below this, bodies are joined/overlapping on purpose (A001/P004 cover those)
-
-
-def _clearance_bodies(ctx: Context, f: str, m: trimesh.Trimesh) -> list[tuple[str, trimesh.Trimesh]]:
-    """Separate printed bodies in one file: every connected shell of every scene object."""
-    objs = ctx.scene_objects.get(f) or [(f, m)]
-    out: list[tuple[str, trimesh.Trimesh]] = []
-    for name, om in objs:
-        shells = om.split(only_watertight=False) if len(om.faces) else []
-        label = name if len(objs) > 1 else f
-        if len(shells) <= 1:
-            out.append((label, om))
-        else:
-            out.extend((f"{label}#{k + 1}", b) for k, b in enumerate(shells))
-        if len(out) > _MAX_CLEARANCE_BODIES:
-            break
-    return out
-
-
 @rule("P009", tier=1, severity="error", scope="universal")
 def body_clearance(ctx: Context) -> Iterator[Finding]:
     """Separate bodies (print-in-place shells, multi-object 3MF/STEP solids) keep >= min_clearance_mm or they fuse."""
-    lim = ctx.profile.min_clearance_mm
-    sev = "warning" if ctx.brief.mode == "advisory" else "error"
-    for f, m in ctx.meshes.items():
-        bodies = _clearance_bodies(ctx, f, m)
-        # Exact gaps need closed solids; open or non-manifold shells (already P001 failures) would only give
-        # sampled distances, which read touching faces as hairline gaps.
-        if len(bodies) < 2 or len(bodies) > _MAX_CLEARANCE_BODIES or not all(b.is_watertight for _, b in bodies):
+    limit = ctx.profile.min_clearance_mm
+    for filename, mesh in ctx.meshes.items():
+        checks = _body_checks(ctx, filename)
+        count = sum(checks.counts.values())
+        if count < 2 or not mesh.is_watertight:
             continue
-        near: list[tuple[float, str, str, trimesh.Trimesh, trimesh.Trimesh]] = []
-        checked = 0
-        min_gap: float | None = None
-        for i in range(len(bodies)):
-            for j in range(i + 1, len(bodies)):
-                (ni, bi), (nj, bj) = bodies[i], bodies[j]
-                if aabb_distance(bi, bj) >= lim:
-                    continue
-                if checked >= _MAX_CLEARANCE_PAIRS:
-                    break
-                checked += 1
-                gap = min_surface_distance(bi, bj, n_points=800, search_limit_mm=lim + 1.0)
-                if gap <= _TOUCH_GAP_MM:
-                    continue
-                min_gap = gap if min_gap is None else min(min_gap, gap)
-                if gap < lim:
-                    near.append((gap, ni, nj, bi, bj))
-        if not near:
-            gap_note = f", closest gap {min_gap:.2f} mm" if min_gap is not None else ""
-            yield Finding("P009", True, f"{len(bodies)} separate bodies{gap_note}", f, min_gap, lim, severity=sev, tier=1)
-            continue
-        near.sort(key=lambda item: item[0])
-        for gap, ni, nj, bi, bj in near[:5]:
-            pi = surface_points(bi, 600)
-            pj = surface_points(bj, 600)
-            d, idx = cKDTree(pj).query(pi, k=1)
-            k = int(np.argmin(d))
-            mid = 0.5 * (pi[k] + pj[int(idx[k])])
+        if checks.incomplete:
             yield Finding(
-                "P009",
-                False,
-                f"{ni} and {nj} are {gap:.2f} mm apart (< {lim:.2f} mm min clearance) — they will fuse; "
-                f"widen the gap by {lim - gap:.2f} mm or join them",
-                f,
-                round(gap, 3),
-                lim,
-                severity=sev,
-                tier=1,
+                "P009", False, f"clearance check incomplete: {checks.incomplete}", filename,
+                plain=f"Not all gaps could be checked ({checks.incomplete}). Separate pieces may fuse when printed.",
+                fix=f"Check every moving gap in CAD against the {limit:g} mm minimum, or split the plate into smaller jobs and recheck.",
+            )
+        elif not checks.near:
+            note = f", closest gap {checks.min_gap:g} mm" if checks.min_gap is not None else ""
+            yield Finding("P009", True, f"{count} separate bodies{note}", filename, checks.min_gap, limit)
+        for gap, first, second in sorted(checks.near, key=lambda item: item[0])[:5]:
+            points = surface_points(first.mesh, 600)
+            other = surface_points(second.mesh, 600)
+            distances, indices = cKDTree(other).query(points, k=1)
+            closest = int(np.argmin(distances))
+            mid = 0.5 * (points[closest] + other[int(indices[closest])])
+            tolerance = _gap_tolerance(first.mesh, second.mesh)
+            measured = round(gap, 3)
+            if abs(measured - gap) > tolerance:
+                measured = round(gap, 6)
+            widen = max(1, math.ceil(round((limit - measured) * 1000, 6))) / 1000
+            names = f"{first.name} and {second.name}"
+            yield Finding(
+                "P009", False,
+                f"{names} are {measured:g} mm apart (< {limit:g} mm min clearance) — widen the gap by {widen:g} mm or join them",
+                filename, measured, limit,
                 location=(round(float(mid[0]), 1), round(float(mid[1]), 1), round(float(mid[2]), 1)),
                 hint={
-                    "bodies": [ni, nj],
-                    "gap_mm": round(gap, 3),
-                    "min_clearance_mm": lim,
-                    "widen_by_mm": round(lim - gap, 3),
+                    "bodies": [first.name, second.name],
+                    "gap_mm": measured,
+                    "min_clearance_mm": limit,
+                    "widen_by_mm": widen,
                 },
                 plain=(
-                    f"{ni} and {nj} are only {mm(gap)} apart, so they will fuse together when printed"
-                    f" (they need at least {mm(lim)}), {where(mid, *m.bounds)}."
+                    f"{names} are only {measured:g} mm apart and may fuse when printed"
+                    f" (they need at least {limit:g} mm), {where(mid, *mesh.bounds)}."
                 ),
-                fix=f"Widen the gap by {mm(lim - gap)}, or join the two pieces on purpose.",
+                fix=f"Widen the gap by {widen:g} mm, or join the two pieces on purpose.",
             )
 
 
