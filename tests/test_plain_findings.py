@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import shlex
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -40,17 +43,15 @@ def test_plain_helpers():
     )
     assert area(1412.0) == "1412 mm² (about 38 x 38 mm)" and area(1.0) == "1 mm²"
     assert where(None, lo, hi) == ""
-    assert orient_cmd("a b.step", seat=True) == 'printlint orient "a b.step" --seat -o "a b_on_bed.stl"'
     assert orient_cmd("models/part.3mf") == f"printlint orient {Path('models/part.3mf')} -o {Path('models/part_oriented.3mf')}"
-    assert orient_cmd("part(1).stl") == 'printlint orient "part(1).stl" -o "part(1)_oriented.stl"'
     outside = Path(__file__).resolve().anchor + "elsewhere/x.stl"
-    assert orient_cmd(outside).startswith(f"printlint orient {Path(outside)} ")
+    assert orient_cmd(outside).startswith(f"printlint orient {Path(outside)} ")  # paths stay as the user gave them
 
 
 def test_p003_raised_part_still_fails_names_offset_fix_and_seated_contact(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)  # the suggested command names the file relative to the current folder
-    raised = _raised_owl(tmp_path)
-    rep = check(raised)
+    monkeypatch.chdir(tmp_path)
+    _raised_owl(tmp_path)
+    rep = check("owl_raised.stl")  # the suggested command names the file as it was given
     assert rep.by_check["P003"] is False  # owner decision: a part saved above the bed stays a failure
     p003 = next(f for f in rep.findings if f.rule == "P003" and not f.ok)
     # Exact numbers stay in the technical message and hint
@@ -67,14 +68,13 @@ def test_p003_raised_part_still_fails_names_offset_fix_and_seated_contact(tmp_pa
 
 
 def test_p003_raised_part_with_poor_base_says_so(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)  # the suggested command names the file relative to the current folder
+    monkeypatch.chdir(tmp_path)
     # A cone point-down, raised: seating it would still give almost no contact, so the fix must re-orient.
     cone = trimesh.creation.cone(radius=15.0, height=30.0, sections=48)
     cone.apply_transform(trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0]))
     cone.apply_translation([0.0, 0.0, 40.0 - cone.bounds[0][2]])
-    path = tmp_path / "cone.stl"
-    cone.export(path)
-    p003 = next(f for f in check(path).findings if f.rule == "P003" and not f.ok)
+    cone.export(tmp_path / "cone.stl")
+    p003 = next(f for f in check("cone.stl").findings if f.rule == "P003" and not f.ok)
     assert p003.plain is not None and p003.fix is not None
     assert "saved 40 mm above the print bed" in p003.plain and "Even on the bed" in p003.plain
     assert "--seat" not in p003.fix and "printlint orient cone.stl" in p003.fix
@@ -216,23 +216,24 @@ def test_every_failing_finding_has_plain_words(tmp_path):
     assert {"P003", "P004", "P005", "P008", "G001", "G002", "G003", "G006"} <= seen, seen
 
 
-def test_suggested_orient_command_runs_as_printed(tmp_path, monkeypatch, capsys):
-    """Review finding: the P003 fix command must work when pasted (spaces, sub-folders)."""
-    import shlex
-
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell quoting; Windows uses PowerShell/cmd quoting")
+@pytest.mark.parametrize("name", ["my part.stl", "part(1).stl", "it's.stl", "$(touch PWNED).stl", "a$HOME.stl", "a`id`.stl", "a\\b.stl", "-o.stl"])
+def test_suggested_orient_command_runs_as_printed(tmp_path, monkeypatch, name):
+    """Review findings: the P003 fix command must run as pasted into a shell, open the real file, and run nothing else."""
     box = trimesh.creation.box(extents=(30.0, 30.0, 10.0))
     box.apply_translation([0.0, 0.0, 8.0 - box.bounds[0][2]])
     (tmp_path / "sub dir").mkdir()
-    path = tmp_path / "sub dir" / "my part.stl"
-    box.export(path)
+    box.export(tmp_path / "sub dir" / name)
     monkeypatch.chdir(tmp_path)
-    fix = next(f for f in check(path).findings if f.rule == "P003" and not f.ok).fix
+    fix = next(f for f in check(Path("sub dir") / name).findings if f.rule == "P003" and not f.ok).fix
     assert fix is not None
-    cmd = shlex.split(fix.split("run: ", 1)[1])
-    assert cmd[:2] == ["printlint", "orient"]
-    assert cli_main(cmd[1:]) == 0
-    capsys.readouterr()
-    assert check(tmp_path / "sub dir" / "my part_on_bed.stl").by_check["P003"] is True
+    cmd = fix.split("run: ", 1)[1]
+    exe = shlex.quote(sys.executable)
+    run = subprocess.run(["sh", "-c", cmd.replace("printlint ", f"{exe} -m printlint ", 1)], capture_output=True, text=True)
+    assert run.returncode == 0, (cmd, run.stderr)
+    assert not (tmp_path / "PWNED").exists()
+    stem = name[:-4]
+    assert check(tmp_path / "sub dir" / f"{stem}_on_bed.stl").by_check["P003"] is True
 
 
 def test_raised_object_in_multi_object_3mf_does_not_offer_seat(tmp_path):
@@ -303,3 +304,10 @@ def test_g008_and_g009_fixes_are_actionable(tmp_path):
     g009 = next(f for f in check(right, profile_file=prof).findings if f.rule == "G009" and not f.ok)
     assert g009.plain is not None and "bed X 238 to 256 mm" in g009.plain
     assert g009.fix is not None and "left" not in g009.fix
+    # A zone along the back of the bed is named by its Y range
+    prof.write_text(prof.read_text(encoding="utf-8").replace("[238.0, 0.0, 256.0, 256.0]", "[0.0, 238.0, 256.0, 256.0]"), encoding="utf-8")
+    back = tmp_path / "back.gcode"
+    back.write_text(right.read_text(encoding="utf-8").replace("X240 Y120", "X120 Y240").replace("X252 Y120", "X132 Y240")
+                    .replace("X252 Y132", "X132 Y252").replace("X240 Y132", "X120 Y252"), encoding="utf-8")
+    g009 = next(f for f in check(back, profile_file=prof).findings if f.rule == "G009" and not f.ok)
+    assert g009.plain is not None and "bed Y 238 to 256 mm" in g009.plain

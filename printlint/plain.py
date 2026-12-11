@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -83,22 +84,27 @@ def where(loc: Vec3 | None, lo: Vec3, hi: Vec3, *, thing: str = "the part", laye
     return f"{height}{side_s} [position in the model file: X {round(x)}, Y {round(y)}, Z {round(z)}]"
 
 
-_SAFE_ARG = re.compile(r"[A-Za-z0-9_./:\\+=-]+")
+_SAFE_ARG = re.compile(r"[A-Za-z0-9_./:+=-]+")
+_SAFE_ARG_WIN = re.compile(r"[A-Za-z0-9_./:\\+=-]+")
 
 
 def _shell_arg(path: Path) -> str:
-    """A path as one shell argument: relative to the current folder when inside it, double-quoted when needed."""
-    try:
-        s = os.path.relpath(path)
-        if s.startswith(".."):
-            s = str(path)
-    except ValueError:  # other drive on Windows
-        s = str(path)
-    return s if _SAFE_ARG.fullmatch(s) else '"' + s.replace('"', '\\"') + '"'
+    """A path as one shell argument that pastes safely: POSIX quoting, or PowerShell/cmd quoting on Windows."""
+    s = str(path)
+    if s.startswith("-"):  # would read as an option
+        s = os.path.join(os.curdir, s)
+    if os.name != "nt":
+        return s if _SAFE_ARG.fullmatch(s) else shlex.quote(s)
+    if _SAFE_ARG_WIN.fullmatch(s):
+        return s
+    # PowerShell expands $ and ` inside double quotes; single quotes are literal there (cmd then fails safely).
+    if any(c in s for c in "$`"):
+        return "'" + s.replace("'", "''") + "'"
+    return '"' + s + '"'
 
 
 def orient_cmd(path: str | Path, *, seat: bool = False) -> str:
-    """A ready-to-run ``printlint orient`` command for this mesh file, writing next to it."""
+    """A ready-to-run ``printlint orient`` command for this mesh file (path as the user gave it), writing next to it."""
     p = Path(path)
     suffix = p.suffix.lower() if p.suffix.lower() in (".stl", ".obj", ".ply", ".3mf") else ".stl"
     out = p.with_name(f"{p.stem}_on_bed{suffix}" if seat else f"{p.stem}_oriented{suffix}")
@@ -111,7 +117,10 @@ _FALLBACK: dict[str, tuple[str, str]] = {
     "G000": ("printlint could not read this G-code file", "Check the path, or slice and export the G-code again."),
     "M000": ("printlint could not read this", "Check the file path. For a folder, also check its submission.json."),
     "S000": ("The slicer step could not run", "Run without --slicer, or install the slicer you asked for."),
-    "M002": ("Re-running the CAD source did not rebuild the same model", "Make model.py (or rebuild_cmd) export the exact mesh you submit."),
+    "M002": (
+        "Rebuilding the model from its CAD source failed or gave a different model",
+        "Provide model.py (or rebuild_cmd) that runs without errors and exports the exact mesh you submit.",
+    ),
     "dims": ("The part's size does not match the brief", "Change the model so its size matches the brief."),
     "hole_pattern": ("The holes do not match the hole pattern in the brief", "Move or resize the holes to match the brief."),
     "head_recess": ("The screw-head recesses are not as deep as the brief asks", "Make the recesses for the screw heads deeper."),
@@ -121,7 +130,8 @@ _FALLBACK: dict[str, tuple[str, str]] = {
     "clearance": ("The gap between two parts is outside the range the brief asks for", "Change the gap to fit that range."),
     "sweep_clearance": ("A part hits another while it moves into place", "Add room along the path the part moves on."),
 }
-_GENERIC = ("A check failed", "Change the model (or the brief) so this check passes.")
+_GENERIC = ("A check failed", "Change the model so this check passes.")
+_NOT_PROBES = frozenset({"G000", "M000", "S000", "M002"})
 
 
 def words(finding: Any) -> tuple[str | None, str | None]:
@@ -129,4 +139,7 @@ def words(finding: Any) -> tuple[str | None, str | None]:
     if finding.plain:
         return finding.plain, finding.fix
     sentence, fix = _FALLBACK.get(finding.rule, _GENERIC)
-    return f"{sentence}: {finding.message}.", fix
+    if finding.rule not in _NOT_PROBES:
+        fix += " If the message says the brief itself is invalid, correct the brief instead."
+    message = " ".join(str(finding.message).split()).rstrip(".")  # one line, even for a rebuild traceback
+    return f"{sentence}: {message}.", fix

@@ -263,6 +263,14 @@ def _check_layer_connectivity(
     return floating
 
 
+def _zone_span(zone: tuple[float, float, float, float]) -> str:
+    """A bed zone (x0, y0, x1, y1) as the strip a person can find: its narrow side's range."""
+    x0, y0, x1, y1 = zone
+    if x1 - x0 <= y1 - y0:
+        return f"bed X {num(x0)} to {num(x1)} mm"
+    return f"bed Y {num(y0)} to {num(y1)} mm"
+
+
 def _check_single_plate(
     analysis: GcodeAnalysis,
     profile: PrintProfile,
@@ -687,8 +695,7 @@ def _check_single_plate(
                     location=aux_loc,
                     plain=(
                         f"Part of the print reaches into the area next to the {profile.printer.name}'s side cooling"
-                        f" fan (bed X {num(aux_zone_hit[0])} to {num(aux_zone_hit[2])} mm), so one side may cool"
-                        " faster and warp."
+                        f" fan ({_zone_span(aux_zone_hit)}), so one side may cool faster and warp."
                     ),
                     fix="Move the part away from that edge of the bed in your slicer, or turn the side fan down.",
                 )
