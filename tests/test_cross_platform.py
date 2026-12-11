@@ -94,3 +94,14 @@ def test_python_dash_m_printlint_runs_the_cli():
     proc = subprocess.run([sys.executable, "-m", "printlint", "--version"], capture_output=True, cwd=REPO_ROOT, timeout=120)
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
     assert proc.stdout.decode().startswith("printlint ")
+
+
+def test_find_slicer_checks_the_default_windows_prusaslicer_install(monkeypatch):
+    """PrusaSlicer's Windows installer does not touch PATH; its console exe in Program Files must still be found."""
+    from printlint import slicer
+
+    win_exe = r"C:\Program Files\Prusa3D\PrusaSlicer\prusa-slicer-console.exe"
+    monkeypatch.setattr(slicer.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(slicer.Path, "is_file", lambda self: str(self) == win_exe)
+    assert slicer.find_slicer("prusa") == ("prusa", win_exe)
+    assert slicer.find_slicer("orca") is None

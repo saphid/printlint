@@ -293,7 +293,7 @@ wall_loops = 4
 
 #### Optional Slicer Ground Truth (`--slicer`)
 
-If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer auto` (or `--slicer prusa|orca|bambu`) to get real sliced filament mass instead of the analytical heuristic. When no slicer binary is installed, `printlint` runs cleanly in pure Python.
+If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer auto` (or `--slicer prusa|orca|bambu`) to get real sliced filament mass instead of the analytical heuristic. printlint looks for the slicer on your PATH, in `/Applications` on macOS, and in PrusaSlicer's default `C:\Program Files\Prusa3D\PrusaSlicer` folder on Windows; for OrcaSlicer or Bambu Studio on Windows, add their install folder to PATH. When no slicer binary is installed, `printlint` runs cleanly in pure Python.
 
 #### SolidCraft MCP + `printlint` MCP
 
