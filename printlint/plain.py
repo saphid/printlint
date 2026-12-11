@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -84,7 +83,7 @@ def where(loc: Vec3 | None, lo: Vec3, hi: Vec3, *, thing: str = "the part", laye
     return f"{height}{side_s} [position in the model file: X {round(x)}, Y {round(y)}, Z {round(z)}]"
 
 
-_SAFE_ARG = re.compile(r"[A-Za-z0-9_./:+=-]+")
+_SAFE_ARG = re.compile(r"[A-Za-z0-9_./:+-]+")  # no "=": zsh expands a leading =word
 _SAFE_ARG_WIN = re.compile(r"[A-Za-z0-9_./:\\+=-]+")
 
 
@@ -94,7 +93,8 @@ def _shell_arg(path: Path) -> str:
     if s.startswith("-"):  # would read as an option
         s = os.path.join(os.curdir, s)
     if os.name != "nt":
-        return s if _SAFE_ARG.fullmatch(s) else shlex.quote(s)
+        # Always single-quote (shlex.quote leaves "=" bare, which zsh would expand).
+        return s if _SAFE_ARG.fullmatch(s) else "'" + s.replace("'", "'\"'\"'") + "'"
     if _SAFE_ARG_WIN.fullmatch(s):
         return s
     # PowerShell expands $ and ` inside double quotes; single quotes are literal there (cmd then fails safely).

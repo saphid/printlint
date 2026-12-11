@@ -46,6 +46,8 @@ def test_plain_helpers():
     assert orient_cmd("models/part.3mf") == f"printlint orient {Path('models/part.3mf')} -o {Path('models/part_oriented.3mf')}"
     outside = Path(__file__).resolve().anchor + "elsewhere/x.stl"
     assert orient_cmd(outside).startswith(f"printlint orient {Path(outside)} ")  # paths stay as the user gave them
+    if sys.platform != "win32":
+        assert orient_cmd("=ls.stl") == "printlint orient '=ls.stl' -o '=ls_oriented.stl'"  # zsh `=cmd` expansion
 
 
 def test_p003_raised_part_still_fails_names_offset_fix_and_seated_contact(tmp_path, monkeypatch):
