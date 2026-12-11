@@ -20,6 +20,10 @@ The nozzle itself comes from the highest tier that sets a nozzle or a variant. W
 a nozzle beats a variant; a variant beats a nozzle from a lower tier, and then its own layer
 height also beats lower-tier layer heights (so a 0.6 mm variant never runs with a 0.4 mm
 profile's nozzle or layer).
+
+A slicer import's fixed layer height widens the layer range (from any of the tiers above) to
+include it, only while the effective nozzle is the one the slicer set it for: the slicer prints
+that layer height, but a different nozzle gets that nozzle's own range.
 """
 
 from __future__ import annotations
@@ -29,7 +33,10 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .slicer_profiles import SlicerLayer
 
 # Untrusted profile files are small text; refuse anything bigger before parsing.
 MAX_PROFILE_BYTES = 4 * 1024 * 1024
@@ -617,8 +624,9 @@ def read_profile_text(path: str | Path, max_bytes: int = MAX_PROFILE_BYTES) -> s
         raise ValueError(f"{p.name}: profile file is not UTF-8 text ({e.reason})") from None
 
 
-def _load_profile_data(path: str | Path) -> tuple[dict[str, Any], list[str]]:
-    """Load a profile as ``{"printer": {...}, "material": {...}, "process": {...}}`` plus import notes.
+def _load_profile_data(path: str | Path) -> tuple[dict[str, Any], list[str], SlicerLayer | None]:
+    """Load a profile as ``{"printer": {...}, "material": {...}, "process": {...}}``, import notes and,
+    for a slicer import, the slicer's fixed layer height and its nozzle.
 
     ``.toml`` is printlint's own format; ``.ini``/``.json``/``.3mf`` files and directories are imported
     from PrusaSlicer / OrcaSlicer / Bambu Studio exports (see :mod:`printlint.slicer_profiles`).
@@ -628,17 +636,21 @@ def _load_profile_data(path: str | Path) -> tuple[dict[str, Any], list[str]]:
         from .slicer_profiles import import_slicer_profile
 
         imported = import_slicer_profile(p)
-        return imported.data, list(imported.notes)
+        return imported.data, list(imported.notes), imported.slicer_layer
     text = read_profile_text(p)
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ValueError(f"{p.name}: invalid TOML profile: {e}") from None
-    return data, []
+    return data, [], None
 
 
 def load_profile_file(path: str | Path) -> dict[str, Any]:
-    """Load custom printer/material/process overrides from a TOML profile or an importable slicer export."""
+    """Load custom printer/material/process overrides from a TOML profile or an importable slicer export.
+
+    For a slicer export this is the settings tables only; the nozzle-conditional widening of the layer
+    range to the slicer's own layer height happens in :func:`resolve_profile`.
+    """
     return _load_profile_data(path)[0]
 
 
@@ -797,9 +809,10 @@ def resolve_profile(
     notes: list[str] = []
     raw_file: dict[str, Any] = {}
     where = ""
+    slicer_layer: SlicerLayer | None = None
     if profile_file:
         where = Path(profile_file).name
-        raw_file, import_notes = _load_profile_data(profile_file)
+        raw_file, import_notes, slicer_layer = _load_profile_data(profile_file)
         notes.extend(import_notes)
     p_sec = _section(raw_file, "printer", where, notes)
     m_sec = _section(raw_file, "material", where, notes)
@@ -912,6 +925,22 @@ def resolve_profile(
     if not 0.5 * eff_nozzle - 1e-9 <= lw <= max_nozzle_lw:
         raise ValueError(f"line width {lw:g} mm is outside 50%..300% of the {eff_nozzle:g} mm nozzle")
     lo, hi = profile.layer_height_range_mm
+    # The slicer prints its own fixed layer height: widen (never narrow) the range to include it, but only
+    # for the nozzle it was set for, and not when a higher-tier variant replaces the file's layer settings.
+    if slicer_layer is not None and not variant_outranks_file and not lo - 1e-9 <= slicer_layer.layer_height_mm <= hi + 1e-9:
+        s_layer, s_nozzle = slicer_layer.layer_height_mm, slicer_layer.nozzle_mm
+        if abs(eff_nozzle - s_nozzle) > _TIE_TOL_MM:
+            notes.append(
+                f"{where}: the slicer's {s_layer:g} mm layer height was set for a {s_nozzle:g} mm nozzle; "
+                f"the {eff_nozzle:g} mm nozzle keeps its {lo:g}..{hi:g} mm layer range"
+            )
+        elif s_layer <= eff_nozzle + 1e-9:
+            notes.append(
+                f"{where}: the slicer's {s_layer:g} mm layer height is outside the {lo:g}..{hi:g} mm range "
+                f"for a {eff_nozzle:g} mm nozzle; the range is widened to include it"
+            )
+            lo, hi = min(lo, s_layer), max(hi, s_layer)
+            profile = replace(profile, layer_height_range_mm_override=(lo, hi))
     if hi > eff_nozzle + 1e-9:
         raise ValueError(f"layer height range {lo:g}..{hi:g} mm exceeds the {eff_nozzle:g} mm nozzle diameter")
 

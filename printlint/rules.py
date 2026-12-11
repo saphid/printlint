@@ -637,7 +637,7 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
 
 @rule("P006", tier=2, severity="error", scope="profile")
 def min_wall(ctx: Context) -> Iterator[Finding]:
-    """Opposing-wall thickness meets min_wall_mm, never below the nozzle's min_feature_mm (< 2% thin surface, corner-filtered)."""
+    """Opposing-wall thickness meets min_wall_mm, raised to min_feature_mm only when configured (< 2% thin surface, corner-filtered)."""
     prof = ctx.profile
     lim = prof.effective_min_wall_mm
     feature = prof.min_feature_mm

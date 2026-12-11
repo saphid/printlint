@@ -28,6 +28,7 @@ Cura profiles; and any live slicer or cloud API.
 from __future__ import annotations
 
 import json
+import lzma
 import math
 import re
 import zipfile
@@ -37,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from .gcode.metadata import _material_family, _normalize_printer_model
-from .profiles import MAX_PROFILE_BYTES, PRINTER_PROFILES, derived_layer_height_range_mm, read_profile_text
+from .profiles import MAX_PROFILE_BYTES, PRINTER_PROFILES, read_profile_text
 
 MAX_INI_LINES = 200_000
 MAX_INI_SECTIONS = 5_000
@@ -54,12 +55,28 @@ _KINDS = ("machine", "filament", "process")
 
 
 @dataclass(frozen=True)
+class SlicerLayer:
+    """The slicer's fixed layer height and the nozzle it was set for.
+
+    The slicer prints this layer height, so :func:`printlint.profiles.resolve_profile` widens the
+    layer height range to include it, but only while the effective nozzle is this nozzle.
+    """
+
+    layer_height_mm: float
+    nozzle_mm: float
+
+
+@dataclass(frozen=True)
 class ImportedProfile:
-    """Normalized ``{"printer", "material", "process"}`` tables plus human-readable notes."""
+    """Normalized ``{"printer", "material", "process"}`` tables plus human-readable notes.
+
+    ``slicer_layer`` is import provenance, not a profile setting, so it is kept out of ``data``.
+    """
 
     data: dict[str, Any]
     notes: tuple[str, ...]
     source_format: str
+    slicer_layer: SlicerLayer | None = None
 
 
 @dataclass
@@ -234,7 +251,7 @@ def _read_3mf(path: Path, notes: list[str]) -> tuple[list[_Preset], str]:
         return _read_3mf_unchecked(path, notes)
     except ValueError:
         raise
-    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, NotImplementedError, RuntimeError, OSError, EOFError) as e:
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, lzma.LZMAError, NotImplementedError, RuntimeError, OSError, EOFError) as e:
         # Corrupt, truncated, encrypted or unsupported-compression archives are bad input, not a crash.
         raise ValueError(f"{path.name}: not a readable 3MF/ZIP archive ({type(e).__name__}: {e})") from None
 
@@ -642,15 +659,10 @@ def _normalize(presets: list[_Preset], fmt: str, label: str, notes: list[str]) -
             f"{label}: slicer variable-layer limits (min {lo or 0:g} mm, max {hi_txt}) are adaptive-layer limits, "
             "not a hard layer range; printlint keeps its nozzle-derived range"
         )
+    # The fixed layer height widens the layer range at resolve time, only while the nozzle is unchanged.
+    slicer_layer = None
     if layer is not None:
-        eff_nozzle = nozzle if nozzle is not None else PRINTER_PROFILES[base].nozzle_mm
-        dlo, dhi = derived_layer_height_range_mm(eff_nozzle)
-        if not dlo <= layer <= dhi and layer <= eff_nozzle:
-            process["layer_height_range_mm"] = [min(dlo, layer), max(dhi, layer)]
-            notes.append(
-                f"{label}: the slicer's {layer:g} mm layer height is outside printlint's default {dlo:g}..{dhi:g} mm range "
-                f"for a {eff_nozzle:g} mm nozzle; the range is widened to include it"
-            )
+        slicer_layer = SlicerLayer(layer, nozzle if nozzle is not None else PRINTER_PROFILES[base].nozzle_mm)
 
     lw = _line_width(flat, nozzle, layer, label, notes)
     if lw is not None:
@@ -709,7 +721,7 @@ def _normalize(presets: list[_Preset], fmt: str, label: str, notes: list[str]) -
         raise ValueError(f"{label}: no settings printlint uses were found in this {fmt} file")
     src = machine.label if machine is not None else label
     notes.insert(0, f"imported {fmt} settings from {label} (printer preset '{src}' -> base '{printer.get('base', '-')}')")
-    return ImportedProfile(data=data, notes=tuple(dict.fromkeys(notes)), source_format=fmt)
+    return ImportedProfile(data=data, notes=tuple(dict.fromkeys(notes)), source_format=fmt, slicer_layer=slicer_layer)
 
 
 def import_slicer_profile(path: str | Path) -> ImportedProfile:

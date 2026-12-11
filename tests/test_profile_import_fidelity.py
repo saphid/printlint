@@ -16,6 +16,7 @@ import trimesh
 from printlint import check, resolve_profile
 from printlint.cli import main as cli_main
 from printlint.mcp_server import call_tool, handle_message
+from printlint.profiles import load_profile_file
 from printlint.slicer_profiles import _import_model, import_slicer_profile
 
 CASES = Path(__file__).parent / "fixtures" / "slicer_profiles" / "import_cases"
@@ -262,6 +263,68 @@ def test_native_toml_hard_range_still_rejects(tmp_path):
         resolve_profile(None, None, profile_file=prof)
 
 
+LH035 = CASES / "prusa_layer_035.ini"  # 0.35 mm layer on a 0.4 mm nozzle
+
+
+def test_imported_widening_is_provenance_not_a_profile_key():
+    imp = import_slicer_profile(LH035)
+    assert (imp.slicer_layer.layer_height_mm, imp.slicer_layer.nozzle_mm) == (0.35, 0.4)
+    assert "layer_height_range_mm" not in imp.data.get("process", {})
+    assert "layer_height_range_mm" not in load_profile_file(LH035).get("process", {})
+    p = resolve_profile(None, None, profile_file=LH035)
+    assert not any("unknown key" in n for n in p.notes)
+    assert any("range is widened to include it" in n for n in p.notes)
+
+
+@pytest.mark.parametrize(("nozzle", "layer", "rng"), [(0.6, 0.4, (0.09, 0.48)), (0.8, 0.5, (0.12, 0.64))])
+def test_imported_widening_does_not_follow_a_different_nozzle(nozzle, layer, rng):
+    p = resolve_profile(None, None, profile_file=LH035, nozzle_mm=nozzle, layer_height_mm=layer)
+    assert (p.nozzle_mm, p.layer_height_mm, p.layer_height_range_mm) == (nozzle, layer, rng)
+    q = resolve_profile("generic", "pla", profile_file=LH035, nozzle_mm=nozzle, layer_height_mm=layer)
+    assert q.layer_height_range_mm == rng
+    # A smaller nozzle gets its own range, not one widened to the 0.4 mm nozzle's 0.35 mm layer.
+    r = resolve_profile(None, None, profile_file=LH035, nozzle_mm=0.2, layer_height_mm=0.1)
+    assert r.layer_height_range_mm == (0.03, 0.16)
+    assert any("set for a 0.4 mm nozzle" in n for n in r.notes)
+
+
+def test_imported_widening_with_brief_nozzle_and_same_nozzle(tmp_path):
+    stl = _sheet(tmp_path, 2.0)
+    d = check(stl, _brief(tmp_path, "nozzle_mm = 0.6\nlayer_height_mm = 0.4\n"), profile_file=LH035).metrics["profile"]
+    assert (d["nozzle_mm"], d["layer_height_mm"], d["layer_height_range_mm"]) == (0.6, 0.4, [0.09, 0.48])
+    # The same nozzle as the import (stated explicitly, by the brief, or by an explicit printer) keeps the widening.
+    for prof in (
+        resolve_profile(None, None, profile_file=LH035, nozzle_mm=0.4),
+        resolve_profile("generic", "pla", profile_file=LH035),
+        resolve_profile("p1s", "pla", profile_file=LH035, brief_values={"nozzle_mm": 0.4}),
+    ):
+        assert (prof.layer_height_mm, prof.layer_height_range_mm) == (0.35, (0.06, 0.35))
+    d = check(stl, _brief(tmp_path, "nozzle_mm = 0.4\n"), profile_file=LH035).metrics["profile"]
+    assert (d["layer_height_mm"], d["layer_height_range_mm"]) == (0.35, [0.06, 0.35])
+
+
+def test_imported_widening_matches_on_cli_and_mcp(tmp_path, capsys):
+    stl = _sheet(tmp_path, 2.0)
+    args = ["--profile", str(LH035), "--nozzle", "0.6", "--layer-height", "0.4", "--json"]
+    assert cli_main(["check", str(stl), *args]) == 0
+    assert json.loads(capsys.readouterr().out)["metrics"]["profile"]["layer_height_range_mm"] == [0.09, 0.48]
+    assert cli_main(["profiles", *args]) == 0
+    assert json.loads(capsys.readouterr().out)["layer_height_range_mm"] == [0.09, 0.48]
+    mcp = {"profile": str(LH035), "nozzle_mm": 0.6, "layer_height_mm": 0.4}
+    res = call_tool("printlint_check", {"target": str(stl), **mcp})
+    assert res["metrics"]["profile"]["layer_height_range_mm"] == [0.09, 0.48]
+    assert call_tool("printlint_profiles", mcp)["resolved"]["layer_height_range_mm"] == [0.09, 0.48]
+
+
+def test_native_toml_range_stays_hard_when_the_nozzle_changes(tmp_path):
+    prof = _toml(tmp_path, '[printer]\nbase = "p1s"\n[process]\nlayer_height_range_mm = [0.08, 0.28]\nlayer_height_mm = 0.2\n')
+    p = resolve_profile(None, None, profile_file=prof, nozzle_mm=0.6, layer_height_mm=0.25)
+    assert p.layer_height_range_mm == (0.08, 0.28)
+    assert p.threshold_sources()["layer_height_range_mm"] == "explicit"
+    with pytest.raises(ValueError, match="outside the 0.08..0.28 mm range"):
+        resolve_profile(None, None, profile_file=prof, nozzle_mm=0.6, layer_height_mm=0.4)
+
+
 # --- 9. Bundle selections -------------------------------------------------------------------------------
 
 
@@ -320,10 +383,18 @@ def _corrupt(path: Path, kind: str) -> Path:
         return p
     if kind == "method":
         return _patched_zip(path, method_id=99)
+    if kind == "lzma":
+        p = _patched_zip(path, method=zipfile.ZIP_LZMA)
+        raw = bytearray(p.read_bytes())
+        data_at = 30 + len("Metadata/project_settings.config") + 12
+        for i in range(data_at, data_at + 16):
+            raw[i] ^= 0xFF
+        p.write_bytes(bytes(raw))
+        return p
     return _patched_zip(path, flag=0x1)  # "encrypted"
 
 
-@pytest.mark.parametrize("kind", ["crc", "deflate", "method", "encrypted"])
+@pytest.mark.parametrize("kind", ["crc", "deflate", "method", "encrypted", "lzma"])
 def test_corrupt_project_archives_are_config_errors(tmp_path, capsys, kind):
     bad = _corrupt(tmp_path / f"{kind}.3mf", kind)
     with pytest.raises(ValueError, match="not a readable 3MF/ZIP archive"):
