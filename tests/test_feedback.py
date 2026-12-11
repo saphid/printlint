@@ -433,6 +433,26 @@ def test_mcp_windows_paths_without_quotes_are_cut(command: str, monkeypatch: pyt
     assert _mcp({"kind": "wrong", "command": command})["structuredContent"]["fields"]["command"] == "printlint check bracket.stl"
 
 
+@pytest.mark.parametrize(
+    ("command", "want"),
+    [
+        (r"printlint check Acme\ Secret\ Client/bracket.stl", "printlint check bracket.stl"),
+        (r"printlint check .\AcmeSecret\bracket.stl --printer a1", "printlint check bracket.stl --printer a1"),
+        (r'printlint check "C:\Users\Jane Doe\Acme Models\my part.stl"', "printlint check 'my part.stl'"),
+    ],
+)
+def test_mcp_escaped_and_relative_windows_paths_are_cut(command: str, want: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(feedback, "_identity_words", lambda: [])
+    sc = _mcp({"kind": "wrong", "command": command, "message": "see Acme Secret Client/bracket.stl"})["structuredContent"]
+    assert sc["fields"]["command"] == want
+    assert "Acme" not in sc["fields"]["command"] and "Jane" not in urllib.parse.unquote(sc["url"])
+
+
+def test_known_path_before_a_full_stop_is_cut():
+    assert feedback.scrub_text("I checked /srv/Client: Acme/bracket.stl.", ["/srv/Client: Acme/bracket.stl"]) == "I checked bracket.stl."
+    assert feedback.scrub_text("/a/x.d/y.stl", ["/a/x"]) == "y.stl"
+
+
 def test_known_path_is_not_cut_inside_a_longer_path(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(feedback, "_identity_words", lambda: [])
     sc = _mcp({"kind": "wrong", "command": "printlint check /srv/proj/x", "output": "/srv/proj/x2/ClientAcme/y.stl: FAIL"})["structuredContent"]

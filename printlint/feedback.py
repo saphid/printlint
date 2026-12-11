@@ -224,7 +224,7 @@ def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
                 resolved = ""
             for full in (p, resolved) if len(resolved) > 1 else (p,):
                 # Whole paths only: ``/a/x`` must not cut ``/a/x2/b/y.stl`` to ``x2/b/y.stl`` (the regex then skips it).
-                text = re.sub(rf"{re.escape(full)}(?![\w.\-\\/])", _basename(full).replace("\\", "\\\\"), text)
+                text = re.sub(rf"{re.escape(full)}(?![\w\-\\/]|\.[\w\-])", _basename(full).replace("\\", "\\\\"), text)
     for home in _home_variants():
         text = re.sub(re.escape(home), "~", text, flags=re.IGNORECASE)
     text = _FILE_URI_RE.sub("", text)

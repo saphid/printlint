@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -364,6 +365,10 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"unknown tool: {name}")
 
 
+def _unquote(tok: str) -> str:
+    return tok[1:-1] if len(tok) > 1 and tok[0] == tok[-1] and tok[0] in "'\"" else tok
+
+
 def _feedback(args: dict[str, Any]) -> dict[str, Any]:
     kind = args.get("kind") or "confusing"
     if kind not in feedback.KINDS:
@@ -375,13 +380,22 @@ def _feedback(args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{key} must be a string")
         texts[key] = val or ""
     # Paths in the command are known exactly (quotes and spaces included), so cut them in the output and message too.
-    # Not for Windows paths: POSIX shlex reads ``\`` as an escape and would join ``C:\a\b.stl`` into one name.
+    # Windows paths use ``\`` as a separator, which POSIX shlex would read as an escape (``C:\a\b.stl`` -> ``C:ab.stl``).
+    # For those, the path rule first cuts absolute paths (unquoted ones may hold spaces), then a Windows-style split cuts
+    # relative ones (``.\Acme\x.stl``). ``Acme\ Secret/x.stl`` (an escaped space) stays POSIX.
+    raw = texts["command"]
+    known: list[str] = []
     try:
-        argv = [] if "\\" in texts["command"] else shlex.split(texts["command"], posix=True)
+        if re.search(r"\\[\w.]", raw):
+            quoted_abs = [_unquote(t) for t in shlex.split(raw, posix=False) if _unquote(t) != t]
+            argv = [_unquote(t) for t in shlex.split(feedback.scrub_text(raw, quoted_abs), posix=False)]
+            known = quoted_abs + [a.split("=", 1)[-1] if a.startswith("--") else a for a in argv]
+        else:
+            argv = shlex.split(raw, posix=True)
+            known = [a.split("=", 1)[-1] if a.startswith("--") else a for a in argv]
     except ValueError:  # unbalanced quotes: fall back to the free-text scrubber
-        argv = []
-    known = [a.split("=", 1)[-1] if a.startswith("--") else a for a in argv]
-    command = feedback.scrub_command(argv) if argv else feedback.scrub_text(" ".join(texts["command"].split()))
+        argv, known = [], []
+    command = feedback.scrub_command(argv) if argv else feedback.scrub_text(" ".join(raw.split()))
     output = feedback.scrub_text(feedback.strip_hint(texts["output"]), known)
     link = feedback.build_link(kind, feedback.scrub_text(texts["message"], known), command, output)
     return {
