@@ -91,6 +91,13 @@ jobs:
           try { printlint --version } catch { Write-Output "PowerShell: $($_.Exception.Message)" }
           # The README fallback: `py -m printlint` works without PATH changes.
           py -m printlint --version
+          # The README pipx route with pipx's own defaults (the runner image presets PIPX_BIN_DIR/PIPX_HOME).
+          Remove-Item Env:PIPX_BIN_DIR, Env:PIPX_HOME -ErrorAction SilentlyContinue
+          py -m pip install --user pipx 2>&1 | Select-String -Pattern "Successfully installed"
+          py -m pipx install $whl
+          py -m pipx ensurepath
+          & "$env:USERPROFILE\.local\bin\printlint.exe" --version
+          Get-Command "$env:USERPROFILE\.local\bin\printlint.exe" | Select-Object -ExpandProperty Source
       - name: README install route (pipx)
         shell: bash
         run: |

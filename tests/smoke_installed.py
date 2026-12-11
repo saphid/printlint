@@ -27,6 +27,32 @@ def run(exe: str, *args: str, cwd: Path, ok_codes: tuple[int, ...] = (0,)) -> st
     return out
 
 
+def mcp_handshake(cmd: list[str], stl: Path, wd: Path) -> list[str]:
+    """initialize + tools/list + one tools/call on a non-ASCII path; returns the tool names."""
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "printlint_inspect", "arguments": {"target": str(stl)}}},
+    ]
+    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in reqs).encode("utf-8")
+    proc = subprocess.run(cmd, cwd=wd, input=payload, capture_output=True, timeout=600)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
+        raise SystemExit(f"{cmd} exited {proc.returncode}")
+    if b"\r\n" in proc.stdout:
+        raise SystemExit("MCP stdout contains CRLF line endings")
+    lines = proc.stdout.decode("utf-8").splitlines()
+    resps = {r["id"]: r for r in map(json.loads, lines)}
+    if resps[1]["result"]["serverInfo"]["name"] != "printlint":
+        raise SystemExit(f"bad initialize response: {resps[1]}")
+    names = [t["name"] for t in resps[2]["result"]["tools"]]
+    call = resps[3]["result"]
+    if call.get("isError"):
+        raise SystemExit(f"MCP printlint_inspect on a non-ASCII path failed: {call}")
+    return names
+
+
 def main(exe: str, workdir: str) -> int:
     exe = str(Path(exe).resolve())
     wd = Path(workdir)
@@ -54,29 +80,14 @@ def main(exe: str, workdir: str) -> int:
         raise SystemExit("render did not write a PNG")
     print("render:", png.name, png.stat().st_size, "bytes")
 
-    reqs = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}}},
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "printlint_inspect", "arguments": {"target": str(stl)}}},
-    ]
-    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in reqs).encode("utf-8")
-    proc = subprocess.run([exe, "mcp"], cwd=wd, input=payload, capture_output=True, timeout=600)
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
-        raise SystemExit(f"printlint mcp exited {proc.returncode}")
-    if b"\r\n" in proc.stdout:
-        raise SystemExit("MCP stdout contains CRLF line endings")
-    lines = proc.stdout.decode("utf-8").splitlines()
-    resps = {r["id"]: r for r in map(json.loads, lines)}
-    if resps[1]["result"]["serverInfo"]["name"] != "printlint":
-        raise SystemExit(f"bad initialize response: {resps[1]}")
-    names = [t["name"] for t in resps[2]["result"]["tools"]]
+    names = mcp_handshake([exe, "mcp"], stl, wd)
     print("mcp tools/list:", ", ".join(names))
-    call = resps[3]["result"]
-    if call.get("isError"):
-        raise SystemExit(f"MCP printlint_inspect on a non-ASCII path failed: {call}")
     print("mcp tools/call printlint_inspect: ok")
+    # The same server via `python -m printlint mcp` (the README's Windows fallback when printlint is not on PATH).
+    venv_python = next(p for p in (Path(exe).with_name("python.exe"), Path(exe).with_name("python")) if p.exists())
+    if mcp_handshake([str(venv_python), "-m", "printlint", "mcp"], stl, wd) != names:
+        raise SystemExit("python -m printlint mcp lists different tools")
+    print("python -m printlint mcp: ok")
     return 0
 
 

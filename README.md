@@ -137,7 +137,13 @@ Add printlint and restart Claude Desktop:
 
 **Cursor**: add the same `mcpServers` block to `~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project).
 
-If the assistant says it cannot start printlint, replace `"printlint"` with the full path that `which printlint` (macOS, Linux) or `where printlint` (Windows) prints.
+If the assistant says it cannot start printlint, replace `"printlint"` with the full path that `which printlint` (macOS, Linux) or `where printlint` (Windows) prints. On Windows, after `pipx install printlint`, `where printlint` prints a path like `C:\Users\you\.local\bin\printlint.exe`. In the JSON file, write every `\` twice:
+
+```json
+"command": "C:\\Users\\you\\.local\\bin\\printlint.exe",
+```
+
+If you installed with `py -m pip` and `where printlint` finds nothing (the "not recognized" case above), use `"command": "py"` and `"args": ["-m", "printlint", "mcp"]` instead.
 
 Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets six tools: check, inspect (sizes, weight, bed contact), render (the picture), orient (turn the part to its best print orientation), rules and profiles.
 
