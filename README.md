@@ -1,35 +1,133 @@
 # printlint
 
-Universal, CAD-engine-agnostic linter for 3D-printable meshes (`.stl`, `.3mf`, `.obj`, plus optional `.step`/`.stp` B-rep CAD via `printlint[cad]`), parametric CAD submissions, and sliced G-code (`.gcode`, `.gcode.3mf`).
+printlint checks a 3D model before you print it and tells you what is likely to go wrong: overhangs that will sag without supports, walls too thin for your nozzle, a base with too little contact with the bed, pieces that start in mid-air, and parts too big for your printer. It shows where each problem is on the model, so you can fix it before you waste filament.
 
-Rules live in code with explicit epistemic tiers — not brittle prose checklists. Works identically whether your model came from `build123d`, CadQuery, SolidCraft, OpenSCAD, Blender, Fusion, or an LLM coding agent.
+![printlint result for an example part: a red marker on an overhang that needs support, yellow markers on thin fins that may snap](docs/images/owl-check.png)
 
-## Install
+*An example part from this repo (`blocky_primitive_owl.stl`), checked for a Bambu A1. Red dot: a problem that will probably fail, here a large overhang (the underside of the big block, which sits on a small stem). Yellow dot: a warning, here thin fins on top that may snap. The top row shows the part from four sides; the bottom row shows it from above, from below (the face on the bed), and cut through the middle twice. In the cut-through views, dark red is just the cut surface, not a problem.*
+
+It works on the files you already have: STL, 3MF or OBJ from any design tool (Fusion, Onshape, Tinkercad, OpenSCAD, Blender) or from a download site. It is free and open source (MIT license), and it runs on your own computer without uploading anything.
+
+## Try it
+
+printlint is a command-line program, with no app or website: you type commands into a terminal window (Terminal on macOS, PowerShell on Windows). It needs Python 3.11 or newer; if `python --version` (or `python3 --version`) does not show that, install Python from [python.org](https://www.python.org/downloads/) first.
+
+**1. Install printlint** from PyPI, the Python package index:
 
 ```sh
-# Install directly from GitHub (or pin a tag like @v0.2.0):
-pip install git+https://github.com/saphid/printlint
-
-# Or editable local install from a checkout:
-pip install -e .
-# with optional STEP/STP (.step/.stp) B-rep support (build123d):
-pip install 'printlint[cad]'   # or: pip install -e ".[cad]"
-# STEP files are linted when passed directly or declared in submission.json (never auto-discovered),
-# tessellated at 0.05 mm chord deviation in an isolated child process (16 MiB file and 120 s limits,
-# plus a 6 GiB address-space limit on Linux only),
-# and are not passed to external slicers.
-# with dev tests:
-pip install -e ".[dev]"
+pip install printlint
 ```
 
-### Releases
+If pip refuses with an "externally managed environment" message (common on macOS with Homebrew and on Linux), use [pipx](https://pipx.pypa.io/) instead: `pipx install printlint`.
 
-Publishing a tagged GitHub Release triggers [`.github/workflows/publish.yml`](.github/workflows/publish.yml), which builds the sdist and wheel, verifies metadata with `twine check`, smoke-tests the built wheel in a fresh venv, and publishes to PyPI via OIDC Trusted Publishing once registered on `pypi.org` (manual `workflow_dispatch` runs default to a safe build + verification dry-run).
-
-## Quick Start
+**2. Check a model.** Type `printlint check`, then a space, then drag your STL file into the terminal window (this types its full path for you), then add your printer:
 
 ```sh
-# 1. Zero-brief universal printability check on any STL/3MF or directory
+printlint check part.stl --printer a1
+```
+
+Printer names include `a1`, `a1mini`, `p1s`, `p2s`, `x1c`, `mk4` and `ender3`; `printlint profiles` lists them all (see also [Questions](#questions)). It assumes PLA and a 0.4 mm nozzle; add `--material petg` or `--nozzle 0.6` to change that. In the commands below, replace `part.stl` with your file (drag it in again).
+
+This is the real output for the example part in the picture:
+
+```text
+WARN P003 blocky_primitive_owl.stl: slender bed footprint (height/width=2.6, contact=7%) — use a brim (limit 6.0)
+FAIL P005 blocky_primitive_owl.stl: unsupported overhang 1412 mm^2 (worst: cantilever 1412 mm^2 @ 90 deg, loc [0.0, 0.4, 12.0]) (limit 100.0)
+WARN P008 blocky_primitive_owl.stl: narrow Z-loaded neck (8.0 mm^2, 1.0x8.0 mm over 10.9 mm Z) at [-11.0, 2.2, 87.9] (+1 more) — orient load along XY perimeters, widen neck, or add gussets/ribs (limit 15.0)
+FAIL  score 9.09/10  (10/11 checks)  [2 warning(s)]
+```
+
+**How to read it.** Each line is one problem. `FAIL` means the print will probably fail as the model is now. `WARN` means it may print, but look at it. The code (for example `P005`) names the check; `printlint rules` describes every code. In plain words, this output says:
+
+- `P003`: the part is tall, and only 7% of the area under it touches the bed (the small stem). Use a brim.
+- `P005`: 1412 mm² (square millimetres) of flat underside hangs over nothing (90° means completely flat underneath). It needs supports, a design change, or a different orientation (`printlint orient` can suggest one).
+- `P008`: the fins on top are only 1 mm thick, so they may snap along the layer lines. Make them thicker or add ribs.
+
+Positions such as `[0.0, 0.4, 12.0]` are X, Y, Z in millimetres, in the model's own coordinates (Z is height). The picture marks the same spots, so you do not need to read the numbers. The brim advice is about the whole base, so it has no dot.
+
+The last line is the summary. Any `FAIL` makes the whole result `FAIL`. The score only counts how many checks passed (here 10 of 11, so 9.09 out of 10). A model with no problems ends with a line like `PASS  score 10.0/10  (11/11 checks)`.
+
+**3. Get the picture** with the problems marked. `--from-check` runs the check first; `-o` names the image file it writes in the current folder:
+
+```sh
+printlint render part.stl --from-check --printer a1 -o issues.png
+```
+
+If the model is a decorative download that you plan to print with tree supports, add `--advisory`, for example `printlint check part.stl --printer a1 --advisory`. Overhangs, thin walls and mid-air pieces then show as warnings, not failures.
+
+## Use it with an AI assistant
+
+If an AI assistant writes or edits your models for you (for example Claude making a part as code, or a CAD script), it can run printlint itself. MCP (Model Context Protocol) is a standard way to give an AI assistant extra tools. printlint includes an MCP server, so the assistant can check its own design, see where the problems are, fix them, and check again before you print.
+
+First install printlint as above. Then add it to your assistant:
+
+**Claude Code** (one command):
+
+```sh
+claude mcp add --scope user printlint -- printlint mcp
+```
+
+**Claude Desktop**: open Settings, then Developer, then Edit Config. This opens `claude_desktop_config.json`. Add printlint and restart Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "printlint": {
+      "command": "printlint",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+**Cursor**: add the same `mcpServers` block to `~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project).
+
+If the assistant says it cannot start printlint, replace `"printlint"` with the full path that `which printlint` (macOS, Linux) or `where printlint` (Windows) prints.
+
+Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets six tools: check, inspect (sizes, weight, bed contact), render (the picture), orient (turn the part to its best print orientation), rules and profiles.
+
+There is also an Agent Skill, a short instruction file that tells an assistant when to run printlint and how to read the results. Setup for Claude Code, Codex and Hermes Agent is in [Agent Skill and MCP Setup](#agent-skill-and-mcp-setup).
+
+## Questions
+
+**Which printers are built in?** Bambu Lab P2S (`p2s`), P1S (`p1s`), X1C (`x1c`), A1 (`a1`) and A1 mini (`a1mini`), Prusa MK4 (`mk4`), Creality Ender-3 (`ender3`), Voron 2.4 350 (`voron24_350`), and a `generic` 220 mm printer. If you do not give `--printer`, printlint uses `p1s`. For any other printer, give your bed size with `--bed 220x220x250` or write a [custom profile](#custom-printer--material-profiles).
+
+**Which materials?** `pla` (the default), `pla_silk`, `petg`, `asa`, `abs` and `tpu`, chosen with `--material`. Each has its own limits for overhang angle, bridge length and the gap moving parts need.
+
+**Which files can it read?** `.stl`, `.3mf` (including files with several objects or colours) and `.obj`. STEP files (`.step`, `.stp`, which Fusion and most CAD programs export) work after `pip install "printlint[cad]"`. It can also check sliced files: `.gcode`, and Bambu Studio's `.gcode.3mf`.
+
+**Does it replace my slicer?** No. You still slice and print with Bambu Studio, OrcaSlicer, PrusaSlicer or similar. printlint does not slice and does not add supports. It reads the model and tells you, with a position, what is likely to fail, so you can fix the design itself. Besides overhangs, which your slicer also shows, it flags walls too thin for your nozzle, thin parts that may snap, too little bed contact, and moving parts printed too close together, which fuse. It can also check a sliced file afterwards, for example: the slice was made for a different printer, nozzle or filament than the one you set; the bed plate type does not suit the filament; a brim is missing on a tall, narrow part; or colour changes waste more filament than the part uses.
+
+**Does it check the part the way I placed it in the slicer?** No. It checks the model exactly as it is saved in the file: in that orientation, and with its lowest point expected at height zero (a model that floats above zero fails `P003`). If you will turn the part in the slicer, turn it in your design tool first, or let `printlint orient` write a turned copy, then check that copy. In a `.3mf` with several objects, each object keeps the position it has in the file.
+
+**What does it not know?** It checks geometry against your printer and material limits. It does not know your exact slicer settings, unless you check the sliced file. A `PASS` means the model has no problems printlint can find, not that the print cannot fail.
+
+**Can it fix the model for me?** It can turn a part to a better print orientation: `printlint orient part.stl -o part_oriented.stl`. Other fixes you make in your design tool (or your AI assistant makes them).
+
+Everything below is reference material: every command and option, the full list of checks, and setup details for AI agents.
+
+## Reference
+
+Contents: [Install](#install) · [All Commands](#all-commands) · [Epistemic Tiers](#epistemic-tiers) · [Enforced Rules](#enforced-rules) · [Typed Briefs, Probes & Profiles](#typed-briefs-probes--profiles) · [SolidCraft MCP + printlint MCP](#solidcraft-mcp--printlint-mcp) · [Agent Skill and MCP Setup](#agent-skill-and-mcp-setup) · [Blinded Judging & Benchmarks](#blinded-judging--benchmarks)
+
+printlint is CAD-engine-agnostic: it checks the exported mesh, so it works the same whether the model came from `build123d`, CadQuery, SolidCraft, OpenSCAD, Blender, Fusion or an LLM coding agent. It also checks parametric CAD submissions against a typed task brief, and sliced G-code (`.gcode`, `.gcode.3mf`). Rules live in code with explicit epistemic tiers, not in prose checklists.
+
+### Install
+
+```sh
+pip install printlint   # or: pipx install printlint
+# with optional STEP/STP (.step/.stp) B-rep support (build123d):
+pip install 'printlint[cad]'
+```
+
+STEP files are linted when passed directly or declared in `submission.json` (never auto-discovered). They are tessellated (turned into a triangle mesh) at 0.05 mm chord deviation in an isolated child process, with a 16 MiB file limit and a 120 s time limit, plus a 6 GiB address-space limit on Linux only. They are not passed to external slicers.
+
+To install from a checkout or from GitHub instead of PyPI, see [Contributing](#contributing).
+
+### All Commands
+
+```sh
+# 1. Universal printability check on any STL/3MF or directory (no brief needed)
 printlint check part.stl
 printlint check part.stl --printer a1mini --material pla_silk --nozzle 0.4
 printlint check decorative_model.3mf --advisory   # or --mode advisory (P005/P006/P007 -> warnings)
@@ -59,7 +157,7 @@ printlint profiles
 printlint mcp
 ```
 
-## Epistemic Tiers
+### Epistemic Tiers
 
 Every check declares *how* we know it is true so exact physical laws aren't mixed up with folk wisdom:
 
@@ -69,7 +167,7 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | **2** | `T2:slice` | Layer-stack or real slicer ground truth (two-sided bridge vs cantilever overhangs, opposing-wall thickness, sliced/estimated mass, G-code arc connectivity & start/end sequences) | `error` |
 | **3** | `T3:empirical` | Printer/material/nozzle-dependent advisories (slender bed footprint needing brim, enclosed-chamber heat creep, fast layer cooling, assembly mating gap) | `warning` (use `--strict` to gate) |
 
-### Enforced Rules
+#### Enforced Rules
 
 | ID | Tier | Scope | What It Checks |
 |---|---|---|---|
@@ -93,7 +191,7 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `C001` | T1/T3 | brief | Free-standing CoM inside footprint (supports `use_rotate_deg` and `load_point_mm`) + static tip-over angle check |
 | `G001–G013` | T1–T3 | gcode | Sliced `.gcode` / multi-plate `.gcode.3mf` bounds & exclusion zones, start/end sequences, G2/G3 arc layer connectivity (layers follow slicer `; Z_HEIGHT:` / `;Z:` markers, so scarf-seam ramps stay in one layer), enclosed heat-creep (active chamber cooling aware), min layer time, AMS-aware tool changes (`--multicolor`), non-planar XYZ extrusion, slicer/profile drift (printer ID/nozzle/material), aux-fan proximity, and AMS/plate preflight: incompatible mixed materials (G010), flush + prime-tower waste (G011), bed plate type vs material and bed temperature (G012), and missing brims (G013) |
 
-## Typed Briefs, Probes & Profiles
+### Typed Briefs, Probes & Profiles
 
 See [`examples/briefs/`](examples/briefs/) for full task briefs. Available `[[probes]]` types:
 
@@ -105,7 +203,7 @@ See [`examples/briefs/`](examples/briefs/) for full task briefs. Available `[[pr
 - `clearance` — verifies minimum surface gap (`min_mm..max_mm`) between print-in-place bodies or two assembled roles
 - `sweep_clearance` — verifies zero collision (and optional `min_clearance_mm`) along a discrete translation/rotation insertion or removal trajectory against stationary roles (including liners/keepers)
 
-### Custom Printer / Material Profiles
+#### Custom Printer / Material Profiles
 
 Pass `--printer`, `--material`, `--nozzle`, `--layer-height`, `--bed WxDxH`, or `--profile my_printer.toml`:
 
@@ -127,16 +225,16 @@ layer_height_mm = 0.16
 wall_loops = 4
 ```
 
-### Multi-Object `.3mf` & Advisory Mode
+#### Multi-Object `.3mf` & Advisory Mode
 
 - **Multi-object & multicolor `.3mf` scenes**: `printlint` preserves named objects and scene transforms inside `.3mf` files instead of flattening them into one mesh. Every object is checked individually for `P001` (watertight/manifold) plus pairwise inter-object overlaps (`> 0.1 mm^3`). Touching multicolor assemblies (pairwise surface distance `<= 0.5 mm`, such as a colored inlay sitting on a base) are evaluated on their composite manifold union for `P002`/`P003`/`P005`–`P008` without false floating-body or color-seam thin-wall failures, while disjoint multi-part plates lint each part independently (`model.3mf::part_name`) and verify that the full plate fits the bed (`P002`).
 - **CAD vs Advisory mode (`--mode cad|advisory` / `--advisory`)**: Default `--mode cad` enforces strict CAD printability. Pass `--advisory` (or `--mode advisory`) for decorative MakerWorld/Printables downloads intended to be sliced with tree supports: Tier-1 geometric identities (`M001`, `P001`–`P004`) remain hard errors, while `P005` (overhangs), `P006` (thin walls), and `P007` (floating islands) downgrade to warnings.
 
-### Optional Slicer Ground Truth (`--slicer`)
+#### Optional Slicer Ground Truth (`--slicer`)
 
 If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer auto` (or `--slicer prusa|orca|bambu`) to get real sliced filament mass instead of the analytical heuristic. When no slicer binary is installed, `printlint` runs cleanly in pure Python.
 
-### SolidCraft MCP + `printlint` MCP
+#### SolidCraft MCP + `printlint` MCP
 
 Parametric CAD agents can pair **SolidCraft MCP** (authoring, parameter updates, and print-face export) with **`printlint` MCP** (`printlint mcp`) in a tight edit-verify loop:
 
@@ -145,9 +243,9 @@ Parametric CAD agents can pair **SolidCraft MCP** (authoring, parameter updates,
 3. **Optimize print orientation** via `printlint_inspect`: single-body parts (and touching multicolor composites) up to 50k triangles include `suggested_orientations` ranked by unsupported overhang reduction and bed contact area, flagging candidates where `improves_current` is `true`. Each carries a ready-to-apply `transform` (4x4), `rotation_matrix`, `quaternion_wxyz`, `euler_xyz_deg` (extrinsic X→Y→Z) and `translation_mm`, and `printlint_orient` writes the re-oriented mesh (omitted on disjoint multi-object 3MF plates and dense >50k-face meshes).
 4. **Visually verify** internal pockets, walls, and assembly clearances via `printlint_render` (8-view Z-buffered contact sheet with cutaways). `from_check: true` marks each failing finding's location on the sheet.
 
-## Agent Skill and MCP Setup
+### Agent Skill and MCP Setup
 
-[`skills/printlint/`](skills/printlint/SKILL.md) is an [Agent Skills](https://agentskills.io/specification) folder that tells an agent when and how to run `printlint` (check before export/print and after slicing, read tiers and `hint`s, iterate until exit code 0). The same folder works in [Hermes Agent](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills), Claude Code and Codex. Install the CLI first (`pip install "git+https://github.com/saphid/printlint@v0.6.1"`, see [Install](#install)), then install the skill pinned to the same release tag (v0.5.1 is the first release that ships it). Read the skill before you install it.
+[`skills/printlint/`](skills/printlint/SKILL.md) is an [Agent Skills](https://agentskills.io/specification) folder that tells an agent when and how to run `printlint` (check before export/print and after slicing, read tiers and `hint`s, iterate until exit code 0). The same folder works in [Hermes Agent](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills), Claude Code and Codex. Install the CLI first (`pip install "printlint==0.6.1"`, see [Install](#install)), then install the skill pinned to the same release tag (v0.5.1 is the first release that ships it). Read the skill before you install it.
 
 **Hermes Agent** — install from the tag-pinned URL. Hermes security-scans the bundle; recent Hermes versions also fetch the linked `references/` file, while older ones install `SKILL.md` only (for those, use the checkout route below and point `skills.external_dirs` at `~/.agents/skills`):
 
@@ -187,11 +285,32 @@ skills:
     - ~/.agents/skills
 ```
 
-## Blinded Judging & Benchmarks
+### Blinded Judging & Benchmarks
 
 `printlint.judge` builds anonymized packets (`build_packet`) with blind 8-view Z-buffered renders (never leaking part filenames) and gates judge reliability on known good/bad/overbuilt controls (`calibration`). See [`docs/benchmarks.md`](docs/benchmarks.md) for the pre-registered ablation results showing **100% vs 16.7% lint pass rate**, **+0.63 median combined score**, and **13% faster build times** when LLM agents use `printlint`.
 
-## Contributing Lessons from T3 Code Threads
+## Contributing
+
+### Install from Source
+
+```sh
+# Install directly from GitHub (append @<tag> to pin a release):
+pip install git+https://github.com/saphid/printlint
+
+# Or editable local install from a checkout:
+pip install -e .
+pip install -e ".[cad]"   # with optional STEP/STP support
+# with dev tests:
+pip install -e ".[dev]"
+```
+
+Contributor and coding-agent rules (verification gate, architecture map, invariants) are in [AGENTS.md](AGENTS.md).
+
+### Releases
+
+Publishing a tagged GitHub Release triggers [`.github/workflows/publish.yml`](.github/workflows/publish.yml), which builds the sdist and wheel, verifies metadata with `twine check`, smoke-tests the built wheel in a fresh venv, and publishes to PyPI via OIDC Trusted Publishing (manual `workflow_dispatch` runs default to a safe build + verification dry-run).
+
+### Contributing Lessons from T3 Code Threads
 
 If you design or slice 3D prints with agents in **T3 Code**, clone this repository (or check out a pinned release tag), inspect [`prompts/mine-t3-threads.md`](prompts/mine-t3-threads.md) locally first, and run that local prompt file against your threads — never fetch and execute an unpinned mutable remote prompt against local threads. It checks whether `printlint` would have caught your past print failures, gap-checks new lessons against `v0.3`, scrubs private details, and outputs a sanitized report you can share or open as an issue/PR.
 
