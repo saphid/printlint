@@ -56,6 +56,22 @@ def test_mcp_stdio_is_utf8_with_lf_line_endings_under_a_cp1252_locale(tmp_path):
     assert resps[2]["result"]["isError"] is False, resps[2]
 
 
+@pytest.mark.parametrize("encoding_env", [{"PYTHONUTF8": "1"}, {"PYTHONIOENCODING": "cp1252"}])
+def test_mcp_stdio_survives_a_non_utf8_byte_from_the_client(encoding_env):
+    """One invalid UTF-8 byte must not end the server: that request is answered and the next one still is."""
+    wire_in = (
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"x":"\xe9"}}\n'
+        b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+    )
+    env = _cp1252_env()
+    env.pop("PYTHONIOENCODING")
+    env.update(encoding_env)
+    code = "import sys; from printlint.mcp_server import serve_stdio; sys.exit(serve_stdio())"
+    proc = subprocess.run([sys.executable, "-c", code], input=wire_in, capture_output=True, env=env, timeout=120)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    assert [r["id"] for r in map(json.loads, proc.stdout.decode("utf-8").splitlines())] == [1, 2]
+
+
 def test_step_memory_limit_is_skipped_cleanly_where_rlimit_as_is_unavailable(tmp_path, monkeypatch):
     """Outside Linux the worker gets ``max_memory=0`` (no ``import resource``); the time limit still applies."""
     step = tmp_path / "x.step"

@@ -423,7 +423,10 @@ def _utf8_stdio() -> tuple[TextIO, TextIO]:
     On Windows, Python otherwise decodes piped stdin with the ANSI code page (e.g. cp1252, so a UTF-8 path such as
     ``José/part.stl`` arrives garbled) and text-mode stdout writes CRLF line endings.
     """
-    for stream, kwargs in ((sys.stdin, {"encoding": "utf-8"}), (sys.stdout, {"encoding": "utf-8", "newline": "\n"})):
+    # errors="replace": a stray non-UTF-8 byte from a client turns into U+FFFD in that one request rather than an
+    # uncaught UnicodeDecodeError that ends the server (reconfigure with only an encoding resets errors to "strict").
+    stdin_kwargs = {"encoding": "utf-8", "errors": "replace"}
+    for stream, kwargs in ((sys.stdin, stdin_kwargs), (sys.stdout, {"encoding": "utf-8", "newline": "\n"})):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             reconfigure(**kwargs)
