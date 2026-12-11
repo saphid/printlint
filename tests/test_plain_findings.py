@@ -1,0 +1,211 @@
+"""Plain-language findings (#20) and the raised-part P003 message plus `orient --seat` (#21)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import numpy as np
+import pytest
+import trimesh
+
+from printlint import check
+from printlint.cli import main as cli_main
+from printlint.orient import orient
+from printlint.plain import area, mm, num, orient_cmd, where, words
+
+FIX = Path(__file__).parent / "fixtures"
+OWL = FIX / "blocky_owl" / "blocky_primitive_owl.stl"
+
+
+def _raised_owl(tmp_path: Path, dz: float = 60.0) -> Path:
+    m = trimesh.load(OWL, force="mesh")
+    m.apply_translation([0.0, 0.0, dz])
+    out = tmp_path / "owl_raised.stl"
+    m.export(out)
+    return out
+
+
+def test_plain_helpers():
+    assert num(62.664) == "62.7" and num(880.4) == "880" and num(3.0) == "3" and num(0.45) == "0.45" and num(-0.001) == "0"
+    assert mm(0.0) == "0 mm"
+    lo, hi = (0.0, 0.0, 0.0), (100.0, 100.0, 100.0)
+    assert where((95.0, 95.0, 95.0), lo, hi).startswith("at the top of the part (95 mm above its base), toward the back-right (seen from the front)")
+    assert where((50.0, 5.0, 0.2), lo, hi).startswith("at the bottom of the part, toward the front")
+    assert where((50.0, 50.0, 50.0), lo, hi).startswith("about halfway up the part (50 mm above its base), in the middle")
+    assert where((50.0, 50.0, 50.0), lo, hi).endswith("[position in the model file: X 50, Y 50, Z 50]")
+    assert where((200.0, 200.0, 1.4), (100.0, 100.0, 0.2), (210.0, 210.0, 1.4), layer=True).endswith(
+        "1.4 mm above the bed, toward the back-right (seen from the front) [bed position X 200, Y 200]"
+    )
+    assert area(1412.0) == "1412 mm² (about 38 x 38 mm)" and area(1.0) == "1 mm²"
+    assert where(None, lo, hi) == ""
+    assert orient_cmd("a b.step::Body", seat=True) == 'printlint orient "a b.step" --seat -o a b_on_bed.stl'
+    assert orient_cmd("part.3mf") == "printlint orient part.3mf -o part_oriented.3mf"
+
+
+def test_p003_raised_part_still_fails_names_offset_fix_and_seated_contact(tmp_path):
+    raised = _raised_owl(tmp_path)
+    rep = check(raised)
+    assert rep.by_check["P003"] is False  # owner decision: a part saved above the bed stays a failure
+    p003 = next(f for f in rep.findings if f.rule == "P003" and not f.ok)
+    # Exact numbers stay in the technical message and hint
+    assert p003.message.startswith("z_min=60.000 mm, bed contact 100 mm^2")
+    assert p003.hint is not None and p003.hint["z_min_mm"] == 60.0 and p003.hint["translate_z_mm"] == -60.0
+    assert p003.hint["bed_contact_mm2"] == 100.0 and p003.hint["seated_contact_ok"] is True
+    # Plain words: the offset, that slicers may not fix it, the seated contact, and the fix command
+    assert p003.plain is not None and p003.fix is not None
+    assert "saved 60 mm above the print bed" in p003.plain
+    assert "not all do" in p003.plain
+    assert "base touches 100 mm², which is enough to stick" in p003.plain
+    assert "add a brim" in p003.plain  # the seated owl would get P003's brim advisory, so the raised message keeps it
+    assert "check it sits on the plate" in p003.fix and "Z=0" in p003.fix and "printlint orient owl_raised.stl --seat -o owl_raised_on_bed.stl" in p003.fix
+
+
+def test_p003_raised_part_with_poor_base_says_so(tmp_path):
+    # A cone point-down, raised: seating it would still give almost no contact, so the fix must re-orient.
+    cone = trimesh.creation.cone(radius=15.0, height=30.0, sections=48)
+    cone.apply_transform(trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0]))
+    cone.apply_translation([0.0, 0.0, 40.0 - cone.bounds[0][2]])
+    path = tmp_path / "cone.stl"
+    cone.export(path)
+    p003 = next(f for f in check(path).findings if f.rule == "P003" and not f.ok)
+    assert p003.plain is not None and p003.fix is not None
+    assert "saved 40 mm above the print bed" in p003.plain and "Even on the bed" in p003.plain
+    assert "--seat" not in p003.fix and "printlint orient cone.stl" in p003.fix
+    assert p003.hint is not None and p003.hint["seated_contact_ok"] is False
+
+
+def test_orient_seat_keeps_orientation_and_sits_on_bed(tmp_path):
+    raised = _raised_owl(tmp_path)
+    out = tmp_path / "owl_on_bed.stl"
+    res = orient(raised, out, seat=True)
+    assert res["seat"] is True and res["chosen"]["tilt_from_current_deg"] == 0.0
+    assert res["chosen"]["translation_mm"] == [0.0, 0.0, -60.0]
+    src = trimesh.load(raised, force="mesh")
+    got = trimesh.load(out, force="mesh")
+    assert abs(float(got.bounds[0][2])) < 1e-6
+    np.testing.assert_allclose(got.bounds, src.bounds - np.array([0.0, 0.0, 60.0]), atol=1e-5)
+    # Seated copy passes the hard P003 check (as the original on-bed owl does)
+    assert check(out).by_check["P003"] is True
+    with pytest.raises(ValueError, match="seat"):
+        orient(raised, None, seat=True, index=1)
+
+
+def test_orient_default_keeps_orientation_when_current_is_best(tmp_path):
+    slab = trimesh.creation.box(extents=(40.0, 30.0, 6.0))
+    slab.apply_translation([5.0, -3.0, 25.0 - slab.bounds[0][2]])
+    src = tmp_path / "slab.stl"
+    slab.export(src)
+    out = tmp_path / "slab_on_bed.stl"
+    res = orient(src, out)
+    assert res["chosen"]["tilt_from_current_deg"] == 0.0
+    got = trimesh.load(out, force="mesh")
+    np.testing.assert_allclose(got.bounds, slab.bounds - np.array([0.0, 0.0, 25.0]), atol=1e-5)
+
+
+def test_cli_orient_seat(tmp_path, capsys):
+    raised = _raised_owl(tmp_path)
+    out = tmp_path / "seated.stl"
+    assert cli_main(["orient", str(raised), "--seat", "-o", str(out)]) == 0
+    assert "current orientation, seated on the bed" in capsys.readouterr().out
+    assert abs(float(trimesh.load(out, force="mesh").bounds[0][2])) < 1e-6
+    assert cli_main(["orient", str(raised), "--seat", "--index", "1"]) == 2
+
+
+def test_cli_human_report_is_plain_with_details_on_request(tmp_path, capsys):
+    raised = _raised_owl(tmp_path)
+    assert cli_main(["check", str(raised)]) == 1
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    p003 = next(i for i, ln in enumerate(lines) if ln.startswith("FAIL P003 owl_raised.stl: "))
+    assert "saved 60 mm above the print bed" in lines[p003]
+    assert lines[p003 + 1].startswith("     Fix: ")
+    assert "z_min=" not in out and "Details:" not in out  # technical lines only with --details
+    assert lines[-1] == (
+        "FAIL: 2 problems that will probably make the print fail, 1 thing to check."
+        " Score 8.2/10 (9 of 11 checks passed; things to check do not lower it)."
+    )
+
+    assert cli_main(["check", str(raised), "--details"]) == 1
+    detailed = capsys.readouterr().out.splitlines()
+    p003 = next(i for i, ln in enumerate(detailed) if ln.startswith("FAIL P003 "))
+    assert detailed[p003 + 2] == "     Details: z_min=60.000 mm, bed contact 100 mm^2 (limit 50.0)"
+
+
+def test_summary_line_pass_and_strict(tmp_path, capsys):
+    slab = trimesh.creation.box(extents=(40.0, 30.0, 6.0))
+    slab.apply_translation([0.0, 0.0, -slab.bounds[0][2]])
+    path = tmp_path / "slab.stl"
+    slab.export(path)
+    assert cli_main(["check", str(path)]) == 0
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert last.startswith("PASS: nothing that should make the print fail. Score 10/10 (") and "lower it" not in last
+
+    assert cli_main(["check", str(OWL), "--advisory", "--supports", "--strict"]) == 1
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert last.startswith("FAIL: nothing that should make the print fail, ") and "(--strict counts these as failures)" in last
+
+
+def test_json_keeps_old_fields_and_adds_plain_and_fix(tmp_path, capsys):
+    raised = _raised_owl(tmp_path)
+    assert cli_main(["check", str(raised), "--json"]) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert set(data) == {"passed", "score", "checks", "warnings", "metrics", "findings"}
+    for fd in data["findings"]:
+        assert {"rule", "ok", "message", "part", "value", "limit", "severity", "tier", "location"} <= set(fd)
+        if fd["ok"]:
+            assert "plain" not in fd and "fix" not in fd
+        else:
+            assert fd["plain"] and fd["fix"]
+    p003 = next(fd for fd in data["findings"] if fd["rule"] == "P003")
+    assert p003["message"].startswith("z_min=60.000 mm") and p003["value"] == 100.0 and p003["limit"] == 50.0
+
+
+def _gcode(tmp_path: Path) -> Path:
+    lines = ["G90", "M83", "T0", "T1"]
+    for i in range(6):
+        z = round(0.2 + i * 0.2, 2)
+        lines += [f";Z:{z}", ";TYPE:Outer wall", f"G0 X120.0 Y100.0 Z{z} F6000", "G2 X120.0 Y100.0 I-20.0 J0.0 E1.2 F1200"]
+    lines += [";Z:1.4", ";TYPE:Support"]
+    for k in range(10):
+        lines += [f"G0 X{200.0 + k * 0.8:.1f} Y200.0 Z1.4 F6000", f"G1 X{200.6 + k * 0.8:.1f} Y200.0 E0.05 F1200"]
+    gc = tmp_path / "bad.gcode"
+    gc.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return gc
+
+
+def _floating_body(tmp_path: Path) -> Path:
+    base = trimesh.creation.box(extents=(30.0, 30.0, 4.0))
+    base.apply_translation([0.0, 0.0, 2.0])
+    island = trimesh.creation.box(extents=(6.0, 6.0, 6.0))
+    island.apply_translation([0.0, 0.0, 20.0])
+    path = tmp_path / "floating.stl"
+    trimesh.util.concatenate([base, island]).export(path)
+    return path
+
+
+def test_every_failing_finding_has_plain_words(tmp_path):
+    """Sweep fixtures that trip many mesh and G-code rules; every failing finding must say what, where and fix."""
+    crash = tmp_path / "crash.gcode"
+    crash.write_text("G90\nM83\nG28\nG0 X20 Y20 Z-2.0\nG1 X50 Y20 E1.0\nM104 S0\nM84\n", encoding="utf-8")
+    hinge = tmp_path / "hinge"
+    shutil.copytree(FIX / "pip_hinge_clip", hinge)
+    reports = [
+        check(OWL),
+        check(_raised_owl(tmp_path)),
+        check(_floating_body(tmp_path)),
+        check(_gcode(tmp_path), printer="p1s", material="pla_silk"),
+        check(crash, printer="p1s", material="pla"),
+        check(hinge, FIX / "pip_hinge_clip" / "brief.toml"),
+        check(OWL, FIX / "blocky_owl" / "brief.toml"),
+    ]
+    seen: set[str] = set()
+    for rep in reports:
+        for f in rep.findings:
+            if f.ok:
+                continue
+            plain, fix = words(f)
+            assert plain and fix, f"{f.rule} has no plain words: {f.message}"
+            seen.add(f.rule)
+    assert {"P003", "P004", "P005", "P008", "G001", "G002", "G003", "G006"} <= seen, seen

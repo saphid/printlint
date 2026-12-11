@@ -149,6 +149,11 @@ TOOLS: list[dict[str, Any]] = [
                 "target": {"type": "string", "description": "Path to .stl/.3mf/.obj (or .step/.stp with printlint[cad])"},
                 "out": {"type": "string", "description": "Write the re-oriented mesh here (.stl/.obj/.ply/.3mf); omit to only report"},
                 "index": {"type": "integer", "minimum": 0, "default": 0, "description": "Ranked suggestion to apply (0 = best)"},
+                "seat": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Keep the current orientation and only move the part onto the bed (Z=0); do not combine with index",
+                },
                 "printer": {"type": "string"},
                 "material": {"type": "string"},
                 "profile": {"type": "string"},
@@ -286,6 +291,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             printer=args.get("printer"),
             material=args.get("material"),
             profile_file=args.get("profile"),
+            seat=bool(args.get("seat", False)),
         )
     if name == "printlint_inspect":
         bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None

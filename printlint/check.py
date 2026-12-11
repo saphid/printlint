@@ -14,6 +14,7 @@ from .geometry import (
     min_footprint_rect,
     suggest_print_orientations,
 )
+from .plain import words
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
 from .rules import _ORIENT_FACE_CAP, Context, Finding, estimate_mass_g, eval_targets, load_scene_meshes, run_rules, scene_manifold_status
@@ -60,8 +61,11 @@ class Report:
         serialized_findings: list[dict[str, Any]] = []
         for f in self.findings:
             fd = asdict(f)
-            if fd.get("hint") is None:
-                fd.pop("hint", None)
+            if not f.ok:
+                fd["plain"], fd["fix"] = words(f)
+            for key in ("hint", "plain", "fix"):
+                if fd.get(key) is None:
+                    fd.pop(key, None)
             serialized_findings.append(fd)
         return {
             "passed": self.passed,

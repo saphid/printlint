@@ -35,6 +35,7 @@ Shapes produced by printlint v0.6.2. Run `printlint rules --json` for the full r
   - `value` / `limit`: measured value and threshold. Units depend on the rule (mm, mm², degrees, or a fraction such as P006's thin-surface share), and may differ from how the message prints them (P006 `value` 0.0133 is shown as 1.3%).
   - `location`: `[x, y, z]` in mm (model coordinates) of the worst spot, or `null`.
   - `hint`: present only on some failures. Omitted otherwise.
+  - `plain` / `fix`: present on every failing finding. `plain` says in plain words what is wrong and where; `fix` says what to do. They are the text a person sees in the human report; quote them to a user instead of rewriting `message`. Omitted on passing findings.
 - Rule IDs ending in `000` (for example `M000`) are load/config errors: fix the input, not the model.
 
 ### `hint` keys by rule
@@ -42,7 +43,7 @@ Shapes produced by printlint v0.6.2. Run `printlint rules --json` for the full r
 | Rule | Keys | Use |
 |---|---|---|
 | P001 (object overlap in a 3MF) | `overlap_objects`, `overlap_mm3` | Separate or union the two named objects. |
-| P003 (bed contact / slender footprint) | `z_min_mm`, `translate_z_mm`, `bed_contact_mm2`, `min_contact_mm2`, and when found `rotate_to_face_normal`, `tilt_deg`, `contact_area_mm2`, `suggested_orientation` | Move the part by `translate_z_mm` so it sits on Z=0. For low contact, apply `suggested_orientation.transform` (same pose keys as `suggested_orientations[]`) or re-orient onto `rotate_to_face_normal`. |
+| P003 (bed contact / slender footprint) | `z_min_mm`, `translate_z_mm`, `bed_contact_mm2` (measured at the part's lowest point, so for a raised part it is the contact once seated), `min_contact_mm2`, `seated_contact_ok`, and when found `rotate_to_face_normal`, `tilt_deg`, `contact_area_mm2`, `suggested_orientation` | Move the part by `translate_z_mm` so it sits on Z=0 (`printlint orient <target> --seat -o out.stl` does this and keeps the orientation). For low contact, apply `suggested_orientation.transform` (same pose keys as `suggested_orientations[]`) or re-orient onto `rotate_to_face_normal`. |
 | P005 (overhang) | `worst_kind`, `worst_angle_deg`, `max_overhang_deg`, `unsupported_area_mm2`, `location` | Chamfer/fillet to at most `max_overhang_deg`, shorten the cantilever, or re-orient. |
 | P006 (thin wall) | `min_thickness_mm`, `required_mm`, `deficit_mm`, `location` | Raise thin walls to `required_mm`, starting at `location` (may be `null`). `deficit_mm` is only the gap at the thinnest point; the rule passes when the thin share of the surface (`value`) is at most `0.02`. |
 | P009 (bodies too close) | `bodies`, `gap_mm`, `min_clearance_mm`, `widen_by_mm` | Widen the gap between the two named bodies by `widen_by_mm`, or join them. |

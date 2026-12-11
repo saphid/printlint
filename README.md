@@ -80,21 +80,24 @@ Printer names include `a1`, `a1mini`, `p1s`, `p2s`, `x1c`, `mk4` and `ender3`; `
 This is the real output for the example part in the picture:
 
 ```text
-WARN P003 blocky_primitive_owl.stl: slender bed footprint (height/width=2.6, contact=7%) — use a brim (limit 6.0)
-FAIL P005 blocky_primitive_owl.stl: unsupported overhang 1412 mm^2 (worst: cantilever 1412 mm^2 @ 90 deg, loc [0.0, 0.4, 12.0]) (limit 100.0)
-WARN P008 blocky_primitive_owl.stl: narrow Z-loaded neck (8.0 mm^2, 1.0x8.0 mm over 10.9 mm Z) at [-11.0, 2.2, 87.9] (+1 more) — orient load along XY perimeters, widen neck, or add gussets/ribs (limit 15.0)
-FAIL  score 9.09/10  (10/11 checks)  [2 warning(s)]
+WARN P003 blocky_primitive_owl.stl: The part is 92 mm tall but only a small base touches the bed (7% of the space it covers when seen from above), so it may wobble or get knocked loose while printing.
+     Fix: Add a brim in your slicer (a wide, thin rim on the first layer that holds the part down).
+FAIL P005 blocky_primitive_owl.stl: 1412 mm² (about 38 x 38 mm) of the part's underside hangs in the air with nothing below it, so it will sag or fail without supports. It is a flat ledge sticking straight out, near the bottom of the part (12 mm above its base), in the middle [position in the model file: X 0, Y 0, Z 12].
+     Fix: Turn on supports in your slicer, or turn the part so this surface faces up or lies on the bed (printlint orient blocky_primitive_owl.stl -o blocky_primitive_owl_oriented.stl finds the way up with the least overhang and puts it on the bed).
+WARN P008 blocky_primitive_owl.stl: A thin section (1 mm thick, 8 mm wide) may snap along a layer line, at the top of the part (87.9 mm above its base), toward the left (seen from the front) [position in the model file: X -11, Y 2, Z 88]. Another one is at the top of the part (87.9 mm above its base), toward the right (seen from the front) [position in the model file: X 11, Y 2, Z 88].
+     Fix: Make it thicker, or add a small brace where it joins the part. If you cannot change the model, printing the part on its side makes this spot stronger.
+FAIL: 1 problem that will probably make the print fail, 2 things to check. Score 9.1/10 (10 of 11 checks passed; things to check do not lower it).
 ```
 
-**How to read it.** Each line is one problem. `FAIL` means the print will probably fail as the model is now. `WARN` means it may print, but look at it. The code (for example `P005`) names the check; `printlint rules` describes every code. In plain words, this output says:
+**How to read it.** Each problem takes two lines. The first says what is wrong and where it is on the part; the line after `Fix:` says what to do. `FAIL` means the print will probably fail as the model is now. `WARN` means it may print, but check it. The code (for example `P005`) names the check, so you can look it up with `printlint rules` or search for it.
 
-- `P003`: the part is tall, and only 7% of the area under it touches the bed (the small stem). Use a brim.
-- `P005`: 1412 mm² (square millimetres) of flat underside hangs over nothing (90° means completely flat underneath). It needs supports, a design change, or a different orientation (`printlint orient` can suggest one).
-- `P008`: the fins on top are only 1 mm thick, so they may snap along the layer lines. Make them thicker or add ribs.
+Where a problem is, the words come first: "near the bottom", "toward the left (seen from the front)", as you look at the part from the front of the printer. The numbers in square brackets are the same spot as X, Y, Z in millimetres, in the model file's own coordinates. The picture marks the same spots, so you do not need to read the numbers. The brim advice is about the whole base, so it has no dot.
 
-Positions such as `[0.0, 0.4, 12.0]` are X, Y, Z in millimetres, in the model's own coordinates (Z is height). The picture marks the same spots, so you do not need to read the numbers. The brim advice is about the whole base, so it has no dot.
+The last line is the summary. Any `FAIL` makes the whole result `FAIL`. The score only counts how many checks passed (here 10 of 11, so 9.1 out of 10); warnings do not lower it. A model with no problems ends with a line like `PASS: nothing that should make the print fail. Score 10/10 (11 of 11 checks passed).`
 
-The last line is the summary. Any `FAIL` makes the whole result `FAIL`. The score only counts how many checks passed (here 10 of 11, so 9.09 out of 10). A model with no problems ends with a line like `PASS  score 10.0/10  (11/11 checks)`.
+For the exact measurements behind each line (areas, angles, limits), add `--details`. `--json` gives everything as data, for scripts and AI assistants.
+
+If the model is saved above the bed (common for CAD exports), `P003` says by how much. Many slicers drop it onto the bed for you, but not all do, so printlint still counts it as a problem. To write a copy that sits on the bed and keeps its orientation, run `printlint orient part.stl --seat -o part_on_bed.stl`.
 
 **3. Get the picture** with the problems marked. `--from-check` runs the check first; `-o` names the image file it writes in the current folder:
 
@@ -191,6 +194,7 @@ To install from a checkout or from GitHub instead of PyPI, see [Contributing](#c
 # 1. Universal printability check on any STL/3MF or directory (no brief needed)
 printlint check part.stl
 printlint check part.stl --printer a1mini --material pla_silk --nozzle 0.4
+printlint check part.stl --details   # also print each finding's exact measurements and limit
 printlint check decorative_model.3mf --advisory   # or --mode advisory (P005/P006/P007 -> warnings)
 
 # 2. Check a CAD submission against a typed task brief + clean rebuild verification
@@ -209,6 +213,7 @@ printlint check model.gcode.3mf --printer p2s --plate 2   # one plate of a multi
 
 # 5b. Write the part in its best print orientation (.stl/.obj/.ply/.3mf; 4x4 transform, quaternion and Euler angles in --json)
 printlint orient part.stl -o part_oriented.stl --json
+printlint orient part.stl --seat -o part_on_bed.stl   # keep the orientation, only move it onto the bed (Z=0)
 
 # 6. List every enforced rule (with epistemic tier) and built-in profiles
 printlint rules

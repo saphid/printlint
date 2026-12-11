@@ -8,8 +8,9 @@ import sys
 from typing import Any
 
 from ._version import __version__
-from .check import check, inspect_target
+from .check import Report, check, inspect_target
 from .geometry import face_cap
+from .plain import plural, words
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
@@ -136,6 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_plate_and_faces(c)
     c.add_argument("--strict", action="store_true", help="treat warnings as failures (exit non-zero)")
     c.add_argument("--json", action="store_true", help="emit structured JSON report")
+    c.add_argument("--details", action="store_true", help="also print each finding's exact measurements and limit")
 
     i = sp.add_parser("inspect", help="measure extents, volume, mass, bed contact, overhangs, or G-code metadata")
     i.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad]), directory, or .gcode/.gcode.3mf")
@@ -167,6 +169,11 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad])")
     o.add_argument("-o", "--out", default=None, help="write the re-oriented mesh here (.stl/.obj/.ply/.3mf); omit to only report")
     o.add_argument("--index", type=int, default=0, help="which ranked suggestion to apply (0 = best)")
+    o.add_argument(
+        "--seat",
+        action="store_true",
+        help="keep the current orientation and only move the part so it sits on the bed (Z=0)",
+    )
     o.add_argument("--printer", default=None)
     o.add_argument("--material", default=None)
     o.add_argument("--profile", default=None)
@@ -242,7 +249,9 @@ def _main(a: argparse.Namespace) -> int:
         from .orient import orient
 
         try:
-            res = orient(a.target, a.out, index=a.index, printer=a.printer, material=a.material, profile_file=a.profile)
+            res = orient(
+                a.target, a.out, index=a.index, printer=a.printer, material=a.material, profile_file=a.profile, seat=a.seat
+            )
         except (SpecError, ValueError, OSError) as e:
             print(f"orient error: {e}", file=sys.stderr)
             return 2
@@ -250,8 +259,9 @@ def _main(a: argparse.Namespace) -> int:
             print(json.dumps(res, indent=2))
         else:
             ch = res["chosen"]
+            pose = "current orientation, seated on the bed" if res["seat"] else f"suggestion {res['index']}"
             print(
-                f"{res['source']}: suggestion {res['index']} normal {ch['normal']} -> "
+                f"{res['source']}: {pose} normal {ch['normal']} -> "
                 f"bed contact {ch['bed_contact_mm2']} mm^2, overhang {ch['unsupported_overhang_mm2']} mm^2, "
                 f"euler_xyz_deg {ch['euler_xyz_deg']}, translation_mm {ch['translation_mm']}"
             )
@@ -341,19 +351,45 @@ def _main(a: argparse.Namespace) -> int:
     if a.json:
         print(json.dumps(rep.to_dict(), indent=2))
     else:
-        for f in rep.findings:
-            if not f.ok:
-                tag = "FAIL" if f.severity == "error" else "WARN"
-                lim = f" (limit {f.limit})" if f.limit is not None else ""
-                part_s = f" {f.part}" if f.part else ""
-                print(f"{tag} {f.rule}{part_s}: {f.message}{lim}")
-        n_warn = sum(1 for w in rep.warnings if not w.ok)
-        warn_s = f"  [{n_warn} warning(s)]" if n_warn else ""
-        print(
-            f"{'PASS' if passed else 'FAIL'}  score {rep.score}/10  "
-            f"({sum(rep.by_check.values())}/{len(rep.by_check)} checks){warn_s}"
-        )
+        _print_report(rep, passed, details=a.details)
     return 0 if passed else 1
+
+
+def _print_report(rep: Report, passed: bool, *, details: bool) -> None:
+    """Human report: per finding, what is wrong and where, then what to do; then a plain summary line."""
+    for f in rep.findings:
+        if f.ok:
+            continue
+        tag = "FAIL" if f.severity == "error" else "WARN"
+        part_s = f" {f.part}" if f.part else ""
+        technical = f"{f.message}{f' (limit {f.limit})' if f.limit is not None else ''}"
+        plain, fix = words(f)
+        if plain is None:
+            print(f"{tag} {f.rule}{part_s}: {technical}")
+            continue
+        print(f"{tag} {f.rule}{part_s}: {plain}")
+        if fix:
+            print(f"     Fix: {fix}")
+        if details:
+            print(f"     Details: {technical}")
+    print(_summary_line(rep, passed))
+
+
+def _summary_line(rep: Report, passed: bool) -> str:
+    n_fail = sum(1 for f in rep.errors if not f.ok)
+    n_warn = sum(1 for w in rep.warnings if not w.ok)
+    if n_fail:
+        found = f"{plural(n_fail, 'problem')} that will probably make the print fail"
+    else:
+        found = "nothing that should make the print fail"
+    if n_warn:
+        found += f", {plural(n_warn, 'thing')} to check"
+        if not passed and not n_fail:
+            found += " (--strict counts these as failures)"
+    checks = rep.by_check
+    score = f"{round(rep.score, 1):g}"
+    note = "; things to check do not lower it" if n_warn else ""
+    return f"{'PASS' if passed else 'FAIL'}: {found}. Score {score}/10 ({sum(checks.values())} of {len(checks)} checks passed{note})."
 
 
 if __name__ == "__main__":
