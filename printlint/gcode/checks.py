@@ -12,7 +12,7 @@ from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
 from ..plain import mm, num, plural, where
-from ..profiles import PrintProfile
+from ..profiles import PRINTER_PROFILES, PrintProfile
 from ..rules import Finding
 from .metadata import _material_family, _normalize_printer_model
 from .parser import GcodeAnalysis, ToolpathSegment, _segment_intersects_box, parse_gcode
@@ -567,7 +567,12 @@ def _check_single_plate(
                     severity=sev,
                     tier=2,
                     plain=f"This file was sliced for a {raw_label} printer, but you are checking it for a {profile.printer.name}.",
-                    fix=f"Slice again for your printer, or check with --printer {detected_printer} if that is your printer.",
+                    fix="Slice again for the printer you will use"
+                    + (
+                        f", or check with --printer {detected_printer} if that is your printer."
+                        if detected_printer in PRINTER_PROFILES
+                        else "."
+                    ),
                 )
             )
             g008_issues += 1
@@ -681,10 +686,11 @@ def _check_single_plate(
                     tier=3,
                     location=aux_loc,
                     plain=(
-                        f"Part of the print sits next to the {profile.printer.name}'s side cooling fan,"
-                        f" {where(aux_loc, lo, hi, thing='the print', layer=True)}; one side may cool faster and warp."
+                        f"Part of the print reaches into the area next to the {profile.printer.name}'s side cooling"
+                        f" fan (bed X {num(aux_zone_hit[0])} to {num(aux_zone_hit[2])} mm), so one side may cool"
+                        " faster and warp."
                     ),
-                    fix="Move the part away from the left side of the bed in your slicer, or turn the side fan down.",
+                    fix="Move the part away from that edge of the bed in your slicer, or turn the side fan down.",
                 )
             )
 

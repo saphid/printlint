@@ -40,11 +40,15 @@ def test_plain_helpers():
     )
     assert area(1412.0) == "1412 mm² (about 38 x 38 mm)" and area(1.0) == "1 mm²"
     assert where(None, lo, hi) == ""
-    assert orient_cmd("a b.step::Body", seat=True) == 'printlint orient "a b.step" --seat -o a b_on_bed.stl'
-    assert orient_cmd("part.3mf") == "printlint orient part.3mf -o part_oriented.3mf"
+    assert orient_cmd("a b.step", seat=True) == 'printlint orient "a b.step" --seat -o "a b_on_bed.stl"'
+    assert orient_cmd("models/part.3mf") == f"printlint orient {Path('models/part.3mf')} -o {Path('models/part_oriented.3mf')}"
+    assert orient_cmd("part(1).stl") == 'printlint orient "part(1).stl" -o "part(1)_oriented.stl"'
+    outside = Path(__file__).resolve().anchor + "elsewhere/x.stl"
+    assert orient_cmd(outside).startswith(f"printlint orient {Path(outside)} ")
 
 
-def test_p003_raised_part_still_fails_names_offset_fix_and_seated_contact(tmp_path):
+def test_p003_raised_part_still_fails_names_offset_fix_and_seated_contact(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # the suggested command names the file relative to the current folder
     raised = _raised_owl(tmp_path)
     rep = check(raised)
     assert rep.by_check["P003"] is False  # owner decision: a part saved above the bed stays a failure
@@ -62,7 +66,8 @@ def test_p003_raised_part_still_fails_names_offset_fix_and_seated_contact(tmp_pa
     assert "check it sits on the plate" in p003.fix and "Z=0" in p003.fix and "printlint orient owl_raised.stl --seat -o owl_raised_on_bed.stl" in p003.fix
 
 
-def test_p003_raised_part_with_poor_base_says_so(tmp_path):
+def test_p003_raised_part_with_poor_base_says_so(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # the suggested command names the file relative to the current folder
     # A cone point-down, raised: seating it would still give almost no contact, so the fix must re-orient.
     cone = trimesh.creation.cone(radius=15.0, height=30.0, sections=48)
     cone.apply_transform(trimesh.transformations.rotation_matrix(np.pi, [1, 0, 0]))
@@ -209,3 +214,92 @@ def test_every_failing_finding_has_plain_words(tmp_path):
             assert plain and fix, f"{f.rule} has no plain words: {f.message}"
             seen.add(f.rule)
     assert {"P003", "P004", "P005", "P008", "G001", "G002", "G003", "G006"} <= seen, seen
+
+
+def test_suggested_orient_command_runs_as_printed(tmp_path, monkeypatch, capsys):
+    """Review finding: the P003 fix command must work when pasted (spaces, sub-folders)."""
+    import shlex
+
+    box = trimesh.creation.box(extents=(30.0, 30.0, 10.0))
+    box.apply_translation([0.0, 0.0, 8.0 - box.bounds[0][2]])
+    (tmp_path / "sub dir").mkdir()
+    path = tmp_path / "sub dir" / "my part.stl"
+    box.export(path)
+    monkeypatch.chdir(tmp_path)
+    fix = next(f for f in check(path).findings if f.rule == "P003" and not f.ok).fix
+    assert fix is not None
+    cmd = shlex.split(fix.split("run: ", 1)[1])
+    assert cmd[:2] == ["printlint", "orient"]
+    assert cli_main(cmd[1:]) == 0
+    capsys.readouterr()
+    assert check(tmp_path / "sub dir" / "my part_on_bed.stl").by_check["P003"] is True
+
+
+def test_raised_object_in_multi_object_3mf_does_not_offer_seat(tmp_path):
+    """Review finding: `orient --seat` moves the whole file, so it cannot fix one raised object among several."""
+    from printlint.geometry import write_3mf_objects
+
+    a = trimesh.creation.box(extents=(30.0, 30.0, 10.0))
+    a.apply_translation([0.0, 0.0, 5.0])
+    b = trimesh.creation.box(extents=(30.0, 30.0, 10.0))
+    b.apply_translation([50.0, 0.0, 15.0])
+    path = tmp_path / "two.3mf"
+    write_3mf_objects(path, [("A", a), ("B", b)])
+    p003 = next(f for f in check(path).findings if f.rule == "P003" and not f.ok)
+    assert p003.part == "two.3mf::B" and p003.plain is not None and p003.fix is not None
+    assert p003.plain.startswith("This object is saved 10 mm above the print bed")
+    assert "printlint orient" not in p003.fix and "CAD program" in p003.fix
+
+
+def test_probe_and_load_failures_have_plain_words_with_the_cause(tmp_path):
+    """Review findings: unknown probe types, missing roles, head_recess and load errors all get plain text and a fix."""
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_rules import _vesa_plate, write
+
+    vesa = write(tmp_path / "vesa", {"p.stl": _vesa_plate(0)})
+    rep = check(vesa, Path(__file__).parents[1] / "examples" / "briefs" / "vesa_adapter_plate.toml")
+    recess = next(f for f in rep.findings if f.rule == "head_recess" and not f.ok)
+    assert words(recess)[0] is not None and "recesses" in str(words(recess)[0]) and words(recess)[1]
+
+    brief = tmp_path / "b.toml"
+    brief.write_text(
+        'title="t"\nrequest="r"\narchetype="structural"\n'
+        '[[probes]]\ntype="wibble"\n[[probes]]\ntype="dims"\nrole="lid"\n',
+        encoding="utf-8",
+    )
+    rep = check(vesa, brief)
+    texts = {f.rule: words(f) for f in rep.findings if not f.ok and f.rule in ("wibble", "dims")}
+    assert "does not know" in str(texts["wibble"][0]) and texts["wibble"][1]
+    assert "no part has that role" in str(texts["dims"][0]) and texts["dims"][1]
+
+    missing = check(tmp_path / "nope.stl")
+    plain, fix = words(missing.findings[0])
+    assert "does not exist" in str(plain) and fix
+
+
+def test_g008_and_g009_fixes_are_actionable(tmp_path):
+    """Review findings: no `--printer` suggestion for unknown profiles; G009 names the fan zone, not 'left'."""
+    gc = tmp_path / "p1p.gcode"
+    gc.write_text(
+        "; printer_model = Bambu Lab P1P\nG90\nM83\nG28\n;Z:0.2\nG0 X100 Y100 Z0.2\nG1 X120 Y100 E1\nM84\n", encoding="utf-8"
+    )
+    g008 = next(f for f in check(gc).findings if f.rule == "G008" and not f.ok)
+    assert g008.fix is not None and "--printer" not in g008.fix
+
+    prof = tmp_path / "rightfan.toml"
+    prof.write_text(
+        '[printer]\nname = "rightfan"\nbed_mm = [256, 256, 256]\nenclosed = true\n'
+        "aux_fan_zones_mm = [[238.0, 0.0, 256.0, 256.0]]\n",
+        encoding="utf-8",
+    )
+    lines = ["G90", "M83", "G28"]
+    for i in range(60):
+        z = round(0.2 + i * 0.2, 2)
+        lines += [f";Z:{z}", ";TYPE:Outer wall", f"G0 X240 Y120 Z{z}", "G1 X252 Y120 E1", "G1 X252 Y132 E1", "G1 X240 Y132 E1"]
+    right = tmp_path / "right.gcode"
+    right.write_text("\n".join(lines + ["M84"]) + "\n", encoding="utf-8")
+    g009 = next(f for f in check(right, profile_file=prof).findings if f.rule == "G009" and not f.ok)
+    assert g009.plain is not None and "bed X 238 to 256 mm" in g009.plain
+    assert g009.fix is not None and "left" not in g009.fix

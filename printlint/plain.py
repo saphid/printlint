@@ -6,6 +6,8 @@ Rules attach ``plain`` (what is wrong and where) and ``fix`` (what to do) to fai
 
 from __future__ import annotations
 
+import os
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -81,41 +83,50 @@ def where(loc: Vec3 | None, lo: Vec3, hi: Vec3, *, thing: str = "the part", laye
     return f"{height}{side_s} [position in the model file: X {round(x)}, Y {round(y)}, Z {round(z)}]"
 
 
-def file_name(label: str | None) -> str:
-    """The file a finding's part label points at (``a.3mf::Body`` -> ``a.3mf``; ``plate.gcode.3mf:plate_2`` kept)."""
-    if not label:
-        return "part.stl"
-    return Path(label.split("::", 1)[0]).name
+_SAFE_ARG = re.compile(r"[A-Za-z0-9_./:\\+=-]+")
 
 
-def orient_cmd(label: str | None, *, seat: bool = False) -> str:
-    """A ready-to-run ``printlint orient`` command for this part's file."""
-    src = file_name(label)
-    p = Path(src)
+def _shell_arg(path: Path) -> str:
+    """A path as one shell argument: relative to the current folder when inside it, double-quoted when needed."""
+    try:
+        s = os.path.relpath(path)
+        if s.startswith(".."):
+            s = str(path)
+    except ValueError:  # other drive on Windows
+        s = str(path)
+    return s if _SAFE_ARG.fullmatch(s) else '"' + s.replace('"', '\\"') + '"'
+
+
+def orient_cmd(path: str | Path, *, seat: bool = False) -> str:
+    """A ready-to-run ``printlint orient`` command for this mesh file, writing next to it."""
+    p = Path(path)
     suffix = p.suffix.lower() if p.suffix.lower() in (".stl", ".obj", ".ply", ".3mf") else ".stl"
-    out = f"{p.stem}_on_bed{suffix}" if seat else f"{p.stem}_oriented{suffix}"
-    q = f'"{src}"' if " " in src else src
-    return f"printlint orient {q}{' --seat' if seat else ''} -o {out}"
+    out = p.with_name(f"{p.stem}_on_bed{suffix}" if seat else f"{p.stem}_oriented{suffix}")
+    return f"printlint orient {_shell_arg(p)}{' --seat' if seat else ''} -o {_shell_arg(out)}"
 
 
-# Fallback wording for findings that carry no ``plain`` text of their own (probes, load errors, rebuild).
+# Fallback wording for failing findings without ``plain`` text of their own (load errors, rebuild, brief probes).
+# The finding's own message follows the sentence, so the real cause is always shown.
 _FALLBACK: dict[str, tuple[str, str]] = {
-    "G000": ("printlint could not read this G-code file.", "Re-slice and export the G-code again; the details say what failed."),
-    "M000": ("printlint could not read the submission.", "Check the file path and submission.json; the details say what failed."),
-    "S000": ("The slicer step could not run.", "Run without --slicer, or install the slicer named in the details."),
-    "M002": ("Re-running the CAD source did not rebuild the same model.", "Make model.py (or rebuild_cmd) export the exact mesh you submit."),
-    "dims": ("The part's size does not match the brief.", "Change the model so its size matches the brief (numbers in the details)."),
-    "hole_pattern": ("The holes do not match the hole pattern in the brief.", "Move or resize the holes to match the brief (numbers in the details)."),
-    "top_rest": ("The top resting surface does not match the brief.", "Make the top surface flatter or larger, as the brief asks."),
-    "curved_face": ("The curved face does not match the brief.", "Change the curve to match the brief (numbers in the details)."),
-    "cavity": ("The inner cavity is smaller than the brief asks.", "Make the cavity larger (numbers in the details)."),
-    "clearance": ("The gap between two parts is outside the range the brief asks for.", "Change the gap to fit the range in the details."),
-    "sweep_clearance": ("A part hits another while it moves into place.", "Add room along the insertion path (details show where)."),
+    "G000": ("printlint could not read this G-code file", "Check the path, or slice and export the G-code again."),
+    "M000": ("printlint could not read this", "Check the file path. For a folder, also check its submission.json."),
+    "S000": ("The slicer step could not run", "Run without --slicer, or install the slicer you asked for."),
+    "M002": ("Re-running the CAD source did not rebuild the same model", "Make model.py (or rebuild_cmd) export the exact mesh you submit."),
+    "dims": ("The part's size does not match the brief", "Change the model so its size matches the brief."),
+    "hole_pattern": ("The holes do not match the hole pattern in the brief", "Move or resize the holes to match the brief."),
+    "head_recess": ("The screw-head recesses are not as deep as the brief asks", "Make the recesses for the screw heads deeper."),
+    "top_rest": ("The top resting surface does not match the brief", "Make the top surface flatter or larger, as the brief asks."),
+    "curved_face": ("The curved face does not match the brief", "Change the curve to match the brief."),
+    "cavity": ("The inner cavity does not match the brief", "Make the cavity match the size the brief asks for."),
+    "clearance": ("The gap between two parts is outside the range the brief asks for", "Change the gap to fit that range."),
+    "sweep_clearance": ("A part hits another while it moves into place", "Add room along the path the part moves on."),
 }
+_GENERIC = ("A check failed", "Change the model (or the brief) so this check passes.")
 
 
 def words(finding: Any) -> tuple[str | None, str | None]:
-    """(plain, fix) for a finding: its own wording, else the rule/probe fallback, else ``(None, None)``."""
+    """(plain, fix) for a failing finding: its own wording, else a fallback sentence plus its technical message."""
     if finding.plain:
         return finding.plain, finding.fix
-    return _FALLBACK.get(finding.rule, (None, None))
+    sentence, fix = _FALLBACK.get(finding.rule, _GENERIC)
+    return f"{sentence}: {finding.message}.", fix

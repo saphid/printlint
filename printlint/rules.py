@@ -267,7 +267,8 @@ def files_exist(ctx: Context) -> Iterator[Finding]:
         if p.file in ctx.load_errors:
             yield Finding(
                 "M001", False, f"failed to load: {ctx.load_errors[p.file]}", p.file, tier=1,
-                plain="printlint could not open this file.", fix="Re-export the file from your CAD program; the details say what failed.",
+                plain=f"printlint could not open this file: {ctx.load_errors[p.file]}.",
+                fix="Re-export the file from your CAD program or slicer.",
             )
         elif p.file in ctx.meshes:
             yield Finding("M001", True, "present", p.file, tier=1)
@@ -470,11 +471,15 @@ def seated(ctx: Context) -> Iterator[Finding]:
                     "min_contact_mm2": round(min_req, 1),
                     "seated_contact_ok": contact_ok,
                 }
+                # `orient` moves the whole file as one, so only offer it when this finding is about the whole file.
+                whole = label == f
+                src = ctx.sub.root / f
                 if not on_bed:
                     side = "above" if zmin > 0 else "below"
                     plain = (
-                        f"The model is saved {mm(abs(zmin))} {side} the print bed. Many slicers move it onto the bed"
-                        " when you import it, but not all do, and printlint cannot tell which one you use."
+                        f"{'The model' if whole else 'This object'} is saved {mm(abs(zmin))} {side} the print bed."
+                        " Many slicers move it onto the bed when you import it, but not all do, and printlint cannot"
+                        " tell which one you use."
                     )
                     if contact_ok:
                         plain += f" Once it sits on the bed, its base touches {mm2(contact)}, which is enough to stick"
@@ -484,7 +489,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                             plain += "."
                         fix = (
                             "Load it in your slicer and check it sits on the plate. To fix the file, move it to Z=0"
-                            f" when you export from CAD, or run: {orient_cmd(label, seat=True)}"
+                            + (f" when you export from CAD, or run: {orient_cmd(src, seat=True)}" if whole else " in your CAD program.")
                         )
                     else:
                         plain += (
@@ -492,8 +497,10 @@ def seated(ctx: Context) -> Iterator[Finding]:
                             f" it needs about {mm2(min_req)} to stay stuck."
                         )
                         fix = (
-                            f"Move it to Z=0 and stand it on a bigger flat face, or run: {orient_cmd(label)}"
+                            f"Move it to Z=0 and stand it on a bigger flat face, or run: {orient_cmd(src)}"
                             " (picks a better way up and puts it on the bed)."
+                            if whole
+                            else "Move it to Z=0 and stand it on a bigger flat face in your CAD program."
                         )
                 else:
                     plain = (
@@ -529,8 +536,10 @@ def seated(ctx: Context) -> Iterator[Finding]:
                     if best is not None:
                         msg += f"; re-orienting onto normal {list(best.normal)} gives {best.bed_contact_mm2:.0f} mm^2 contact"
                         fix = (
-                            f"Turn it onto another side: {orient_cmd(label)} gives {mm2(best.bed_contact_mm2)}"
+                            f"Turn it onto another side: {orient_cmd(src)} gives {mm2(best.bed_contact_mm2)}"
                             " of bed contact and puts it on the bed. Or add a brim in your slicer."
+                            if whole
+                            else f"Turn it onto a side that gives {mm2(best.bed_contact_mm2)} of bed contact, or add a brim in your slicer."
                         )
                         p003_hint["suggested_orientation"] = {
                             "normal": list(best.normal),
@@ -760,9 +769,10 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
                     else:
                         shape = f"a slope {num(worst.angle_deg)}° from upright (more than {num(prof.max_overhang_deg)}° sags)"
                     p005_plain += f" {biggest} {shape}, {where(worst.location, *m.bounds)}."
-                p005_fix = (
-                    "Turn on supports in your slicer, or turn the part so this surface faces up or lies on the bed"
-                    f" ({orient_cmd(label)} finds the way up with the least overhang and puts it on the bed)."
+                p005_fix = "Turn on supports in your slicer, or turn the part so this surface faces up or lies on the bed" + (
+                    f" ({orient_cmd(ctx.sub.root / f)} finds the way up with the least overhang and puts it on the bed)."
+                    if label == f
+                    else "."
                 )
             if not ok and worst is not None:
                 msg = (
