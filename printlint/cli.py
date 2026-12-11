@@ -7,9 +7,9 @@ import json
 import sys
 from typing import Any, TextIO, cast
 
+from . import feedback
 from ._version import __version__
 from .check import check, inspect_target
-from .feedback import KINDS
 from .geometry import face_cap
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .rules import TIER_LABELS, describe_detailed
@@ -189,17 +189,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     fb = sp.add_parser(
         "feedback",
-        help="report something confusing or wrong: opens a pre-filled GitHub issue (nothing is sent until you submit it)",
+        help="preview a link to report something confusing or wrong on GitHub",
         description=(
-            "Open a pre-filled GitHub issue in your browser. Pipe a check into it (printlint check part.stl | printlint feedback) "
-            "or add --last to include your last check. Paths are cut to file names, and your user and computer names are "
-            "removed. Your model file is never uploaded."
+            "Preview a GitHub issue locally. Opening the link sends the fields to GitHub. Only Create posts a public issue. "
+            "Pipe a check into it (printlint check part.stl | printlint feedback) or use --last. "
+            "With a pipe or no interactive terminal, printlint only prints the link. Your model file is never uploaded."
         ),
     )
-    fb.add_argument("--kind", choices=list(KINDS), default=None, help="confusing, wrong, install or idea (asked if omitted)")
+    fb.add_argument("--kind", choices=list(feedback.KINDS), default=None, help="confusing, wrong, install or idea (asked if omitted)")
     fb.add_argument("-m", "--message", default=None, help="one line on what happened (asked if omitted)")
-    fb.add_argument("--last", action="store_true", help="include the last `printlint check` command and its text output")
-    fb.add_argument("--no-open", action="store_true", help="print the link instead of opening a browser")
+    fb.add_argument("--last", action="store_true", help="include the last scrubbed text check from the past 24 hours")
+    fb.add_argument("--no-open", action="store_true", help="print the preview and link without prompts or a browser")
+    fb.add_argument("--save-output", metavar="FILE", help="write the scrubbed report to a new file for you to review and attach yourself")
     return ap
 
 
@@ -218,6 +219,8 @@ def _tolerate_narrow_console() -> None:
 def main(argv: list[str] | None = None) -> int:
     _tolerate_narrow_console()
     a = build_parser().parse_args(argv)
+    if a.cmd == "check":
+        feedback.clear_last_check()
     max_faces = getattr(a, "max_faces", None)
     if max_faces is not None and max_faces <= 0:
         print("config error: --max-faces must be a positive integer", file=sys.stderr)
@@ -245,19 +248,17 @@ class _Recorder:
 
 def _check_with_record(a: argparse.Namespace, argv: list[str], max_faces: int | None) -> int:
     """Run a human-readable check, save its text for `printlint feedback --last`, and add the feedback hint."""
-    from . import feedback
-
     written: list[str] = []
-    real_out, real_err = sys.stdout, sys.stderr
+    real_out = sys.stdout
     sys.stdout = cast(TextIO, _Recorder(real_out, written))
-    sys.stderr = cast(TextIO, _Recorder(real_err, written))
     try:
         with face_cap(max_faces):
             code = _main(a)
     finally:
-        sys.stdout, sys.stderr = real_out, real_err
+        sys.stdout = real_out
     text = "".join(written)
-    feedback.save_last_check(argv, text)
+    if code in (0, 1) and text:
+        feedback.save_last_check(argv, text)
     problems = any(ln.startswith(("FAIL ", "WARN ")) for ln in text.splitlines())
     if problems and feedback.hint_enabled(sys.stdout, a.no_feedback_hint):
         print(feedback.format_hint())
@@ -297,9 +298,7 @@ def _main(a: argparse.Namespace) -> int:
             return 2
         return 0
     if a.cmd == "feedback":
-        from . import feedback
-
-        return feedback.run(a.kind, a.message, a.last, a.no_open, sys.stdout)
+        return feedback.run(a.kind, a.message, a.last, a.no_open, sys.stdout, a.save_output)
     if a.cmd == "orient":
         from .orient import orient
 

@@ -75,13 +75,16 @@ def main(exe: str, workdir: str) -> int:
     print("check summary:", summary[-1].strip())
 
     # `printlint check ... | printlint feedback --no-open`: the installed command builds the issue link from the pipe.
-    proc = subprocess.run(
-        [exe, "feedback", "--no-open", "--kind", "confusing", "-m", "smoke"],
-        cwd=wd,
-        input=out.encode("utf-8"),
-        capture_output=True,
-        timeout=120,
-    )
+    with subprocess.Popen([exe, "check", str(stl), "--printer", "a1"], cwd=wd, stdout=subprocess.PIPE) as check:
+        proc = subprocess.run(
+            [exe, "feedback", "--no-open", "--kind", "confusing", "-m", "smoke"],
+            cwd=wd,
+            stdin=check.stdout,
+            capture_output=True,
+            timeout=600,
+        )
+    if check.returncode not in (0, 1):
+        raise SystemExit(f"piped printlint check exited {check.returncode}")
     link = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()[-1] if proc.returncode == 0 else ""
     if not link.startswith("https://github.com/saphid/printlint/issues/new?template=confusing-output.yml") or "command=printlint%20check%20owl.stl" not in link:
         sys.stderr.write(proc.stdout.decode("utf-8", errors="replace") + proc.stderr.decode("utf-8", errors="replace"))

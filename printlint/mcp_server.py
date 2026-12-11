@@ -190,8 +190,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "printlint_feedback",
         "description": (
             "Build a pre-filled GitHub issue link so the user can report confusing output, a wrong result, an install "
-            "problem or an idea. Returns the URL only: it opens nothing and posts nothing. Give the link to the user; "
-            "they review and submit it on GitHub. Paths are cut to file names and user/computer names are removed."
+            "problem or an idea. Opens and posts nothing. Show the user the fields and privacy notice. "
+            "Opening the link sends those fields to GitHub. Only Create posts a public issue."
         ),
         "inputSchema": {
             "type": "object",

@@ -1,30 +1,30 @@
 """``printlint feedback``: turn "this confused me / this looks wrong" into a pre-filled GitHub issue link.
 
-Nothing is sent from here. The command builds a ``github.com/.../issues/new?template=...`` URL whose query fields land in
-the matching issue form (``.github/ISSUE_TEMPLATE/*.yml``), then opens it in the browser or prints it. The user reviews
-and submits on GitHub. Paths are cut to file names, and the user name and computer name are scrubbed before the URL is
-built. The only file written is a small cache of the last human-readable ``check`` report (for ``--last``).
+Building a link is local. Opening it sends the previewed fields to GitHub. Only the user can post the issue.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
 import re
 import shlex
-import shutil
 import socket
-import subprocess
+import stat
 import sys
+import tempfile
 import threading
+import time
 import urllib.parse
 import webbrowser
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TextIO
 
 from ._version import __version__
 
@@ -35,10 +35,11 @@ ISSUE_FORMS_URL = f"{NEW_ISSUE_URL}/choose"
 # stay well below that.
 MAX_URL_CHARS = 6000
 MAX_COMMAND_CHARS = 500
-MAX_STORED_OUTPUT_CHARS = 64_000
+MAX_STORED_OUTPUT_CHARS = MAX_URL_CHARS
+MAX_CACHE_AGE = 24 * 60 * 60
+PIPE_MATCH_SECONDS = 60
 MAX_STDIN_BYTES = 1_000_000
 LAST_CHECK_FILE = "last-check.json"
-FULL_OUTPUT_FILE = "feedback-output.txt"
 HINT_TEXT = "Something unclear or wrong? Run: printlint feedback"
 HINT_ENV = "PRINTLINT_NO_FEEDBACK_HINT"
 CACHE_ENV = "PRINTLINT_CACHE_DIR"
@@ -72,11 +73,10 @@ KINDS: dict[str, Kind] = {
     )
 }
 PRIVACY_NOTE = (
-    "Before you send it:\n"
-    "  - Folder paths are cut down to file names. Your user name and computer name are removed.\n"
-    "  - Your model file is not uploaded. To share it, drag it into the issue on GitHub (zip it first if GitHub refuses it).\n"
-    "  - Nothing is sent until you press \"Create\" on GitHub. You can change or delete any text first.\n"
-    "  - GitHub may ask you to sign in (a free account)."
+    "Opening the link sends these fields to GitHub, even before sign-in.\n"
+    "Only clicking Create on GitHub posts a public issue. You can edit the form there.\n"
+    "printlint shortens paths and removes detected user and computer names. Check for private details before opening.\n"
+    "Your model file is not uploaded. You can drag it into the issue if you choose."
 )
 
 
@@ -96,31 +96,73 @@ def cache_dir() -> Path:
     return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "printlint"
 
 
-def save_last_check(argv: list[str], output: str) -> None:
-    """Keep the text report of the latest ``check`` for ``printlint feedback --last``. Never fails the check."""
-    if len(output) > MAX_STORED_OUTPUT_CHARS:
-        output = output[:MAX_STORED_OUTPUT_CHARS] + "\n... (cut)\n"
-    data = {"version": __version__, "argv": ["printlint", *argv], "output": output}
+@dataclass(frozen=True)
+class SavedCheck:
+    command: str
+    output: str
+    digest: str
+    created: float
+    version: str = __version__
+
+
+def _digest(text: str, stream: TextIO) -> str:
+    """Bind matching to the same pipe on Linux, where both ends share a stable inode."""
+    digest = hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8", "replace"))
+    if sys.platform.startswith("linux"):
+        try:
+            info = os.fstat(stream.fileno())
+        except (AttributeError, OSError, ValueError):
+            return digest.hexdigest()
+        if stat.S_ISFIFO(info.st_mode):
+            digest.update(f":{info.st_dev}:{info.st_ino}".encode())
+    return digest.hexdigest()
+
+
+def clear_last_check() -> None:
     try:
-        d = cache_dir()
-        d.mkdir(parents=True, exist_ok=True)
-        tmp = d / (LAST_CHECK_FILE + ".tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(tmp, d / LAST_CHECK_FILE)
-    except OSError:
+        (cache_dir() / LAST_CHECK_FILE).unlink(missing_ok=True)
+    except (OSError, RuntimeError):
         pass
 
 
-def load_last_check() -> dict[str, Any] | None:
+def save_last_check(argv: list[str], output: str) -> None:
+    """Store only a bounded, scrubbed report and command, never the argument list or raw report."""
     try:
-        data = json.loads((cache_dir() / LAST_CHECK_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        paths = [arg.partition("=")[2] if arg.startswith("--") else arg for arg in argv]
+        clean = scrub_text(strip_hint(output), paths)
+        excerpt, _ = _fit_report(clean, lambda text: len(text) <= MAX_STORED_OUTPUT_CHARS)
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        printed = output.encode(encoding, "replace").decode(encoding, "replace")
+        data = SavedCheck(scrub_command(["printlint", *argv]), excerpt, _digest(printed, sys.stdout), time.time())
+        directory = cache_dir()
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False)
+        try:
+            with temp:
+                json.dump(asdict(data), temp)
+            os.replace(temp.name, directory / LAST_CHECK_FILE)
+        finally:
+            Path(temp.name).unlink(missing_ok=True)
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+
+def load_last_check(max_age: int = MAX_CACHE_AGE) -> SavedCheck | None:
+    try:
+        with (cache_dir() / LAST_CHECK_FILE).open("rb") as source:
+            data = json.loads(source.read(100_000))
+        if not isinstance(data, dict) or data.get("version") != __version__:
+            return None
+        check = SavedCheck(**data)
+        if not isinstance(check.created, float) or not 0 <= time.time() - check.created <= max_age:
+            return None
+        if not all(isinstance(value, str) for value in (check.output, check.command, check.digest)):
+            return None
+        if len(check.output) <= MAX_STORED_OUTPUT_CHARS and len(check.command) <= MAX_COMMAND_CHARS:
+            return check
+    except (OSError, RuntimeError, TypeError, ValueError):
         return None
-    if not isinstance(data, dict) or not isinstance(data.get("output"), str) or not isinstance(data.get("argv"), list):
-        return None
-    if not all(isinstance(a, str) for a in data["argv"]):
-        return None
-    return data
+    return None
 
 
 def hint_enabled(stream: TextIO, flag_off: bool) -> bool:
@@ -139,6 +181,9 @@ def format_hint() -> str:
 # --- privacy -----------------------------------------------------------------------------------------------------
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+_SHELL_ARG = r'''(?:'(?:'"'"'|''|[^'\n])*'|"[^"\n]*"|\S+)'''
+_ORIENT_PATH = re.compile(rf"(?<=printlint orient )(?P<input>{_SHELL_ARG})(?P<flags> (?:--seat )?-o )(?P<output>{_SHELL_ARG})")
 # An absolute path: /a/b, ~/a/b, C:\a\b, C:/a/b or \\server\share\b, not preceded by a word character (so ``g/cm^3`` and
 # ``height/width`` stay), not the ``//`` of a web URL and not ``+/-`` or a spaced `` / `` in prose. Folder names may hold
 # spaces, dots and punctuation (``Jane O'Brien``, ``Smith, John``, ``Prints v1.2 (old)``), so a folder runs to the next
@@ -191,6 +236,15 @@ def _basename(path: str) -> str:
     return name or path
 
 
+def _orient_names(match: re.Match[str]) -> str:
+    def shorten(token: str) -> str:
+        if token[0] in "'\"" and token[-1] == token[0]:
+            return token[0] + _basename(token[1:-1]) + token[0]
+        return _basename(token)
+
+    return shorten(match["input"]) + match["flags"] + shorten(match["output"])
+
+
 @lru_cache(maxsize=1)
 def _printlint_flags() -> frozenset[str]:
     """Every ``--option`` of the printlint CLI: kept whole even when a user or computer name is inside (``--max-faces``)."""
@@ -215,7 +269,8 @@ def _replace_identity(word: re.Pattern[str], repl: str, m: re.Match[str]) -> str
 def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
     """Remove paths and identity from free text: known paths -> file name, home -> ``~``, other absolute paths -> file
     name, then the user name and computer name -> ``<user>`` / ``<computer>``."""
-    text = _ANSI_RE.sub("", text)
+    text = _CONTROL_RE.sub("", _ANSI_RE.sub("", text))
+    text = _ORIENT_PATH.sub(_orient_names, text)
     for p in sorted(known_paths or [], key=len, reverse=True):
         if _looks_like_path(p):
             try:
@@ -255,11 +310,6 @@ def scrub_command(argv: list[str]) -> str:
         out[0] = "printlint"
     cmd = scrub_text(shlex.join(out), [])
     return cmd if len(cmd) <= MAX_COMMAND_CHARS else cmd[: MAX_COMMAND_CHARS - 4] + " ..."
-
-
-def _same_report(a: str, b: str) -> bool:
-    """Equal after dropping the hint and folding to ASCII (a cp1252 pipe on Windows turns ``≈`` into ``?``)."""
-    return strip_hint(a).encode("ascii", "replace") == strip_hint(b).encode("ascii", "replace")
 
 
 def strip_hint(text: str) -> str:
@@ -304,7 +354,6 @@ class FeedbackLink:
     title: str
     fields: dict[str, str]
     trimmed_lines: int = 0
-    full_output: str = ""
 
 
 def _url(kind: Kind, title: str, values: dict[str, str]) -> str:
@@ -314,7 +363,7 @@ def _url(kind: Kind, title: str, values: dict[str, str]) -> str:
 
 
 def _trim_note(n: int) -> str:
-    return f"... ({n} more line(s) cut to fit the link. Paste the rest below or attach the file printlint saved.)"
+    return f"... ({n} more line(s) cut to fit the link.)"
 
 
 def _encoded_len(text: str) -> int:
@@ -347,13 +396,24 @@ def build_link(kind_key: str, description: str = "", command: str = "", output: 
     description = _fit_encoded(" ".join(description.split())[:300], DESCRIPTION_BUDGET)
     command = _fit_encoded(command, COMMAND_BUDGET)
     title = _fit_encoded(f"{kind.title}: {description[:80]}" if description else kind.title, TITLE_BUDGET)
-    values = {"description": description, "command": command, "output": output, "environment": environment_text()}
-    url = _url(kind, title, values)
-    if len(url) <= MAX_URL_CHARS or not output or "output" not in kind.fields:
-        return FeedbackLink(url, kind.key, title, {k: v for k, v in values.items() if k in kind.fields and v})
+    environment = _fit_encoded(scrub_text(environment_text()), 900)
+    values = {"description": description, "command": command, "output": output, "environment": environment}
+    fields = {key: value for key, value in values.items() if key in kind.fields and value}
+    cut = 0
+    if "output" in fields:
+        fields["output"], cut = _fit_report(output, lambda text: len(_url(kind, title, {**fields, "output": text})) <= MAX_URL_CHARS)
+    return FeedbackLink(_url(kind, title, fields), kind.key, title, fields, cut)
+
+
+def _fit_report(output: str, fits: Callable[[str], bool]) -> tuple[str, int]:
+    """Keep the leading findings and the summary, whether it comes first or last."""
+    if fits(output):
+        return output, 0
 
     lines = output.splitlines()
-    last = lines[-1] if len(lines) > 1 else ""
+    last = lines[-1] if len(lines) > 1 and lines[-1].startswith(("PASS", "FAIL")) else ""
+    if last and not fits(f"{_trim_note(len(lines))}\n{last}"):
+        last = ""
     head = lines[:-1] if last else lines
 
     def fitted(n: int) -> str:
@@ -364,18 +424,11 @@ def build_link(kind_key: str, description: str = "", command: str = "", output: 
     lo, hi = 0, len(head)
     while lo < hi:  # largest n whose URL fits
         mid = (lo + hi + 1) // 2
-        if len(_url(kind, title, {**values, "output": fitted(mid)})) <= MAX_URL_CHARS:
+        if fits(fitted(mid)):
             lo = mid
         else:
             hi = mid - 1
-    trimmed = fitted(lo)
-    if len(_url(kind, title, {**values, "output": trimmed})) > MAX_URL_CHARS:  # one huge line: cut characters
-        trimmed = _trim_note(len(lines))
-    values["output"] = trimmed
-    link = FeedbackLink(_url(kind, title, values), kind.key, title, {k: v for k, v in values.items() if k in kind.fields and v})
-    link.trimmed_lines = len(head) - lo if trimmed != _trim_note(len(lines)) else len(lines)
-    link.full_output = output
-    return link
+    return fitted(lo), len(head) - lo
 
 
 # --- side effects (patched in tests) -----------------------------------------------------------------------------
@@ -398,43 +451,10 @@ def open_browser(url: str) -> bool:
         return False
 
 
-def copy_to_clipboard(text: str) -> bool:
-    """Best effort with the OS tool (clip, pbcopy, wl-copy, xclip, xsel); no network, no new dependency."""
-    if sys.platform == "win32":
-        cmds: list[tuple[list[str], bytes]] = [(["clip"], ("\ufeff" + text).encode("utf-16-le"))]
-    elif sys.platform == "darwin":
-        cmds = [(["pbcopy"], text.encode("utf-8"))]
-    else:
-        data = text.encode("utf-8")
-        cmds = [(["wl-copy"], data), (["xclip", "-selection", "clipboard"], data), (["xsel", "--clipboard", "--input"], data)]
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            return False
-    for cmd, data in cmds:
-        if shutil.which(cmd[0]) is None:
-            continue
-        try:
-            proc = subprocess.run(cmd, input=data, capture_output=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if proc.returncode == 0:
-            return True
-    return False
-
-
-_TTY_NAMES = ("/dev/tty", "CONIN$", "CONOUT$")
-
-
 def _prompt_streams() -> tuple[TextIO, TextIO] | None:
-    """Where to ask questions: stdin if it is a terminal, else the terminal itself (stdin may be a pipe), else None."""
-    if sys.stdin is not None and sys.stdin.isatty():
+    if sys.stdin is not None and sys.stdin.isatty() and sys.stdout.isatty():
         return sys.stdin, sys.stdout
-    try:
-        if sys.platform == "win32":
-            return open("CONIN$", encoding="utf-8"), open("CONOUT$", "w", encoding="utf-8")  # noqa: SIM115
-        tty = open("/dev/tty", "r+", encoding="utf-8")  # noqa: SIM115
-        return tty, tty
-    except OSError:
-        return None
+    return None
 
 
 STDIN_NOTICE_SECONDS = 3.0
@@ -497,90 +517,79 @@ def _ask_kind(streams: tuple[TextIO, TextIO]) -> str:
         ans = _ask(streams, f"Type 1-{len(keys)} and press Enter [1]: ").lower()
         if not ans:
             return keys[0]
-        if ans.isdigit() and 1 <= int(ans) <= len(keys):
+        if len(ans) == 1 and ans.isdecimal() and 1 <= int(ans) <= len(keys):
             return keys[int(ans) - 1]
         if ans in KINDS:
             return ans
 
 
-def run(kind: str | None, message: str | None, last: bool, no_open: bool, out: TextIO) -> int:
-    """``printlint feedback``. Returns the process exit code."""
-    command, output, known_paths = "", "", []
-    try:
-        piped = "" if last or kind == "idea" else _read_stdin()
-    except KeyboardInterrupt:
-        print("\nCancelled. Nothing was sent.", file=out)
-        return 1
-    cached = load_last_check()
-    if last:
-        if cached is None:
-            print(
-                "No saved check yet. Run a check first, for example `printlint check part.stl --printer a1`,\n"
-                "then run `printlint feedback --last`. Or pipe it: `printlint check part.stl | printlint feedback`.",
-                file=sys.stderr,
-            )
-            return 2
-        output, known_paths = cached["output"], cached["argv"]
-    elif piped.strip():
-        output = piped
-        # `printlint check ... | printlint feedback`: check saved the same report, so its command is known too.
-        if cached is not None and _same_report(cached["output"], piped):
-            output, known_paths = cached["output"], cached["argv"]
-    streams = _prompt_streams() if (kind is None or message is None) else None
-    try:
-        if kind is None:
-            kind = _ask_kind(streams) if streams else "confusing"
-        if not output and kind != "idea" and streams and cached is not None and not piped.strip():
-            shown = scrub_command(cached["argv"])
-            ans = _ask(streams, f"Include your last check ({shown}) and its output? [Y/n]: ").lower()
-            if ans in ("", "y", "yes"):
-                output, known_paths = cached["output"], cached["argv"]
-        if message is None:
-            message = _ask(streams, "In one line, what happened or what would help? (Enter to skip): ") if streams else ""
-    except EOFError:  # Ctrl+D at a prompt: keep what was answered, default the rest
-        kind = kind or "confusing"
-        message = message or ""
-    except KeyboardInterrupt:
-        print("\nCancelled. Nothing was sent.", file=out)
-        return 1
-    finally:
-        for s in {id(s): s for s in streams or ()}.values():
-            if getattr(s, "name", None) in _TTY_NAMES:  # only the terminal handles opened here
-                s.close()
-    assert kind is not None
-    if known_paths:
-        command = scrub_command(known_paths)
-    output = scrub_text(strip_hint(output), known_paths)
-    link = build_link(kind, scrub_text(message or "", known_paths), command, output)
+def _report(last: bool, streams: tuple[TextIO, TextIO] | None) -> tuple[str, str]:
+    piped = "" if last else _read_stdin()
+    if piped.strip():
+        cached = load_last_check(PIPE_MATCH_SECONDS)
+        if cached and cached.digest == _digest(piped, sys.stdin):
+            if len(piped) <= MAX_STORED_OUTPUT_CHARS:
+                return cached.command, cached.output
+            return cached.command, strip_hint(piped)
+        return "", strip_hint(piped)
+    if last or streams:
+        cached = load_last_check()
+        if not cached and last:
+            raise ValueError("No saved check from the past 24 hours. Run `printlint check part.stl` first or pipe a check into feedback.")
+        if cached:
+            prompt = f"Include your last check ({cached.command}) and its output? [y/N]: "
+            if last or (streams and _ask(streams, prompt).lower() in ("y", "yes")):
+                return cached.command, cached.output
+    return "", ""
 
-    print(PRIVACY_NOTE, file=out)
-    parts = [f"printlint {__version__}", os_description(), f"Python {platform.python_version()}"]
-    if command:
-        parts.append(f"the command `{command}`")
-    if output:
-        parts.append(f"{len(output.splitlines())} line(s) of output")
-    print(f"The issue will include: {', '.join(parts)}.", file=out)
+
+def _preview(link: FeedbackLink, out: TextIO) -> None:
+    print("GitHub issue preview (local):", file=out)
+    print(f"Title: {link.title}", file=out)
+    for key, value in link.fields.items():
+        print(f"{key.capitalize()}: {value}", file=out)
     if link.trimmed_lines:
-        saved = cache_dir() / FULL_OUTPUT_FILE
+        print("Long report: review and paste any missing details yourself, or pipe the check again with --save-output FILE.", file=out)
+    print(PRIVACY_NOTE, file=out, flush=True)
+
+
+def run(kind: str | None, message: str | None, last: bool, no_open: bool, out: TextIO, save_output: str | None = None) -> int:
+    """Build a local draft. Only an explicit yes after the preview can launch a browser."""
+    try:
+        streams = None if no_open else _prompt_streams()
+        kind = kind or (_ask_kind(streams) if streams else "confusing")
         try:
-            saved.parent.mkdir(parents=True, exist_ok=True)
-            saved.write_text(link.full_output + "\n", encoding="utf-8")
-            saved_s = str(saved)
-        except OSError:
-            saved_s = ""
-        copied = copy_to_clipboard(link.full_output)
-        msg = f"The output is too long for a link, so {link.trimmed_lines} line(s) were cut."
-        if copied:
-            msg += " The full output is on your clipboard: paste it into the issue."
-        if saved_s:
-            msg += f" It is also saved here, to drag into the issue: {saved_s}"
-        print(msg, file=out)
-    if not no_open and open_browser(link.url):
-        print("Opened the issue page in your browser. If nothing appeared, run with --no-open and copy the link.", file=out)
-    else:
-        if not no_open:
-            print("Could not open a browser here. Open this link on any computer:", file=out)
-        else:
-            print("Open this link to send it:", file=out)
+            command, output = ("", "") if kind == "idea" else _report(last, streams)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        if message is None and streams:
+            message = _ask(streams, "In one line, what happened or what would help? (Enter to skip): ")
+        output = scrub_text(output)
+        link = build_link(kind, scrub_text(message or ""), scrub_text(command), output)
+        _preview(link, out)
+        if save_output:
+            if not output:
+                print("No report to save. Pipe a check into feedback or use --last.", file=sys.stderr)
+                return 2
+            try:
+                with open(save_output, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as target:
+                    target.write(output + "\n")
+            except OSError as exc:
+                print(f"Could not save the report: {exc}", file=sys.stderr)
+                return 2
+            print("Saved the scrubbed report locally. Review it before attaching it yourself.", file=out)
+        if streams:
+            if _ask(streams, "Send these fields to GitHub by opening the link in your browser? [y/N]: ").lower() not in ("y", "yes"):
+                print("Cancelled. Nothing was sent.", file=out)
+                return 0
+            if open_browser(link.url):
+                print("Opened the issue page in your browser. Nothing was posted.", file=out)
+                return 0
+            print("Could not open a browser here.", file=out)
+        print("Open this link only if you want to send the preview to GitHub:", file=out)
         print(link.url, file=out)
-    return 0
+        return 0
+    except (EOFError, KeyboardInterrupt) as exc:
+        print("\nCancelled. Nothing was sent.", file=out)
+        return int(isinstance(exc, KeyboardInterrupt))

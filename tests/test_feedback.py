@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.parse
@@ -35,7 +36,6 @@ def _no_side_effects(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     opened: list[str] = []
     monkeypatch.setattr(feedback, "_prompt_streams", lambda: None)
     monkeypatch.setattr(feedback, "open_browser", lambda url: opened.append(url) or True)
-    monkeypatch.setattr(feedback, "copy_to_clipboard", lambda text: False)
     monkeypatch.setattr(feedback, "_read_stdin", lambda: "")
     return opened
 
@@ -96,7 +96,7 @@ def test_long_output_is_trimmed_under_the_url_limit_and_keeps_the_summary():
     output = "\n".join([*lines, "FAIL  score 1.0/10  (1/11 checks)"])
     link = feedback.build_link("wrong", "too many", "printlint check part.stl", output)
     assert len(link.url) <= feedback.MAX_URL_CHARS
-    assert link.trimmed_lines > 0 and link.full_output == output
+    assert link.trimmed_lines > 0
     got = _query(link.url)["output"]
     assert got.splitlines()[-1] == "FAIL  score 1.0/10  (1/11 checks)"
     assert f"{link.trimmed_lines} more line(s) cut" in got
@@ -129,21 +129,27 @@ def _check_owl(capsys: pytest.CaptureFixture[str], *extra: str) -> str:
     return capsys.readouterr().out
 
 
+def _expected_report(report: str, model: Path = OWL) -> str:
+    return report.strip().replace(str(model.parent) + os.sep, "")
+
+
 def test_check_saves_last_report_and_feedback_last_uses_it(capsys: pytest.CaptureFixture[str], _no_side_effects: list[str]):
     report = _check_owl(capsys)
     saved = json.loads((feedback.cache_dir() / feedback.LAST_CHECK_FILE).read_text(encoding="utf-8"))
-    assert saved["output"] == report and saved["argv"][:2] == ["printlint", "check"]
+    assert saved["output"] == _expected_report(report) and "argv" not in saved
+    assert str(OWL.parent) not in str(saved)
 
     assert main(["feedback", "--last", "--kind", "confusing", "-m", "P008 means what?"]) == 0
     out = capsys.readouterr().out
-    assert "Your model file is not uploaded" in out and "Opened the issue page" in out
-    q = _query(_no_side_effects[-1])
+    assert "Your model file is not uploaded" in out and not _no_side_effects
+    q = _query(out.strip().splitlines()[-1])
     assert q["command"] == "printlint check blocky_primitive_owl.stl --printer a1"
-    assert q["output"] == report.strip()
-    assert str(OWL.parent) not in _no_side_effects[-1]
+    assert q["output"] == _expected_report(report)
+    assert str(OWL.parent) not in out
 
 
 def test_json_check_saves_nothing_and_prints_no_hint(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
+    feedback.save_last_check(["check", "old.stl"], "old report")
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     out = _check_owl(capsys, "--json")
     json.loads(out)
@@ -153,7 +159,7 @@ def test_json_check_saves_nothing_and_prints_no_hint(capsys: pytest.CaptureFixtu
 
 def test_feedback_last_without_a_saved_check_explains(capsys: pytest.CaptureFixture[str]):
     assert main(["feedback", "--last", "--kind", "wrong", "-m", "x"]) == 2
-    assert "No saved check yet" in capsys.readouterr().err
+    assert "No saved check" in capsys.readouterr().err
 
 
 class _Tty(io.StringIO):
@@ -203,7 +209,7 @@ def test_piped_report_is_used_and_matched_to_the_saved_command(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]
 ):
     report = _check_owl(capsys)
-    monkeypatch.setattr(feedback, "_read_stdin", lambda: report.replace("\n", "\r\n").replace("\u2014", "?"))
+    monkeypatch.setattr(feedback, "_read_stdin", lambda: report.replace("\n", "\r\n"))
     assert main(["feedback", "--kind", "wrong", "-m", "P003 is a false alarm", "--no-open"]) == 0
     out = capsys.readouterr().out
     assert not _no_side_effects, "--no-open must not open a browser"
@@ -211,17 +217,19 @@ def test_piped_report_is_used_and_matched_to_the_saved_command(
     q = _query(url)
     assert q["template"] == "wrong-result.yml"
     assert q["command"] == "printlint check blocky_primitive_owl.stl --printer a1"
-    assert q["output"] == report.strip()  # the saved copy keeps characters the pipe's code page lost
+    assert q["output"] == _expected_report(report)
 
 
 def test_piped_text_from_elsewhere_has_no_command(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]):
     monkeypatch.setattr(feedback, "_read_stdin", lambda: "config error: /home/someone/parts/x.stl: no such file\n")
     assert main(["feedback", "--kind", "install", "-m", "x"]) == 0
-    q = _query(_no_side_effects[-1])
+    assert not _no_side_effects
+    q = _query(capsys.readouterr().out.strip().splitlines()[-1])
     assert "command" not in q and q["output"] == "config error: x.stl: no such file"
 
 
 def test_no_browser_prints_the_link(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(feedback, "_prompt_streams", lambda: (io.StringIO("yes\n"), sys.stdout))
     monkeypatch.setattr(feedback, "open_browser", lambda url: False)
     assert main(["feedback", "--kind", "idea", "-m", "more printers"]) == 0
     out = capsys.readouterr().out
@@ -238,28 +246,39 @@ def test_headless_linux_does_not_try_a_browser(monkeypatch: pytest.MonkeyPatch):
     assert feedback.can_open_browser()
 
 
-def test_trimmed_output_is_saved_to_a_file_and_offered_on_the_clipboard(
+@pytest.mark.parametrize("options", [[], ["--no-open"]])
+def test_overflow_never_opens_writes_or_copies_by_default(
+    options: list[str],
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]
 ):
-    copied: list[str] = []
-    monkeypatch.setattr(feedback, "copy_to_clipboard", lambda text: copied.append(text) or True)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected external command"))
     big = "\n".join(f"WARN P005 part.stl: overhang number {i} with a fairly long explanation" for i in range(500))
     monkeypatch.setattr(feedback, "_read_stdin", lambda: big)
-    assert main(["feedback", "--kind", "wrong", "-m", "x"]) == 0
+    assert main(["feedback", "--kind", "wrong", "-m", "x", *options]) == 0
     out = capsys.readouterr().out
-    saved = feedback.cache_dir() / feedback.FULL_OUTPUT_FILE
-    assert saved.read_text(encoding="utf-8").strip() == big
-    assert copied == [big]
-    assert "on your clipboard" in out and str(saved) in out
-    assert len(_no_side_effects[-1]) <= feedback.MAX_URL_CHARS
-    assert str(saved) not in _no_side_effects[-1], "the local file path must not go into the issue"
+    url = out.strip().splitlines()[-1]
+    assert len(url) <= feedback.MAX_URL_CHARS and "cut to fit" in _query(url)["output"]
+    assert "--save-output" in out and "number 499" not in out
+    assert _mcp({"kind": "wrong", "output": big})["structuredContent"]["trimmed_lines"] > 0
+    assert not _no_side_effects and not list(feedback.cache_dir().iterdir())
+
+
+def test_explicit_export_scrubs_full_pipe_and_never_overwrites(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    destination = tmp_path / "report.txt"
+    report = "FAIL P005 /srv/Private Prints/part.stl: issue\n" * 500 + "Done"
+    monkeypatch.setattr(feedback, "_read_stdin", lambda: report)
+    args = ["feedback", "--no-open", "--save-output", str(destination)]
+    assert main(args) == 0
+    assert destination.read_text(encoding="utf-8") == report.replace("/srv/Private Prints/", "") + "\n"
+    monkeypatch.setattr(feedback, "_read_stdin", lambda: "another report")
+    assert main(args) == 2 and destination.read_text(encoding="utf-8").endswith("Done\n")
 
 
 def test_prompts_ask_kind_message_and_offer_the_last_check(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]
 ):
     report = _check_owl(capsys)
-    answers = io.StringIO("9\n2\n\nThe overhang is supported by the stem\n")
+    answers = io.StringIO("9\n2\nyes\nThe overhang is supported by the stem\ny\n")
     shown = io.StringIO()
     monkeypatch.setattr(feedback, "_prompt_streams", lambda: (answers, shown))
     assert main(["feedback"]) == 0
@@ -268,15 +287,25 @@ def test_prompts_ask_kind_message_and_offer_the_last_check(
     q = _query(_no_side_effects[-1])
     assert q["template"] == "wrong-result.yml"
     assert q["description"] == "The overhang is supported by the stem"
-    assert q["output"] == report.strip()
+    assert q["output"] == _expected_report(report)
 
 
-def test_prompts_end_of_input_falls_back_to_defaults(monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]):
+@pytest.mark.parametrize("answer", ["", "\n", "n\n", "maybe\n"])
+def test_browser_needs_explicit_yes_even_with_flags(answer: str, monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]):
+    shown = io.StringIO()
+    monkeypatch.setattr(feedback, "_prompt_streams", lambda: (io.StringIO(answer), shown))
+    assert feedback.run("idea", "new idea", False, False, shown) == 0
+    preview = shown.getvalue()
+    assert preview.index("Description: new idea") < preview.index("Opening the link sends") < preview.index("[y/N]")
+    assert "public issue" in preview and "Nothing was sent" in preview and not _no_side_effects
+
+
+def test_eof_at_message_cancels(monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]):
     monkeypatch.setattr(feedback, "_prompt_streams", lambda: (io.StringIO(""), io.StringIO()))
     with pytest.raises(EOFError):
         feedback._ask_kind((io.StringIO(""), io.StringIO()))
     assert main(["feedback", "--kind", "idea"]) == 0
-    assert _query(_no_side_effects[-1])["title"] == "Idea"
+    assert not _no_side_effects
 
 
 def test_cache_dir_follows_os_conventions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -294,7 +323,54 @@ def test_cache_dir_follows_os_conventions(monkeypatch: pytest.MonkeyPatch, tmp_p
 def test_saved_report_is_capped(capsys: pytest.CaptureFixture[str]):
     feedback.save_last_check(["check", "x.stl"], "y" * (feedback.MAX_STORED_OUTPUT_CHARS * 3))
     data = feedback.load_last_check()
-    assert data is not None and len(data["output"]) < feedback.MAX_STORED_OUTPUT_CHARS + 20
+    assert data is not None and len(data.output) <= feedback.MAX_STORED_OUTPUT_CHARS
+
+
+@pytest.mark.parametrize("folder", ["Private Client Files/", "O'\"'\"'Brien Client/", "Private Client Files\\"])
+def test_summary_first_and_fix_paths_survive_overflow(folder: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    summary = "FAIL: 1 problem that will probably make the print fail, 2 things to check."
+    finding = "FAIL P005 owl.stl: The underside hangs in the air."
+    fix = f"     Fix: Turn the part (printlint orient '{folder}owl.stl' -o '{folder}owl_oriented.stl')."
+    report = "\n".join((summary, finding, fix, "WARN P003 owl.stl: small base\n" * 500))
+    feedback.save_last_check(["check", folder + "owl.stl"], report)
+    cache = (feedback.cache_dir() / feedback.LAST_CHECK_FILE).read_text(encoding="utf-8")
+    assert "Client" not in cache
+    monkeypatch.setattr(feedback, "_read_stdin", lambda: report)
+    for options in ([], ["--last"]):
+        assert main(["feedback", "--no-open", *options]) == 0
+        preview = capsys.readouterr().out
+        url = preview.strip().splitlines()[-1]
+        assert len(url) <= feedback.MAX_URL_CHARS and "Client" not in preview
+        assert _query(url)["output"].splitlines()[:3] == [summary, finding, fix.replace(folder, "")]
+
+
+def test_cache_scrubs_before_writing_and_rejects_legacy_data(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("USERNAME", "testmaker")
+    monkeypatch.setenv("COMPUTERNAME", "deskbox")
+    private = str(Path.home() / "Private Clients" / "testmaker_owl.stl")
+    feedback.save_last_check(["check", private, "--profile=/Private Clients/deskbox.toml"], f"FAIL: deskbox\n     Fix: printlint orient '{private}'")
+    cache = feedback.cache_dir() / feedback.LAST_CHECK_FILE
+    raw = cache.read_text(encoding="utf-8")
+    for forbidden in ("Private Clients", "testmaker", "deskbox", "argv", str(Path.home())):
+        assert forbidden not in raw
+    assert "Fix: printlint orient" in raw and "owl.stl" in raw
+    if os.name == "posix":
+        assert cache.stat().st_mode & 0o077 == 0
+    cache.write_text(json.dumps({"version": feedback.__version__, "argv": [private], "output": "old"}), encoding="utf-8")
+    assert feedback.load_last_check() is None
+
+
+def test_pipe_does_not_take_command_from_stale_or_similar_text(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.setattr(feedback.time, "time", lambda: 100.0)
+    feedback.save_last_check(["check", "other.stl"], "FAIL: café\n")
+    for now, report in [(100.0, "FAIL: cafø\n"), (200.0, "FAIL: café\n")]:
+        monkeypatch.setattr(feedback.time, "time", lambda now=now: now)
+        monkeypatch.setattr(feedback, "_read_stdin", lambda report=report: report)
+        assert main(["feedback", "--no-open"]) == 0
+        fields = _query(capsys.readouterr().out.strip().splitlines()[-1])
+        assert "command" not in fields and fields["output"] == report.strip()
+    monkeypatch.setattr(feedback.time, "time", lambda: 100.0 + 25 * 3600)
+    assert main(["feedback", "--last", "--no-open"]) == 2
 
 
 def _mcp(args: dict[str, Any]) -> dict[str, Any]:
@@ -324,21 +400,36 @@ def test_pipe_between_real_processes(tmp_path: Path):
     """`printlint check ... | printlint feedback --no-open` with real processes and a real pipe, on every CI OS."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
-    env["PRINTLINT_CACHE_DIR"] = str(tmp_path)
-    chk = subprocess.run([sys.executable, "-m", "printlint", "check", str(OWL), "--printer", "a1"], capture_output=True, env=env, timeout=600)
+    env["PRINTLINT_CACHE_DIR"] = str(tmp_path / "cache")
+    env["PYTHONIOENCODING"] = "utf-8"
+    model = tmp_path / "Private Client Files" / "owl.stl"
+    model.parent.mkdir()
+    shutil.copyfile(OWL, model)
+    check = [sys.executable, "-m", "printlint", "check", str(model), "--printer", "a1"]
+    draft = [sys.executable, "-m", "printlint", "feedback", "--no-open", "--kind", "confusing", "-m", "pipe test"]
+    chk = subprocess.run(check, capture_output=True, env=env, timeout=600)
     assert chk.returncode == 1
-    fb = subprocess.run(
-        [sys.executable, "-m", "printlint", "feedback", "--no-open", "--kind", "confusing", "-m", "pipe test"],
-        input=chk.stdout,
-        capture_output=True,
-        env=env,
-        timeout=120,
-    )
-    assert fb.returncode == 0, fb.stderr.decode("utf-8", "replace")
-    url = fb.stdout.decode("utf-8", "replace").strip().splitlines()[-1]
-    q = _query(url)
-    assert q["command"] == "printlint check blocky_primitive_owl.stl --printer a1"
-    assert "P005" in q["output"] and str(ROOT) not in url
+    report = chk.stdout.decode().replace("\r\n", "\n").strip()
+    assert "FAIL P005" in report and "WARN P003" in report
+    expected = _expected_report(report, model)
+    cache = (tmp_path / "cache" / feedback.LAST_CHECK_FILE).read_text(encoding="utf-8")
+    assert "Private Client Files" not in cache and "argv" not in cache
+    last = subprocess.run([*draft, "--last"], capture_output=True, env=env, timeout=120)
+    if sys.platform.startswith("linux"):
+        replay = subprocess.run(draft, input=chk.stdout, capture_output=True, env=env, timeout=120, check=True)
+        replay_fields = _query(replay.stdout.decode().splitlines()[-1])
+        assert "command" not in replay_fields and replay_fields["output"] == expected
+    with subprocess.Popen(check, stdout=subprocess.PIPE, env=env) as producer:
+        pipe = subprocess.run(draft, stdin=producer.stdout, capture_output=True, env=env, timeout=600)
+    assert producer.returncode == 1
+    for fb in (last, pipe):
+        assert fb.returncode == 0, fb.stderr.decode("utf-8", "replace")
+        preview = fb.stdout.decode().replace("\r\n", "\n")
+        url = preview.strip().splitlines()[-1]
+        fields = _query(url)
+        assert len(url) <= feedback.MAX_URL_CHARS and "Private Client Files" not in preview
+        assert fields["command"] == "printlint check owl.stl --printer a1"
+        assert fields["output"] == expected and all(value in preview for value in fields.values() if not value.endswith(".yml"))
 
 
 # --- review-loop regressions ---------------------------------------------------------------------------------------
@@ -481,13 +572,13 @@ def test_cli_message_is_scrubbed(capsys: pytest.CaptureFixture[str], monkeypatch
     monkeypatch.setattr(feedback.platform, "node", lambda: "jdoes-pc")
     home = str(Path.home())
     assert main(["feedback", "--kind", "idea", "-m", f"it broke on {home}/Acme Secret/part.stl on jdoes-pc for jdoe"]) == 0
-    q = _query(_no_side_effects[-1])
+    q = _query(capsys.readouterr().out.strip().splitlines()[-1])
     assert q["description"] == "it broke on part.stl on <computer> for <user>"
 
 
-def test_ctrl_d_at_the_first_prompt_uses_defaults(monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]):
+def test_ctrl_d_at_the_first_prompt_cancels(monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]):
     monkeypatch.setattr(feedback, "_prompt_streams", lambda: (io.StringIO(""), io.StringIO()))
-    assert main(["feedback", "--no-open"]) == 0
+    assert main(["feedback"]) == 0 and not _no_side_effects
 
 
 def test_idea_never_waits_on_an_open_stdin(tmp_path: Path):

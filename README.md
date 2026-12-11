@@ -174,13 +174,14 @@ Something in the output confusing, a result that looks wrong, or printlint will 
 printlint feedback
 ```
 
-It asks what kind of problem it is and for one line about it, then opens a GitHub issue page with your last check, the printlint version, your operating system and Python version already filled in. You can also pipe a check straight into it: `printlint check part.stl --printer a1 | printlint feedback`. Nothing is sent until you press "Create" on GitHub, and you can change any text first.
+Choose the kind of feedback, decide whether to include your last check, and describe the problem in one line. Review the preview in your terminal. It includes the printlint, OS and Python versions. Press Enter to cancel, or type `y` to open the form.
 
-- Folder paths are cut down to file names, and your user name and computer name are removed.
-- Your model file is not uploaded. To share it, drag it into the issue.
-- GitHub asks you to sign in (a free account) if you are not signed in.
-- On a computer without a browser (for example over SSH), or with `--no-open`, it prints the link instead.
-- After a check with problems, printlint prints one reminder line about this command. Add `--no-feedback-hint`, or set `PRINTLINT_NO_FEEDBACK_HINT=1`, to turn it off. For `--last`, printlint keeps a copy of the last check's text report (not the model) in your cache folder.
+**Opening the link sends the previewed fields to GitHub**, even before you sign in. Only clicking **Create** on GitHub posts a public issue. You can edit the form first. Check the preview for private details, including file names. The link itself contains the fields, so treat it like the report. printlint never uploads your model. You can drag it into the issue yourself.
+
+- `printlint check part.stl --printer a1 | printlint feedback` prints a preview and link. So do `--no-open` and noninteractive runs. No browser opens. If a browser fails to open after you say yes, you get the link instead.
+- Long reports are shortened. Nothing goes to your clipboard. To keep the scrubbed text yourself, pipe the check into `printlint feedback --save-output report.txt`. Review the new file before attaching it. Existing files are never overwritten.
+- `printlint feedback --last` uses the most recent text check from the past 24 hours. The user cache holds one shortened command, up to 6,000 characters of report text, a timestamp, version and a fingerprint to match recent pipes. printlint removes recognized folders and user and computer names **before** saving. A new check replaces the old entry; JSON checks do not save reports.
+- After a check with problems, printlint prints one reminder line. Add `--no-feedback-hint`, or set `PRINTLINT_NO_FEEDBACK_HINT=1`, to turn it off.
 
 Or open an issue form directly: [new issue](https://github.com/saphid/printlint/issues/new/choose) (confusing output, wrong result, install or run problem, or an idea).
 
