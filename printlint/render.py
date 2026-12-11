@@ -33,6 +33,20 @@ PALETTE: list[tuple[float, float, float]] = [
 
 
 _MARKER_RGB: dict[str, tuple[int, int, int]] = {"error": (239, 68, 68), "warning": (250, 204, 21)}
+_MARKER_NAMES = {
+    "P004": "floating body",
+    "P005": "unsupported overhang",
+    "P006": "thin wall",
+    "P007": "floating layer",
+    "P008": "fragile section",
+    "P009": "narrow gap",
+    "G001": "outside printable area",
+    "G003": "unsupported path",
+    "G007": "non-planar move",
+    "G009": "fan exposure",
+    "G013": "missing brim",
+    "sweep_clearance": "movement clearance",
+}
 MAX_MARKERS = 24
 
 
@@ -128,13 +142,35 @@ def _draw_markers(
         draw.text((tx, ty), text, fill=col)
 
 
-def _marker_legend(markers: list[Marker]) -> str:
-    if not markers:
-        return ""
+def _draw_header(draw: ImageDraw.ImageDraw, header: str, markers: list[Marker], pad: int, blind: bool) -> None:
+    color = (226, 232, 240)
     counts: dict[str, int] = {}
     for mk in markers:
         counts[mk.rule] = counts.get(mk.rule, 0) + 1
-    return "  |  Markers: " + ", ".join(f"{r} x{n}" if n > 1 else r for r, n in counts.items())
+    labels = []
+    for rule, count in counts.items():
+        label = f"{rule} {_MARKER_NAMES[rule]}" if not blind and rule in _MARKER_NAMES else rule
+        labels.append(f"{label} x{count}" if count > 1 else label)
+    if labels:
+        key = "Markers: " + ", ".join(labels)
+        if blind:
+            header += "  |  " + key
+        else:
+            draw.text((pad, 31), key, fill=color)
+    draw.text((pad, 14), header, fill=color)
+
+
+def _front_views(*, blind: bool, gcode: bool) -> list[tuple[str, tuple[float, float, float], tuple[float, float, float]]]:
+    """Look from low Y so low X is left. Preserve the original cameras for blinded comparisons."""
+    front_y = 1.0 if blind else -1.0
+    front, rear = ("+Y", "-Y") if blind else ("-Y", "+Y")
+    height = 0.58 if gcode else 0.62
+    up = (0.0, 0.0, 1.0)
+    return [
+        (f"Iso Front ({front} 3/4)", (0.65, front_y, height), up),
+        (f"Iso Rear ({rear} 3/4)", (-0.65, -front_y, height), up),
+        ("Front Elevation" if gcode and blind else f"Front Elevation ({front})", (0.0, front_y, 0.06), up),
+    ]
 
 
 def _camera_basis(view_from: np.ndarray, up_hint: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -515,9 +551,7 @@ def _render_gcode(
     half_extent = max(0.5 * float(np.linalg.norm(bmax - bmin)) * 1.05, 5.0)
 
     views = [
-        ("Iso Front (+Y 3/4)", (0.65, 1.0, 0.58), (0.0, 0.0, 1.0)),
-        ("Iso Rear (-Y 3/4)", (-0.65, -1.0, 0.58), (0.0, 0.0, 1.0)),
-        ("Front Elevation", (0.0, 1.0, 0.06), (0.0, 0.0, 1.0)),
+        *_front_views(blind=blind, gcode=True),
         ("Top Plan (+Z)", (0.0, -0.01, 1.0), (0.0, 1.0, 0.0)),
     ]
     pw, ph = 360, 360
@@ -530,11 +564,10 @@ def _render_gcode(
     if analysis.plate_count > 1:
         pl_name = render_plate.plate_label or f"plate_{plate_idx}"
         title = f"{title} ({pl_name}, {plate_idx}/{analysis.plate_count})"
-    draw.text(
-        (pad, 14),
-        f"{title}  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {render_plate.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support"
-        f"{_marker_legend(markers or [])}",
-        fill=(226, 232, 240),
+    _draw_header(
+        draw,
+        f"{title}  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {render_plate.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support",
+        markers, pad, blind,
     )
 
     # Subsample evenly if huge so rendering stays snappy
@@ -668,14 +701,15 @@ def render_with_markers(
     exp_pack = _build_assembled(sub.root, sub.instances, color_map, explode_factor=0.30) if asm_pack else None
 
     # Tuple: (label, view_from, up_hint, cutaway_axis, mode: "plate"|"asm"|"explode")
+    elevations = _front_views(blind=blind, gcode=False)
     if asm_pack is not None:
         panel3 = (
-            ("Exploded Iso Rear", (-0.65, -1.0, 0.58), (0.0, 0.0, 1.0), None, "explode")
+            ("Exploded Iso Rear", (-0.65, -1.0 if blind else 1.0, 0.58), (0.0, 0.0, 1.0), None, "explode")
             if explode
             else ("Assembled Iso", (0.65, 1.0, 0.55), (0.0, 0.0, 1.0), None, "asm")
         )
         views = [
-            ("Print Plate Iso (Parts Open)", (0.65, 1.0, 0.62), (0.0, 0.0, 1.0), None, "plate"),
+            ("Print Plate Iso (Parts Open)", elevations[0][1], (0.0, 0.0, 1.0), None, "plate"),
             ("Print Plate Top (+Z)", (0.0, -0.01, 1.0), (0.0, 1.0, 0.0), None, "plate"),
             panel3,
             ("Exploded Assembled Iso", (0.65, 1.0, 0.58), (0.0, 0.0, 1.0), None, "explode"),
@@ -686,9 +720,7 @@ def render_with_markers(
         ]
     else:
         views = [
-            ("Iso Front (+Y 3/4)", (0.65, 1.0, 0.62), (0.0, 0.0, 1.0), None, "plate"),
-            ("Iso Rear (-Y 3/4)", (-0.65, -1.0, 0.62), (0.0, 0.0, 1.0), None, "plate"),
-            ("Front Elevation (+Y)", (0.0, 1.0, 0.06), (0.0, 0.0, 1.0), None, "plate"),
+            *((label, camera, up, None, "plate") for label, camera, up in elevations),
             ("Right Side (+X)", (1.0, 0.0, 0.06), (0.0, 0.0, 1.0), None, "plate"),
             ("Top Plan (+Z)", (0.0, -0.01, 1.0), (0.0, 1.0, 0.0), None, "plate"),
             ("Bottom Bed Face (-Z)", (0.0, 0.01, -1.0), (0.0, 1.0, 0.0), None, "plate"),
@@ -713,8 +745,7 @@ def render_with_markers(
     else:
         t_head = ", ".join(name for name, _ in placed[:4])
         header = f"{t_head}  |  BBox: {dims[0]:.1f} x {dims[1]:.1f} x {dims[2]:.1f} mm  |  {pcs_label}{asm_tag}"
-    header += _marker_legend([mk for mk, _ in marker_pts])
-    draw.text((pad, 14), header, fill=(226, 232, 240))
+    _draw_header(draw, header, [mk for mk, _ in marker_pts], pad, blind)
 
     for i, (label, vfrom, uph, cut_ax, mode) in enumerate(views):
         r_idx, c_idx = i // cols, i % cols

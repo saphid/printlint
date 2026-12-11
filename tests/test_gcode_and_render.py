@@ -15,6 +15,7 @@ from PIL import Image
 from printlint import Brief, check, check_gcode
 from printlint.cli import main as cli_main
 from printlint.judge import build_packet, calibration, combined, parse_score
+from printlint.plain import where
 from printlint.profiles import resolve_profile
 from printlint.render import render
 
@@ -144,6 +145,37 @@ def test_zbuffered_render_single_multipart_and_gcode(tmp_path):
     gc.write_text(_sample_gcode_with_arcs(), encoding="utf-8")
     out3 = render(gc, tmp_path / "gcode.png")
     assert out3.exists() and np.asarray(Image.open(out3)).std() > 5.0
+
+
+@pytest.mark.parametrize("kind", ["stl", "gcode"])
+def test_front_left_marker_matches_text_in_front_and_top_views(tmp_path, kind):
+    source = tmp_path / f"corner.{kind}"
+    if kind == "stl":
+        base = trimesh.creation.box(extents=[40, 30, 2]).apply_translation([120, 115, 1])
+        post = trimesh.creation.box(extents=[8, 10, 18]).apply_translation([104, 105, 11])
+        trimesh.util.concatenate([base, post]).export(source)
+        front, top = (682, 80, 320), (14, 436, 320)
+    else:
+        lines = ["G90", "M83", "G28"]
+        for layer in range(1, 101):
+            right, back = (140, 130) if layer <= 10 else (108, 110)
+            lines.extend([
+                f";Z:{layer / 5}", f"G0 X100 Y100 Z{layer / 5}", f"G1 X{right} E1", f"G1 Y{back} E1",
+                "G1 X100 E1", "G1 Y100 E1",
+            ])
+        source.write_text("\n".join(lines) + "\nM84\n", encoding="utf-8")
+        front, top = (14, 476, 360), (388, 476, 360)
+
+    point = (104, 105, 20)
+    assert "front-left" in where(point, (100, 100, 0), (140, 130, 20), layer=kind == "gcode")
+    finding = {"rule": "P008" if kind == "stl" else "G003", "ok": False, "severity": "error", "location": point}
+    output = render(source, tmp_path / f"{kind}.png", findings=[finding])
+    pixels = np.asarray(Image.open(output))
+    for left, upper, size in (front, top):
+        panel = pixels[upper : upper + size, left : left + size]
+        rows, cols = np.nonzero(np.all(panel == (239, 68, 68), axis=2))
+        assert len(cols) and cols.mean() < size / 2
+        assert rows.mean() < size / 2 if (left, upper, size) == front else rows.mean() > size / 2
 
 
 def test_judge_packet_anonymizes_overlapping_filenames(tmp_path):

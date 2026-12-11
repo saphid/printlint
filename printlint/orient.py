@@ -78,16 +78,23 @@ def orient(
             **o.pose_dict(),
         }
 
+    pose = _as_dict(chosen)
+    if seat:
+        transform = np.eye(4)
+        transform[2, 3] = -combined.bounds[0, 2]
+        pose["transform"] = transform.tolist()
+        pose["translation_mm"] = transform[:3, 3].tolist()
+
     result: dict[str, Any] = {
         "source": src.name,
         "out": None,
         "index": index,
         "seat": seat,
-        "chosen": _as_dict(chosen),
+        "chosen": pose,
         "suggestions": [_as_dict(o) for o in suggestions],
     }
     if out_p is not None:
-        m4 = np.asarray(chosen.transform, dtype=np.float64)
+        m4 = np.asarray(pose["transform"], dtype=np.float64)
         moved = []
         for name, m in objects:
             mc = m.copy()

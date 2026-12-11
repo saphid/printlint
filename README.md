@@ -4,7 +4,7 @@ printlint checks a 3D model before you print it and tells you what is likely to 
 
 ![printlint result for an example part: a red marker on an overhang that needs support, yellow markers on thin fins that may snap](docs/images/owl-check.png)
 
-*An example part from this repo (`blocky_primitive_owl.stl`), checked for a Bambu A1. Red dot: a problem that will probably fail, here a large overhang (the underside of the big block, which sits on a small stem). Yellow dot: a warning, here thin fins on top that may snap. The top row shows the part from four sides; the bottom row shows it from above, from below (the face on the bed), and cut through the middle twice. In the cut-through views, dark red is just the cut surface, not a problem.*
+*An example part from this repo (`blocky_primitive_owl.stl`), checked for a Bambu A1. The red dot marks an unsupported overhang under the big block. The yellow dot marks a thin fin that may snap. The top row shows the part from four sides; the bottom row shows it from above, from below (the face on the bed), and cut through the middle twice. In the cut-through views, dark red is just the cut surface, not a problem.*
 
 It works on the files you already have: STL, 3MF or OBJ from any design tool (Fusion, Onshape, Tinkercad, OpenSCAD, Blender) or from a download site. It is free and open source (MIT license), and it runs on your own computer without uploading anything.
 
@@ -75,29 +75,27 @@ Check it worked with `printlint --version`. To update later: `pipx upgrade print
 printlint check part.stl --printer a1
 ```
 
-Printer names include `a1`, `a1mini`, `p1s`, `p2s`, `x1c`, `mk4` and `ender3`; `printlint profiles` lists them all (see also [Questions](#questions)). It assumes PLA and a 0.4 mm nozzle; add `--material petg` or `--nozzle 0.6` to change that. In the commands below, replace `part.stl` with your file (drag it in again).
+Printer names include `a1`, `a1mini`, `p1s`, `p2s`, `x1c`, `mk4` and `ender3`; `printlint profiles` lists them all (see also [Questions](#questions)). The defaults are `p1s`, PLA and a 0.4 mm nozzle. Check the profile on the first line and use `--printer`, `--material petg` or `--nozzle 0.6` to change it. In the commands below, replace `part.stl` with your file (drag it in again).
 
 This is the real output for the example part in the picture:
 
 ```text
-WARN P003 blocky_primitive_owl.stl: The part is 92 mm tall but only a small base touches the bed (7% of the space it covers when seen from above), so it may wobble or get knocked loose while printing.
-     Fix: Add a brim in your slicer (a wide, thin rim on the first layer that holds the part down).
-FAIL P005 blocky_primitive_owl.stl: 1412 mm² (about 38 x 38 mm) of the part's underside hangs in the air with nothing below it, so it will sag or fail without supports. It is a flat ledge sticking straight out, near the bottom of the part (12 mm above its base), in the middle [position in the model file: X 0, Y 0, Z 12].
-     Fix: Turn on supports in your slicer, or turn the part so this surface faces up or lies on the bed (printlint orient blocky_primitive_owl.stl -o blocky_primitive_owl_oriented.stl finds the way up with the least overhang and puts it on the bed).
-WARN P008 blocky_primitive_owl.stl: A thin section (1 mm thick, 8 mm wide) may snap along a layer line, at the top of the part (87.9 mm above its base), toward the left (seen from the front) [position in the model file: X -11, Y 2, Z 88]. Another one is at the top of the part (87.9 mm above its base), toward the right (seen from the front) [position in the model file: X 11, Y 2, Z 88].
-     Fix: Make it thicker, or add a small brace where it joins the part. If you cannot change the model, printing the part on its side makes this spot stronger.
-FAIL: 1 problem that will probably make the print fail, 2 things to check. Score 9.1/10 (10 of 11 checks passed; things to check do not lower it).
+FAIL: 1 problem, 2 warnings | Profile: a1 / pla / 0.4 mm nozzle
+FAIL P005 blocky_primitive_owl.stl: 1412 mm² (about 38 x 38 mm) of the underside may sag without support. It is a flat ledge sticking straight out, near the bottom of the part (12 mm above its base), in the middle [file: X 0, Y 0, Z 12].
+     Fix: Enable supports in your slicer, or try a new orientation and recheck: printlint orient blocky_primitive_owl.stl -o blocky_primitive_owl_oriented.stl
+WARN P003 blocky_primitive_owl.stl: Only 7% of the footprint touches the bed. This 92 mm part may wobble.
+     Fix: Add a brim in your slicer to widen the first layer.
+WARN P008 blocky_primitive_owl.stl: A thin section (1 mm thick, 8 mm wide) may snap along a layer line, at the top of the part (87.9 mm above its base), toward the left (seen from the front) [file: X -11, Y 2, Z 88]. Another one is at the top of the part, toward the right.
+     Fix: Make it thicker or add a small brace where it joins the part.
 ```
 
-**How to read it.** Each problem takes two lines. The first says what is wrong and where it is on the part; the line after `Fix:` says what to do. `FAIL` means the print will probably fail as the model is now. `WARN` means it may print, but check it. The code (for example `P005`) names the check, so you can look it up with `printlint rules` or search for it.
+**How to read it.** Start with the first `FAIL` and its `Fix:`. Here, the ledge needs support. `FAIL` means a check did not pass, not that the print is certain to fail. `WARN` marks something to review. Warnings come last and only block a pass with `--strict`. Look up a code such as `P005` with `printlint rules`.
 
-Where a problem is, the words come first: "near the bottom", "toward the left (seen from the front)", as you look at the part from the front of the printer. The numbers in square brackets are the same spot as X, Y, Z in millimetres, in the model file's own coordinates. The picture marks the same spots, so you do not need to read the numbers. The brim advice is about the whole base, so it has no dot.
+Left and right match the picture's **Front Elevation**. From above, the front is at the bottom of the picture (low Y) and left is low X. The brackets give the spot in millimetres in the model file, or on the bed for G-code. A dot marks the reported location, not every similar spot. The brim advice concerns the whole base, so it has no dot.
 
-The last line is the summary. Any `FAIL` makes the whole result `FAIL`. The score only counts how many checks passed (here 10 of 11, so 9.1 out of 10); warnings do not lower it. A model with no problems ends with a line like `PASS: nothing that should make the print fail. Score 10/10 (11 of 11 checks passed).`
+Use `--details` for exact measurements and limits. For scripts, `--json` and MCP return `passed` for the selected mode, including `--strict` (MCP `strict: true`). The CLI exits `0` for a pass, `1` for a failed check and `2` for invalid arguments or configuration. The structured `score` tracks the fraction of error-level checks passed, not the chance of a good print. Warnings can fail a strict check even with a score of 10.
 
-For the exact measurements behind each line (areas, angles, limits), add `--details`. `--json` gives everything as data, for scripts and AI assistants.
-
-If the model is saved above the bed (common for CAD exports), `P003` says by how much. Many slicers drop it onto the bed for you, but not all do, so printlint still counts it as a problem. To write a copy that sits on the bed and keeps its orientation, run `printlint orient part.stl --seat -o part_on_bed.stl`.
+If the model is saved above the bed, `P003` reports the offset and how much of the base would touch the bed at Z=0. Not all slicers correct the offset, so it still fails. `printlint orient part.stl --seat -o part_on_bed.stl` moves the whole file along Z only, without rotating it or changing X or Y. Check the copy again: meeting the contact minimum does not guarantee adhesion.
 
 **3. Get the picture** with the problems marked. `--from-check` runs the check first; `-o` names the image file it writes in the current folder:
 
@@ -148,7 +146,7 @@ If the assistant says it cannot start printlint, replace `"printlint"` with the 
 
 If you installed with `py -m pip` and `where printlint` finds nothing (the "not recognized" case above), use `"command": "py"` and `"args": ["-m", "printlint", "mcp"]` instead.
 
-Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets six tools: check, inspect (sizes, weight, bed contact), render (the picture), orient (turn the part to its best print orientation), rules and profiles.
+Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets six tools: check, inspect (sizes, weight, bed contact), render (the picture), orient (suggest a print orientation or move the part to Z=0), rules and profiles.
 
 There is also an Agent Skill, a short instruction file that tells an assistant when to run printlint and how to read the results. Setup for Claude Code, Codex and Hermes Agent is in [Agent Skill and MCP Setup](#agent-skill-and-mcp-setup).
 
@@ -166,7 +164,7 @@ There is also an Agent Skill, a short instruction file that tells an assistant w
 
 **What does it not know?** It checks geometry against your printer and material limits. It does not know your exact slicer settings, unless you check the sliced file. A `PASS` means the model has no problems printlint can find, not that the print cannot fail.
 
-**Can it fix the model for me?** It can turn a part to a better print orientation: `printlint orient part.stl -o part_oriented.stl`. Other fixes you make in your design tool (or your AI assistant makes them).
+**Can it fix the model for me?** `printlint orient part.stl -o part_oriented.stl` writes a suggested orientation based on overhangs and bed contact. It may keep the original orientation. Run `printlint check part_oriented.stl` with the same profile to see what still needs attention.
 
 Everything below is reference material: every command and option, the full list of checks, and setup details for AI agents.
 
@@ -211,7 +209,7 @@ printlint render part.stl --from-check -o issues.png   # mark every failing find
 printlint check model.gcode.3mf --printer p2s --material pla_silk
 printlint check model.gcode.3mf --printer p2s --plate 2   # one plate of a multi-plate job
 
-# 5b. Write the part in its best print orientation (.stl/.obj/.ply/.3mf; 4x4 transform, quaternion and Euler angles in --json)
+# 5b. Try a suggested print orientation (.stl/.obj/.ply/.3mf; 4x4 transform, quaternion and Euler angles in --json)
 printlint orient part.stl -o part_oriented.stl --json
 printlint orient part.stl --seat -o part_on_bed.stl   # keep the orientation, only move it onto the bed (Z=0)
 
@@ -256,6 +254,8 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `A002` | T3 | universal | Assembled instances are physically engaged (`surface gap <= 3 mm`) |
 | `C001` | T1/T3 | brief | Free-standing CoM inside footprint (supports `use_rotate_deg` and `load_point_mm`) + static tip-over angle check |
 | `G001–G013` | T1–T3 | gcode | Sliced `.gcode` / multi-plate `.gcode.3mf` bounds & exclusion zones, start/end sequences, G2/G3 arc layer connectivity (layers follow slicer `; Z_HEIGHT:` / `;Z:` markers, so scarf-seam ramps stay in one layer), enclosed heat-creep (active chamber cooling aware), min layer time, AMS-aware tool changes (`--multicolor`), non-planar XYZ extrusion, slicer/profile drift (printer ID/nozzle/material), aux-fan proximity, and AMS/plate preflight: incompatible mixed materials (G010), flush + prime-tower waste (G011), bed plate type vs material and bed temperature (G012), and missing brims (G013) |
+
+**G008 has two severities.** The catalog lists `error`, the highest severity. A printer or nozzle mismatch is an error when you explicitly selected that printer or nozzle, otherwise a warning. A filament family mismatch is a warning. A missing `printer_model_id` in a plate's `slice_info.config` also warns: printlint cannot verify that ID, even if another field names the model. That alone is not a mismatch. Check the selected printer in the slicer and re-slice if it is wrong.
 
 ### Typed Briefs, Probes & Profiles
 

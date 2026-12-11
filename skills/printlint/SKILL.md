@@ -58,7 +58,8 @@ If the `printlint` MCP tools are available, prefer them: `printlint_check` takes
 | One plate of a multi-plate job | `printlint check job.gcode.3mf --plate 2 --printer p2s --json` |
 | Trusted high-poly file over 500k faces | `printlint check cup.3mf --max-faces 1500000 --json` |
 | Geometry metrics + orientation ideas | `printlint inspect part.stl --json` |
-| Write the best print orientation | `printlint orient part.stl -o part_oriented.stl --json` |
+| Try a suggested orientation | `printlint orient part.stl -o part_oriented.stl --json` |
+| Move the whole file to Z=0 without rotating or changing XY | `printlint orient part.stl --seat -o part_on_bed.stl --json` |
 | Visual check (8-view PNG) | `printlint render ./my_part -o preview.png --explode` |
 | Failing spots marked on the PNG | `printlint render part.stl --from-check -o issues.png` |
 | Rule catalog / profiles | `printlint rules --json` · `printlint profiles --json` |
@@ -69,8 +70,8 @@ Built-in printers: `p2s`, `p1s` (default), `x1c`, `a1`, `a1mini`, `mk4`, `ender3
 
 1. Export the model in its intended print orientation, seated on Z = 0.
 2. Run `printlint check <target> --json` with the user's printer and material. Add `--brief` when a typed brief exists.
-3. Read the report. `passed` and `score` summarise it. Act on findings where `ok` is `false`:
-   - `severity: "error"` blocks the print. `severity: "warning"` is advisory unless you used `--strict`.
+3. Lead with `passed`, the problem and warning counts, and the effective printer, material and nozzle from `metrics.profile` when present. For findings with `ok: false`, give the first blocking issue and its `fix` before warnings. Use `plain` for the location and explanation. For human-readable measurements use `printlint check part.stl --details`.
+   - `severity: "error"` blocks a pass. `severity: "warning"` is advisory unless you used `--strict`. The `score` measures progress across error-level checks, not the probability of a successful print.
    - `tier` says how the rule knows: `1` = `T1:math` (geometric fact, fix it), `2` = `T2:slice` (layer/slicer evidence, fix it or justify supports), `3` = `T3:empirical` (printer/material advice, usually a warning).
    - `hint`, when present, gives exact numbers to change. For example `required_mm` (P006: raise thin walls to this thickness, starting at `location` when it is not `null`; `deficit_mm` is the gap at the thinnest point, and P006 passes once at most 2% of the surface is thin), `rotate_to_face_normal` (P003: put this face on the bed), `worst_angle_deg` vs `max_overhang_deg` (P005), `overlap_mm3` (A001, P001 object overlap).
    - Field-by-field details: [references/report-format.md](references/report-format.md).
@@ -83,7 +84,10 @@ For full CAD submissions (`submission.json`, parametric source, `--rebuild`), fo
 
 ## Pitfalls
 
-- **Exit code vs JSON with `--strict`:** the CLI's JSON `passed` ignores `--strict`; the exit code honours it. The MCP `printlint_check` sets `passed` to the strict result when `strict` is true.
+- **Strict mode:** CLI text, exit status, JSON `passed` and MCP `passed` agree. Warnings alone fail with `--strict` (MCP `strict: true`), even at `score: 10`.
+- **Bed contact:** a raised part fails P003 even if the seated contact meets the minimum. Use `--seat` for a Z offset only. Recheck the copy after any orientation change: it may still need supports or a wider base.
+- **Thin walls:** change the model to meet P006 `required_mm`. A smaller nozzle alone does not lower the default 1.2 mm floor.
+- **G008:** use each finding's severity. A missing plate `printer_model_id` warns even if the file names a model; it is not evidence of a mismatch. Check the slicer profile. A printer or nozzle mismatch fails for an explicitly selected printer or nozzle and warns otherwise. Filament family mismatches warn.
 - **STEP without `[cad]`:** the check fails `M001` with "STEP/STP support requires optional 'cad' dependencies". Install the extra; do not convert by hand.
 - **Directories:** a directory target uses its `submission.json`, else it auto-discovers mesh files. With `--brief`, `submission.json` is required. STEP files are never auto-discovered: pass them directly or declare them in `submission.json`.
 - **Print-in-place and multi-body parts:** `P004` expects one body per file, so a single STL of a print-in-place hinge fails with "2 bodies". Do not fuse the parts to pass: declare the body count in `submission.json` (for example `{"parts": [{"file": "hinge.stl", "bodies": 2}]}`) and check the directory instead. `P009` then checks that separate bodies keep the material's `min_clearance_mm` gap so they do not fuse.

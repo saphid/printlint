@@ -586,16 +586,21 @@ def _check_single_plate(
             g008_issues += 1
 
         if analysis.slice_info_present and analysis.dropped_printer_model_id:
+            model = analysis.printer_model or detected_printer
+            model_note = f" The file names {model}, but" if model else " Without it,"
             findings.append(
                 Finding(
                     "G008",
                     False,
-                    "slice_info.config has empty/missing printer_model_id (dropped target printer model ID)",
+                    "slice_info.config has empty/missing printer_model_id",
                     src,
                     severity="warning",
                     tier=2,
-                    plain="The file does not say which printer it was sliced for; some printers refuse to start it.",
-                    fix="Slice again with your printer selected in the slicer, and export again.",
+                    plain=(
+                        f"The plate is missing its printer ID (printer_model_id).{model_note} printlint cannot"
+                        " verify the target by ID. This alone is not a printer mismatch."
+                    ),
+                    fix="Check the printer in your slicer. If it is wrong, select your printer's profile and slice again.",
                 )
             )
             g008_issues += 1
@@ -683,7 +688,7 @@ def _check_single_plate(
                 Finding(
                     "G009",
                     False,
-                    f"{aux_count} model segment(s) sit in left-side auxiliary cooling fan zone "
+                    f"{aux_count} model segment(s) sit in auxiliary cooling fan zone "
                     f"{[round(v, 1) for v in aux_zone_hit]} on {profile.printer.name} "
                     f"(height {model_height_mm:.1f} mm) — risking warping/uneven cooling; "
                     f"reposition away from the aux fan or reduce aux fan speed",

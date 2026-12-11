@@ -478,36 +478,26 @@ def seated(ctx: Context) -> Iterator[Finding]:
                     side = "above" if zmin > 0 else "below"
                     plain = (
                         f"{'The model' if whole else 'This object'} is saved {mm(abs(zmin))} {side} the print bed."
-                        " Many slicers move it onto the bed when you import it, but not all do, and printlint cannot"
-                        " tell which one you use."
+                        " Not every slicer corrects this."
                     )
                     if contact_ok:
-                        plain += f" Once it sits on the bed, its base touches {mm2(contact)}, which is enough to stick"
+                        plain += f" At Z=0, bed contact would be {mm2(contact)} (minimum {mm2(min_req)})."
                         if height > 25.0 and _needs_brim(contact, fp_area, fp_short, height):
-                            plain += ", but it is tall for that base, so add a brim (a wide, thin rim on the first layer)."
-                        else:
-                            plain += "."
+                            plain += " The base is narrow for its height; consider a brim."
                         fix = (
-                            "Load it in your slicer and check it sits on the plate. To fix the file, move it to Z=0"
-                            + (f" when you export from CAD, or run: {orient_cmd(src, seat=True)}" if whole else " in your CAD program.")
+                            f"Set the base to Z=0 when exporting, or run: {orient_cmd(src, seat=True)}"
+                            if whole else "Move this object's base to Z=0 in your CAD program."
                         )
                     else:
-                        plain += (
-                            f" Even on the bed, only {mm2(contact)} of it would touch the bed;"
-                            f" it needs about {mm2(min_req)} to stay stuck."
-                        )
+                        plain += f" Even at Z=0, only {mm2(contact)} would touch the bed (minimum {mm2(min_req)})."
                         fix = (
-                            f"Move it to Z=0 and stand it on a bigger flat face, or run: {orient_cmd(src)}"
-                            " (picks a better way up and puts it on the bed)."
+                            f"Place a wider face on the bed at Z=0. To try a suggested orientation, run: {orient_cmd(src)}"
                             if whole
                             else "Move it to Z=0 and stand it on a bigger flat face in your CAD program."
                         )
                 else:
-                    plain = (
-                        f"Only {mm2(contact)} of the part touches the print bed; it needs about {mm2(min_req)}"
-                        " to stay stuck while printing."
-                    )
-                    fix = "Add a brim in your slicer, or give the part a wider flat base."
+                    plain = f"Only {mm2(contact)} touches the print bed (minimum {mm2(min_req)})."
+                    fix = "Give the part a wider flat base or place a larger face on the bed."
                 tilted = find_tilted_base_face(m, contact)
                 if tilted is not None:
                     msg += (
@@ -535,12 +525,8 @@ def seated(ctx: Context) -> Iterator[Finding]:
                     )
                     if best is not None:
                         msg += f"; re-orienting onto normal {list(best.normal)} gives {best.bed_contact_mm2:.0f} mm^2 contact"
-                        fix = (
-                            f"Turn it onto another side: {orient_cmd(src)} gives {mm2(best.bed_contact_mm2)}"
-                            " of bed contact and puts it on the bed. Or add a brim in your slicer."
-                            if whole
-                            else f"Turn it onto a side that gives {mm2(best.bed_contact_mm2)} of bed contact, or add a brim in your slicer."
-                        )
+                        if whole and on_bed:
+                            fix = f"Try a wider face on the bed. For a suggested orientation, run: {orient_cmd(src)}"
                         p003_hint["suggested_orientation"] = {
                             "normal": list(best.normal),
                             "bed_contact_mm2": best.bed_contact_mm2,
@@ -574,11 +560,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                             " wide), so it may wobble or get knocked loose while printing."
                         )
                     else:
-                        warn_plain = (
-                            f"The part is {mm(height)} tall but only a small base touches the bed ({contact_ratio:.0%}"
-                            " of the space it covers when seen from above), so it may wobble or get knocked loose"
-                            " while printing."
-                        )
+                        warn_plain = f"Only {contact_ratio:.0%} of the footprint touches the bed. This {mm(height)} part may wobble."
                     tilted = find_tilted_base_face(m, contact)
                     if tilted is not None:
                         warn_msg += (
@@ -601,7 +583,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                         tier=3,
                         hint=warn_hint,
                         plain=warn_plain,
-                        fix="Add a brim in your slicer (a wide, thin rim on the first layer that holds the part down).",
+                        fix="Add a brim in your slicer to widen the first layer.",
                     )
 
 
@@ -754,10 +736,7 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
             p005_hint: dict[str, Any] | None = None
             p005_plain = p005_fix = None
             if not ok:
-                p005_plain = (
-                    f"{area(rep.unsupported_area_mm2)} of the part's underside hangs in the air with nothing"
-                    " below it, so it will sag or fail without supports."
-                )
+                p005_plain = f"{area(rep.unsupported_area_mm2)} of the underside may sag without support."
                 if worst is not None:
                     biggest = (
                         "It is"
@@ -767,13 +746,14 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
                     if worst.angle_deg >= 80.0:
                         shape = "a flat ledge sticking straight out" if worst.kind == "cantilever" else "a flat underside"
                     else:
-                        shape = f"a slope {num(worst.angle_deg)}° from upright (more than {num(prof.max_overhang_deg)}° sags)"
+                        shape = f"a slope {num(worst.angle_deg)}° from upright (profile limit {num(prof.max_overhang_deg)}°)"
                     p005_plain += f" {biggest} {shape}, {where(worst.location, *m.bounds)}."
-                p005_fix = "Turn on supports in your slicer, or turn the part so this surface faces up or lies on the bed" + (
-                    f" ({orient_cmd(ctx.sub.root / f)} finds the way up with the least overhang and puts it on the bed)."
-                    if label == f
-                    else "."
-                )
+                if ctx.brief.supports:
+                    p005_fix = "Check that supports reach this area in your slicer's preview."
+                elif label == f:
+                    p005_fix = f"Enable supports in your slicer, or try a new orientation and recheck: {orient_cmd(ctx.sub.root / f)}"
+                else:
+                    p005_fix = "Enable supports in your slicer or turn this object so the surface faces up."
             if not ok and worst is not None:
                 msg = (
                     f"unsupported overhang {rep.unsupported_area_mm2:.0f} mm^2 "
@@ -840,10 +820,9 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
                 thinnest = f"; the thinnest is {mm(rep.min_thickness_mm)}" if rep.min_thickness_mm is not None else ""
                 at = f", {where(rep.thinnest_location, *m.bounds)}" if rep.thinnest_location is not None else ""
                 p006_plain = (
-                    f"Some walls are thinner than {mm(lim)}, too thin to print reliably with this nozzle"
-                    f" ({rep.thin_fraction:.0%} of the surface{thinnest}{at})."
+                    f"{rep.thin_fraction:.0%} of the surface is thinner than the profile minimum of {lim:g} mm{thinnest}{at}."
                 )
-                p006_fix = f"Make these walls at least {mm(lim)} thick, or use a smaller nozzle (--nozzle)."
+                p006_fix = f"Thicken these walls to at least {lim:g} mm in the model, then export and check again."
             if not ok and rep.min_thickness_mm is not None:
                 p006_hint = {
                     "min_thickness_mm": round(rep.min_thickness_mm, 3),
@@ -904,7 +883,7 @@ def _more_spots(spots: list[dict], m: trimesh.Trimesh) -> str:
     """' Another one is <where>.' / ' 2 more like it; the next is <where>.' for the 2nd+ hits of a P008 list."""
     if len(spots) < 2:
         return ""
-    nxt = where(spots[1]["location"], *m.bounds)
+    nxt = where(spots[1]["location"], *m.bounds, brief=True)
     if len(spots) == 2:
         return f" Another one is {nxt}."
     return f" There are {len(spots) - 1} more like it; the next is {nxt}."
@@ -954,10 +933,7 @@ def slender_features(ctx: Context) -> Iterator[Finding]:
                         f"A thin section ({mm(worst_n['short_side_mm'])} thick, {mm(worst_n['long_side_mm'])} wide){holds}"
                         f" may snap along a layer line, {where(loc_n, *m.bounds)}.{more_n}"
                     ),
-                    fix=(
-                        "Make it thicker, or add a small brace where it joins the part. If you cannot change the"
-                        " model, printing the part on its side makes this spot stronger."
-                    ),
+                    fix="Make it thicker or add a small brace where it joins the part.",
                 )
 
             if cants:
@@ -1454,7 +1430,10 @@ _GCODE_RULES: tuple[RuleMeta, ...] = (
         tier=2,
         severity="error",
         scope="gcode",
-        doc="Slicer/profile drift check comparing sliced printer model/ID, nozzle diameter, and filament family against active profile.",
+        doc=(
+            "Printer or nozzle mismatch: error for an explicitly selected printer or nozzle, warning for defaults. "
+            "Missing plate printer ID and filament family mismatch are warnings."
+        ),
     ),
     RuleMeta(
         "G009",

@@ -329,10 +329,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             multicolor=args.get("multicolor"),
             plate=_opt_int(args, "plate"),
         )
-        data = rep.to_dict()
-        if args.get("strict"):
-            data["passed"] = rep.passed_strict
-        return data
+        return rep.to_dict(strict=bool(args.get("strict")))
     raise ValueError(f"unknown tool: {name}")
 
 

@@ -42,7 +42,7 @@ def plural(n: int, one: str, many: str | None = None) -> str:
     return f"{n} {one if n == 1 else (many or one + 's')}"
 
 
-def where(loc: Vec3 | None, lo: Vec3, hi: Vec3, *, thing: str = "the part", layer: bool = False) -> str:
+def where(loc: Vec3 | None, lo: Vec3, hi: Vec3, *, thing: str = "the part", layer: bool = False, brief: bool = False) -> str:
     """Describe ``loc`` relative to the bounding box ``lo``..``hi`` in words, with coordinates as a short tail.
 
     Left/right/front/back are as seen from the front of the printer (front = low Y), as slicers show the bed.
@@ -58,7 +58,7 @@ def where(loc: Vec3 | None, lo: Vec3, hi: Vec3, *, thing: str = "the part", laye
 
     fz = frac(2, z)
     up = z - float(lo[2])
-    above = f" ({mm(up)} above its base)"
+    above = "" if brief else f" ({mm(up)} above its base)"
     if layer:
         height = f"{mm(z)} above the bed"
     elif up < 1.0:
@@ -77,10 +77,14 @@ def where(loc: Vec3 | None, lo: Vec3, hi: Vec3, *, thing: str = "the part", laye
     side_y = "front" if fy < 0.3 else "back" if fy > 0.7 else ""
     side_x = "left" if fx < 0.3 else "right" if fx > 0.7 else ""
     side = f"{side_y}-{side_x}" if side_y and side_x else side_y or side_x
-    side_s = f", toward the {side} (seen from the front)" if side else ", in the middle"
+    side_s = f", toward the {side}" if side else ", in the middle"
+    if brief:
+        return height + side_s
+    if side:
+        side_s += " (seen from the front)"
     if layer:
         return f"{height}{side_s} [bed position X {round(x)}, Y {round(y)}]"
-    return f"{height}{side_s} [position in the model file: X {round(x)}, Y {round(y)}, Z {round(z)}]"
+    return f"{height}{side_s} [file: X {round(x)}, Y {round(y)}, Z {round(z)}]"
 
 
 _SAFE_ARG = re.compile(r"[A-Za-z0-9_./:+-]+")  # no "=": zsh expands a leading =word

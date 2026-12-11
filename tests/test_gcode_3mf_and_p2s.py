@@ -404,6 +404,22 @@ def test_g008_printer_mismatch_dropped_id_nozzle_and_material_drift(tmp_path):
     g008_drop = next(f for f in rep_drop.warnings if f.rule == "G008" and not f.ok)
     assert g008_drop.tier == 2
     assert "printer_model_id" in g008_drop.message
+    assert g008_drop.plain and "cannot verify the target by ID" in g008_drop.plain
+
+    named = _write_3mf(
+        tmp_path / "named.gcode.3mf",
+        {"Metadata/plate_1.gcode": _make_box_gcode(header_comments=["; printer_model = Bambu Lab P1S"])},
+        slice_info_xml=dropped_xml,
+    )
+    for printer in ("p1s", "p2s"):
+        report = check(named, printer=printer)
+        missing_id = next(f for f in report.warnings if f.rule == "G008" and not f.ok)
+        assert missing_id.plain and "Bambu Lab P1S" in missing_id.plain and "printer_model_id" in missing_id.plain
+        assert "refuse" not in missing_id.plain and "not a printer mismatch" in missing_id.plain
+        assert report.passed == (printer == "p1s")
+        if printer == "p2s":
+            mismatch = next(f for f in report.errors if f.rule == "G008" and not f.ok)
+            assert mismatch.plain and "Bambu Lab P1S" in mismatch.plain and "p2s" in mismatch.plain
 
     # 3. Nozzle mismatch: 0.6 mm sliced vs 0.4 mm profile -> G008 error
     nozzle_xml = p2s_xml.replace('value="0.4"', 'value="0.6"')

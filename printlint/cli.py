@@ -347,19 +347,34 @@ def _main(a: argparse.Namespace) -> int:
         print(f"config error: {e}", file=sys.stderr)
         return 2
 
-    passed = rep.passed_strict if a.strict else rep.passed
     if a.json:
-        print(json.dumps(rep.to_dict(), indent=2))
+        data = rep.to_dict(strict=a.strict)
+        print(json.dumps(data, indent=2))
+        passed = data["passed"]
     else:
+        passed = rep.passed_strict if a.strict else rep.passed
         _print_report(rep, passed, details=a.details)
     return 0 if passed else 1
 
 
 def _print_report(rep: Report, passed: bool, *, details: bool) -> None:
-    """Human report: per finding, what is wrong and where, then what to do; then a plain summary line."""
-    for f in rep.findings:
-        if f.ok:
-            continue
+    """Give the verdict once, then show blocking findings before advice."""
+    errors = [finding for finding in rep.errors if not finding.ok]
+    warnings = [finding for finding in rep.warnings if not finding.ok]
+    counts = []
+    if errors:
+        counts.append(plural(len(errors), "problem"))
+    if warnings:
+        counts.append(plural(len(warnings), "warning"))
+    summary = ", ".join(counts) or "no problems found"
+    if not passed and not errors:
+        summary += " (--strict treats warnings as failures)"
+    profile = rep.metrics.get("profile")
+    if profile:
+        summary += f" | Profile: {profile['printer']} / {profile['material']} / {profile['nozzle_mm']:g} mm nozzle"
+    print(f"{'PASS' if passed else 'FAIL'}: {summary}")
+
+    for f in errors + warnings:
         tag = "FAIL" if f.severity == "error" else "WARN"
         part_s = f" {f.part}" if f.part else ""
         technical = f"{f.message}{f' (limit {f.limit})' if f.limit is not None else ''}"
@@ -372,24 +387,6 @@ def _print_report(rep: Report, passed: bool, *, details: bool) -> None:
             print(f"     Fix: {fix}")
         if details:
             print(f"     Details: {technical}")
-    print(_summary_line(rep, passed))
-
-
-def _summary_line(rep: Report, passed: bool) -> str:
-    n_fail = sum(1 for f in rep.errors if not f.ok)
-    n_warn = sum(1 for w in rep.warnings if not w.ok)
-    if n_fail:
-        found = f"{plural(n_fail, 'problem')} that will probably make the print fail"
-    else:
-        found = "nothing that should make the print fail"
-    if n_warn:
-        found += f", {plural(n_warn, 'thing')} to check"
-        if not passed and not n_fail:
-            found += " (--strict counts these as failures)"
-    checks = rep.by_check
-    score = f"{round(rep.score, 1):g}"
-    note = "; things to check do not lower it" if n_warn else ""
-    return f"{'PASS' if passed else 'FAIL'}: {found}. Score {score}/10 ({sum(checks.values())} of {len(checks)} checks passed{note})."
 
 
 if __name__ == "__main__":

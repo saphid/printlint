@@ -15,6 +15,7 @@ import trimesh
 
 from printlint import check
 from printlint.cli import main as cli_main
+from printlint.mcp_server import call_tool
 from printlint.orient import orient
 from printlint.plain import area, mm, num, orient_cmd, where, words
 
@@ -37,7 +38,7 @@ def test_plain_helpers():
     assert where((95.0, 95.0, 95.0), lo, hi).startswith("at the top of the part (95 mm above its base), toward the back-right (seen from the front)")
     assert where((50.0, 5.0, 0.2), lo, hi).startswith("at the bottom of the part, toward the front")
     assert where((50.0, 50.0, 50.0), lo, hi).startswith("about halfway up the part (50 mm above its base), in the middle")
-    assert where((50.0, 50.0, 50.0), lo, hi).endswith("[position in the model file: X 50, Y 50, Z 50]")
+    assert where((50.0, 50.0, 50.0), lo, hi).endswith("[file: X 50, Y 50, Z 50]")
     assert where((200.0, 200.0, 1.4), (100.0, 100.0, 0.2), (210.0, 210.0, 1.4), layer=True).endswith(
         "1.4 mm above the bed, toward the back-right (seen from the front) [bed position X 200, Y 200]"
     )
@@ -63,10 +64,10 @@ def test_p003_raised_part_still_fails_names_offset_fix_and_seated_contact(tmp_pa
     # Plain words: the offset, that slicers may not fix it, the seated contact, and the fix command
     assert p003.plain is not None and p003.fix is not None
     assert "saved 60 mm above the print bed" in p003.plain
-    assert "not all do" in p003.plain
-    assert "base touches 100 mm², which is enough to stick" in p003.plain
-    assert "add a brim" in p003.plain  # the seated owl would get P003's brim advisory, so the raised message keeps it
-    assert "check it sits on the plate" in p003.fix and "Z=0" in p003.fix and "printlint orient owl_raised.stl --seat -o owl_raised_on_bed.stl" in p003.fix
+    assert "Not every slicer" in p003.plain
+    assert "100 mm² (minimum 50 mm²)" in p003.plain and "enough to stick" not in p003.plain
+    assert "brim" in p003.plain
+    assert "Z=0" in p003.fix and "printlint orient owl_raised.stl --seat -o owl_raised_on_bed.stl" in p003.fix
 
 
 def test_p003_raised_part_with_poor_base_says_so(tmp_path, monkeypatch):
@@ -78,7 +79,7 @@ def test_p003_raised_part_with_poor_base_says_so(tmp_path, monkeypatch):
     cone.export(tmp_path / "cone.stl")
     p003 = next(f for f in check("cone.stl").findings if f.rule == "P003" and not f.ok)
     assert p003.plain is not None and p003.fix is not None
-    assert "saved 40 mm above the print bed" in p003.plain and "Even on the bed" in p003.plain
+    assert "saved 40 mm above the print bed" in p003.plain and "Even at Z=0" in p003.plain
     assert "--seat" not in p003.fix and "printlint orient cone.stl" in p003.fix
     assert p003.hint is not None and p003.hint["seated_contact_ok"] is False
 
@@ -111,6 +112,37 @@ def test_orient_default_keeps_orientation_when_current_is_best(tmp_path):
     np.testing.assert_allclose(got.bounds, slab.bounds - np.array([0.0, 0.0, 25.0]), atol=1e-5)
 
 
+def test_seat_translates_only_z_on_off_centre_mesh(tmp_path):
+    mesh = trimesh.load(OWL, force="mesh")
+    mesh.apply_translation([83.25, -34.5, 60.123457])
+    source = tmp_path / "raised owl.stl"
+    mesh.export(source)
+    original = trimesh.load(source, force="mesh")
+    output = tmp_path / "seated owl.stl"
+    chosen = orient(source, output, seat=True)["chosen"]
+    expected = np.eye(4)
+    expected[2, 3] = -original.bounds[0, 2]
+    np.testing.assert_array_equal(chosen["transform"], expected)
+    np.testing.assert_array_equal(chosen["translation_mm"], expected[:3, 3])
+    seated = trimesh.load(output, force="mesh")
+    assert seated.bounds[0, 2] == 0.0
+    np.testing.assert_array_equal(seated.triangles[:, :, :2], original.triangles[:, :, :2])
+    np.testing.assert_allclose(seated.triangles[:, :, 2], original.triangles[:, :, 2] + expected[2, 3], atol=1e-5)
+
+
+def test_p006_advice_meets_default_minimum_even_with_smaller_nozzle(tmp_path):
+    path = tmp_path / "wall.stl"
+    for thickness in (0.8, 1.2):
+        wall = trimesh.creation.box(extents=(60, 40, thickness))
+        wall.apply_translation([0, 0, thickness / 2])
+        wall.export(path)
+        for nozzle in (0.4, 0.2):
+            finding = next(f for f in check(path, nozzle_mm=nozzle).findings if f.rule == "P006")
+            assert finding.ok == (thickness == 1.2)
+            if not finding.ok:
+                assert finding.fix and "at least 1.2 mm" in finding.fix and "nozzle" not in finding.fix
+
+
 def test_cli_orient_seat(tmp_path, capsys):
     raised = _raised_owl(tmp_path)
     out = tmp_path / "seated.stl"
@@ -129,10 +161,8 @@ def test_cli_human_report_is_plain_with_details_on_request(tmp_path, capsys):
     assert "saved 60 mm above the print bed" in lines[p003]
     assert lines[p003 + 1].startswith("     Fix: ")
     assert "z_min=" not in out and "Details:" not in out  # technical lines only with --details
-    assert lines[-1] == (
-        "FAIL: 2 problems that will probably make the print fail, 1 thing to check."
-        " Score 8.2/10 (9 of 11 checks passed; things to check do not lower it)."
-    )
+    assert lines[0] == "FAIL: 2 problems, 1 warning | Profile: p1s / pla / 0.4 mm nozzle"
+    assert p003 == 1 and "Score" not in out and out.count("FAIL:") == 1
 
     assert cli_main(["check", str(raised), "--details"]) == 1
     detailed = capsys.readouterr().out.splitlines()
@@ -140,18 +170,38 @@ def test_cli_human_report_is_plain_with_details_on_request(tmp_path, capsys):
     assert detailed[p003 + 2] == "     Details: z_min=60.000 mm, bed contact 100 mm^2 (limit 50.0)"
 
 
-def test_summary_line_pass_and_strict(tmp_path, capsys):
+def test_verdict_first_with_resolved_profile_and_blockers_before_warnings(tmp_path, capsys):
     slab = trimesh.creation.box(extents=(40.0, 30.0, 6.0))
     slab.apply_translation([0.0, 0.0, -slab.bounds[0][2]])
     path = tmp_path / "slab.stl"
     slab.export(path)
-    assert cli_main(["check", str(path)]) == 0
-    last = capsys.readouterr().out.splitlines()[-1]
-    assert last.startswith("PASS: nothing that should make the print fail. Score 10/10 (") and "lower it" not in last
+    assert cli_main(["check", str(path), "--printer", "a1", "--material", "petg", "--nozzle", "0.6"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["PASS: no problems found | Profile: a1 / petg / 0.6 mm nozzle"]
 
-    assert cli_main(["check", str(OWL), "--advisory", "--supports", "--strict"]) == 1
-    last = capsys.readouterr().out.splitlines()[-1]
-    assert last.startswith("FAIL: nothing that should make the print fail, ") and "(--strict counts these as failures)" in last
+    assert cli_main(["check", str(OWL)]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("FAIL: 1 problem, 2 warnings | ")
+    assert [line.split()[1] for line in lines if line.startswith(("FAIL ", "WARN "))] == ["P005", "P003", "P008"]
+    assert lines[2].startswith("     Fix: ")
+
+    assert cli_main(["check", str(tmp_path / "missing.stl")]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "FAIL: 1 problem" and lines[1].startswith("FAIL M000")
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_warnings_agree_across_text_exit_json_and_mcp(capsys, strict):
+    args = ["check", str(OWL), "--advisory"] + (["--strict"] if strict else [])
+    expected_exit = 1 if strict else 0
+    assert cli_main(args) == expected_exit
+    verdict = capsys.readouterr().out.splitlines()[0]
+    assert verdict.startswith("FAIL: 3 warnings (--strict" if strict else "PASS: 3 warnings |")
+    assert cli_main([*args, "--json"]) == expected_exit
+    payload = json.loads(capsys.readouterr().out)
+    mcp = call_tool("printlint_check", {"target": str(OWL), "advisory": True, "strict": strict})
+    for result in (payload, mcp):
+        assert result["passed"] is (not strict)
+        assert result["warnings"] == 3 and result["score"] == 10.0 and all(result["checks"].values())
 
 
 def test_json_keeps_old_fields_and_adds_plain_and_fix(tmp_path, capsys):

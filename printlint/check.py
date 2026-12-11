@@ -57,7 +57,7 @@ class Report:
         checks = self.by_check
         return round(10.0 * sum(checks.values()) / len(checks), 2) if checks else 0.0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, strict: bool = False) -> dict[str, Any]:
         serialized_findings: list[dict[str, Any]] = []
         for f in self.findings:
             fd = asdict(f)
@@ -68,7 +68,7 @@ class Report:
                     fd.pop(key, None)
             serialized_findings.append(fd)
         return {
-            "passed": self.passed,
+            "passed": self.passed_strict if strict else self.passed,
             "score": self.score,
             "checks": self.by_check,
             "warnings": sum(1 for w in self.warnings if not w.ok),
