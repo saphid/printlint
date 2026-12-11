@@ -21,6 +21,7 @@ from printlint.mcp_server import TOOLS, handle_message
 ROOT = Path(__file__).resolve().parents[1]
 FORMS = ROOT / ".github" / "ISSUE_TEMPLATE"
 OWL = ROOT / "tests" / "fixtures" / "blocky_owl" / "blocky_primitive_owl.stl"
+_REAL_READ_STDIN = feedback._read_stdin
 
 
 def _query(url: str) -> dict[str, str]:
@@ -338,3 +339,103 @@ def test_pipe_between_real_processes(tmp_path: Path):
     q = _query(url)
     assert q["command"] == "printlint check blocky_primitive_owl.stl --printer a1"
     assert "P005" in q["output"] and str(ROOT) not in url
+
+
+# --- review-loop regressions ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        ("FAIL M000: /srv/Jane Doe Prints/missing.stl: path does not exist", "FAIL M000: missing.stl: path does not exist"),
+        ("FAIL M000: C:\\Clients\\Jane Doe\\bracket.stl: path does not exist", "FAIL M000: bracket.stl: path does not exist"),
+        ("error: \\\\NAS\\Jane Doe Share\\b.stl", "error: b.stl"),
+        ("error: D:\\Work for Jane Doe\\c.stl", "error: c.stl"),
+        ("error: /Volumes/Jane Doe Backup/models/part.stl", "error: part.stl"),
+        ('printlint check "/tmp/Alice Smith/My Models/nope.stl" --printer a1', 'printlint check "nope.stl" --printer a1'),
+        ("see file:///home/alice/secret/x.stl and path:/home/alice/y.stl", "see x.stl and path:y.stl"),
+        ("/a/x.stl and /b/y.stl", "x.stl and y.stl"),
+        ("see https://github.com/saphid/printlint/issues", "see https://github.com/saphid/printlint/issues"),
+    ],
+)
+def test_paths_with_spaces_anywhere_keep_only_the_file_name(text: str, want: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(feedback, "_identity_words", lambda: [])
+    assert feedback.scrub_text(text) == want
+
+
+def test_identity_inside_file_names_is_removed_but_short_names_are_ignored(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(feedback, "_identity_words", lambda: ["jdoe"])
+    assert feedback.scrub_text("FAIL M000: jdoe_prints/part-jdoe.stl") == "FAIL M000: <user>_prints/part-<user>.stl"
+    monkeypatch.undo()
+    monkeypatch.setenv("USER", "a")
+    monkeypatch.setenv("LOGNAME", "a")
+    assert "a" not in feedback._identity_words()
+    assert "use a brim" in feedback.scrub_text("— use a brim (limit 6.0)")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"kind": "wrong", "message": "印刷" * 150, "command": "printlint check " + "部品" * 240 + ".stl"},
+        {"kind": "wrong", "message": "模" * 300, "command": "printlint check " + "模" * 600, "output": "FAIL x\n" * 50},
+        {"kind": "idea", "message": "😀" * 300},
+        {"kind": "confusing", "message": "😀" * 300, "command": "printlint check " + "😀" * 400, "output": "😀" * 9000},
+    ],
+)
+def test_non_ascii_fields_never_push_the_url_over_the_limit(args: dict[str, Any]):
+    sc = _mcp(args)["structuredContent"]
+    assert len(sc["url"]) <= feedback.MAX_URL_CHARS, len(sc["url"])
+    q = _query(sc["url"])
+    assert q["template"] == feedback.KINDS[args["kind"]].template and q["description"]
+
+
+def test_cli_message_is_scrubbed(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]):
+    monkeypatch.setattr(feedback, "_identity_words", lambda: ["jdoes-pc", "jdoe"])
+    monkeypatch.setattr(feedback.socket, "gethostname", lambda: "jdoes-pc")
+    monkeypatch.setattr(feedback.platform, "node", lambda: "jdoes-pc")
+    home = str(Path.home())
+    assert main(["feedback", "--kind", "idea", "-m", f"it broke on {home}/Acme Secret/part.stl on jdoes-pc for jdoe"]) == 0
+    q = _query(_no_side_effects[-1])
+    assert q["description"] == "it broke on part.stl on <computer> for <user>"
+
+
+def test_ctrl_d_at_the_first_prompt_uses_defaults(monkeypatch: pytest.MonkeyPatch, _no_side_effects: list[str]):
+    monkeypatch.setattr(feedback, "_prompt_streams", lambda: (io.StringIO(""), io.StringIO()))
+    assert main(["feedback", "--no-open"]) == 0
+
+
+def test_idea_never_waits_on_an_open_stdin(tmp_path: Path):
+    """An inherited stdin pipe that never closes (ssh without a terminal, an agent's subprocess) must not block."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PRINTLINT_CACHE_DIR"] = str(tmp_path)
+    cmd = [sys.executable, "-m", "printlint", "feedback", "--kind", "idea", "-m", "add a printer", "--no-open"]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        assert proc.wait(timeout=60) == 0  # stdin is still open
+        assert proc.stdout is not None and b"template=idea.yml" in proc.stdout.read()
+    finally:
+        proc.kill()
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def test_waiting_on_stdin_says_how_to_stop(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    import threading
+
+    gate = threading.Event()
+
+    class SlowPipe:
+        def isatty(self) -> bool:
+            return False
+
+        def read(self, n: int) -> str:
+            gate.wait(10)
+            return "FAIL x\n"
+
+    monkeypatch.setattr(feedback, "STDIN_NOTICE_SECONDS", 0.05)
+    monkeypatch.setattr(feedback.sys, "stdin", SlowPipe())
+    threading.Timer(1.0, gate.set).start()
+    assert _REAL_READ_STDIN() == "FAIL x\n"
+    assert "If you did not pipe anything in, press" in capsys.readouterr().err

@@ -17,9 +17,10 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import urllib.parse
 import webbrowser
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -137,12 +138,15 @@ def format_hint() -> str:
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # An absolute path: /a/b, ~/a/b, C:\a\b, C:/a/b or \\server\share\b, not preceded by a word character (so ``g/cm^3`` and
-# ``height/width`` stay). Keeps only the last component.
-_ABS_PATH_RE = re.compile(r"(?<![\w.~:/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/)(?:[^\s\\/:'\"()\[\],;]+[\\/])*([^\s\\/:'\"()\[\],;]*)")
-
-# A path under the home folder (already ``~``): folder names there may hold spaces and personal names, so match across
-# spaces up to the last separator on the line. May over-cut prose that follows, never under-cut.
-_HOME_PATH_RE = re.compile(r"(?<![\w.~:/\\])~[\\/](?:[^\n'\"\\/]*[\\/])*([^\s\\/:'\"()\[\],;]*)")
+# ``height/width`` stay) and not the ``//`` of a web URL. Folder names may hold spaces (personal names often do), so a
+# folder runs to the next separator; it may not end in a space, so ``/a/x.stl and /b/y.stl`` stays two paths. Keeps
+# only the last component.
+_DIR = r"[^\n\\/:'\"()\[\],;]*[^\s\\/:'\"()\[\],;]"
+_ABS_PATH_RE = re.compile(
+    rf"(?<![\w.~/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?!/))(?:{_DIR}[\\/])*([^\s\\/:'\"()\[\],;]*)"
+)
+_FILE_URI_RE = re.compile(r"\bfile://(?=/|[A-Za-z]:)", re.IGNORECASE)
+MIN_IDENTITY_CHARS = 3  # shorter user names ("a", "pi") would rewrite ordinary words in the report
 
 
 def _identity_words() -> list[str]:
@@ -159,7 +163,7 @@ def _identity_words() -> list[str]:
         if host:
             words.add(host)
             words.add(host.split(".")[0])
-    return sorted((w for w in words if w.strip()), key=len, reverse=True)
+    return sorted((w for w in words if len(w.strip()) >= MIN_IDENTITY_CHARS), key=len, reverse=True)
 
 
 def _home_variants() -> list[str]:
@@ -196,12 +200,13 @@ def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
                 text = text.replace(resolved, _basename(resolved))
     for home in _home_variants():
         text = re.sub(re.escape(home), "~", text, flags=re.IGNORECASE)
-    text = _HOME_PATH_RE.sub(lambda m: m.group(1), text)
+    text = _FILE_URI_RE.sub("", text)
     text = _ABS_PATH_RE.sub(lambda m: m.group(1) or m.group(0)[:1], text)
     host_words = {socket.gethostname(), platform.node()}
     for word in _identity_words():
         repl = "<computer>" if word in host_words or any(word == h.split(".")[0] for h in host_words if h) else "<user>"
-        text = re.sub(rf"(?<![\w-]){re.escape(word)}(?![\w-])", repl, text, flags=re.IGNORECASE)
+        # Also inside file names such as ``jdoe_bracket.stl``; only letters and digits count as the same word.
+        text = re.sub(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", repl, text, flags=re.IGNORECASE)
     return text
 
 
@@ -270,7 +275,6 @@ class FeedbackLink:
     fields: dict[str, str]
     trimmed_lines: int = 0
     full_output: str = ""
-    notes: list[str] = field(default_factory=list)
 
 
 def _url(kind: Kind, title: str, values: dict[str, str]) -> str:
@@ -283,11 +287,36 @@ def _trim_note(n: int) -> str:
     return f"... ({n} more line(s) cut to fit the link. Paste the rest below or attach the file printlint saved.)"
 
 
+def _encoded_len(text: str) -> int:
+    return len(urllib.parse.quote(text, safe=""))
+
+
+def _fit_encoded(text: str, budget: int) -> str:
+    """Cut ``text`` so its URL-encoded form fits ``budget`` (CJK and emoji take 9-12 characters each)."""
+    if _encoded_len(text) <= budget:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _encoded_len(text[:mid] + " ...") <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + " ..."
+
+
+# Encoded-length budgets for the short fields, so the output always keeps most of the link (total stays <= 6000).
+DESCRIPTION_BUDGET = 1200
+TITLE_BUDGET = 400
+COMMAND_BUDGET = 900
+
+
 def build_link(kind_key: str, description: str = "", command: str = "", output: str = "") -> FeedbackLink:
     """Build the pre-filled issue URL. ``command`` and ``output`` must already be scrubbed; this only fits them."""
     kind = KINDS[kind_key]
-    description = " ".join(description.split())[:300]
-    title = f"{kind.title}: {description[:80]}" if description else kind.title
+    description = _fit_encoded(" ".join(description.split())[:300], DESCRIPTION_BUDGET)
+    command = _fit_encoded(command, COMMAND_BUDGET)
+    title = _fit_encoded(f"{kind.title}: {description[:80]}" if description else kind.title, TITLE_BUDGET)
     values = {"description": description, "command": command, "output": output, "environment": environment_text()}
     url = _url(kind, title, values)
     if len(url) <= MAX_URL_CHARS or not output or "output" not in kind.fields:
@@ -378,6 +407,15 @@ def _prompt_streams() -> tuple[TextIO, TextIO] | None:
         return None
 
 
+STDIN_NOTICE_SECONDS = 3.0
+
+
+def _stdin_notice() -> None:
+    eof = "Ctrl+Z, then Enter" if sys.platform == "win32" else "Ctrl+D"
+    print(f"Waiting for the text piped into printlint feedback. If you did not pipe anything in, press {eof}.", file=sys.stderr)
+    sys.stderr.flush()
+
+
 def _read_stdin() -> str:
     stream = sys.stdin
     if stream is None:
@@ -386,7 +424,15 @@ def _read_stdin() -> str:
         if stream.isatty():
             return ""
         buf = getattr(stream, "buffer", None)
-        raw = buf.read(MAX_STDIN_BYTES) if buf is not None else stream.read(MAX_STDIN_BYTES).encode("utf-8", "replace")
+        # An open pipe that never ends (an ssh session without a terminal, a wrapper's inherited stdin) would wait here
+        # in silence: say what is happening and how to stop it.
+        notice = threading.Timer(STDIN_NOTICE_SECONDS, _stdin_notice)
+        notice.daemon = True
+        notice.start()
+        try:
+            raw = buf.read(MAX_STDIN_BYTES) if buf is not None else stream.read(MAX_STDIN_BYTES).encode("utf-8", "replace")
+        finally:
+            notice.cancel()
     except (OSError, ValueError):
         return ""
     try:
@@ -427,7 +473,7 @@ def _ask_kind(streams: tuple[TextIO, TextIO]) -> str:
 def run(kind: str | None, message: str | None, last: bool, no_open: bool, out: TextIO) -> int:
     """``printlint feedback``. Returns the process exit code."""
     command, output, known_paths = "", "", []
-    piped = "" if last else _read_stdin()
+    piped = "" if last or kind == "idea" else _read_stdin()
     cached = load_last_check()
     if last:
         if cached is None:
@@ -454,7 +500,8 @@ def run(kind: str | None, message: str | None, last: bool, no_open: bool, out: T
                 output, known_paths = cached["output"], cached["argv"]
         if message is None:
             message = _ask(streams, "In one line, what happened or what would help? (Enter to skip): ") if streams else ""
-    except EOFError:
+    except EOFError:  # Ctrl+D at a prompt: keep what was answered, default the rest
+        kind = kind or "confusing"
         message = message or ""
     except KeyboardInterrupt:
         print("\nCancelled. Nothing was sent.", file=out)
@@ -467,7 +514,7 @@ def run(kind: str | None, message: str | None, last: bool, no_open: bool, out: T
     if known_paths:
         command = scrub_command(known_paths)
     output = scrub_text(strip_hint(output), known_paths)
-    link = build_link(kind, message or "", command, output)
+    link = build_link(kind, scrub_text(message or "", known_paths), command, output)
 
     print(PRIVACY_NOTE, file=out)
     parts = [f"printlint {__version__}", os_description(), f"Python {platform.python_version()}"]
