@@ -9,10 +9,11 @@ from typing import Any
 import numpy as np
 import trimesh
 
-from .geometry import PrintOrientation, group_touching_objects, load_mesh_objects_strict, union_meshes, write_3mf_objects
+from .geometry import PrintOrientation, load_mesh_objects_strict, write_3mf_objects
 from .geometry.overhangs import _rank_orientations
 from .plain import _shell_arg
 from .profiles import resolve_profile
+from .rules import measure_bodies
 from .spec import CAD_SUFFIXES, MESH_SUFFIXES
 
 ORIENT_OUT_SUFFIXES = (".stl", ".obj", ".ply", ".3mf")
@@ -58,22 +59,28 @@ def orient(
     objects = load_mesh_objects_strict(src)
     combined = objects[0][1] if len(objects) == 1 else trimesh.util.concatenate([m for _, m in objects])
     assert isinstance(combined, trimesh.Trimesh)
-    groups = []
-    if len(objects) > 1:
-        groups = [union_meshes([objects[idx][1] for idx in group]) for group in group_touching_objects(objects, touch_tol_mm=0.0)]
+    checks = measure_bodies(src.name, objects, prof.min_clearance_mm)
+    if checks.incomplete and not seat:
+        raise ValueError(f"{src.name}: cannot verify grounding (P003): {checks.incomplete}")
     current, ranked = _rank_orientations(
         combined,
         overhang_deg=prof.max_overhang_deg,
         first_layers_mm=prof.first_layers_mm,
         max_bridge_mm=prof.max_bridge_mm,
         usable_bed_mm=prof.usable_bed_mm,
-        groups=groups,
+        groups=checks.orientation_groups(),
     )
+    if checks.incomplete:
+        ranked = []
     suggestions = ranked[: max(3, index + 1)]
     warnings: list[str] = []
     if seat:
         chosen = current
-        if current not in ranked:
+        if checks.incomplete:
+            warnings.append(f"Seating only changes Z. Grounding (P003) is unverified: {checks.incomplete}.")
+        elif not checks.seats_together:
+            warnings.append("Seating only changes Z. Disconnected pieces still float above the bed (P003/P004).")
+        elif current not in ranked:
             warnings.append("Seating only changes Z. This pose still fails bed fit (P002) or bed contact (P003).")
     elif not suggestions:
         bed = " x ".join(f"{size:g}" for size in prof.usable_bed_mm)
@@ -111,6 +118,7 @@ def orient(
         "out": None,
         "index": index,
         "seat": seat,
+        "seat_viable": current in ranked,
         "chosen": pose,
         "suggestions": [_as_dict(o) for o in suggestions],
         "warnings": warnings,

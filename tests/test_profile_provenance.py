@@ -167,6 +167,26 @@ def test_g008_compares_printer_base_not_display_name(tmp_path, base, label, slic
     assert report.passed is ("error" not in drift)
 
 
+@pytest.mark.parametrize("model,exit_code", [("P1S", 1), ("A1 mini", 0)])
+def test_g008_identifies_hardware_and_conflicting_nickname(tmp_path, capsys, model, exit_code):
+    profile = tmp_path / "printer.toml"
+    profile.write_text('[printer]\nbase="a1mini"\nname="p1s"\n')
+    target = sliced(tmp_path, model)
+    assert main(["check", str(target), "--profile", str(profile), "--details", "--strict"]) == exit_code
+    lines = capsys.readouterr().out.splitlines()
+    identity = "a1mini (profile nickname: 'p1s')"
+    assert identity in lines[0]
+    report = mcp_check(target, profile=str(profile), strict=True)["structuredContent"]
+    assert report["passed"] is (exit_code == 0)
+    assert report["metrics"]["profile"]["printer_base"] == "a1mini"
+    if exit_code:
+        for prefix in ("FAIL G008", "     Details:"):
+            line = next(line for line in lines if line.startswith(prefix))
+            assert "Bambu Lab P1S" in line and identity in line
+    else:
+        assert not any("G008" in line for line in lines)
+
+
 @pytest.mark.parametrize("flag,key,value", [("--nozzle", "nozzle_mm", float("nan")), ("--layer-height", "layer_height_mm", 0)])
 def test_invalid_scale_is_config_error(tmp_path, capsys, flag, key, value):
     target = sliced(tmp_path)

@@ -14,7 +14,7 @@ from scipy.spatial.distance import cdist
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
-from ..plain import mm, num, plural, where
+from ..plain import mm, num, plural, printer_label, where
 from ..profiles import PRINTER_PROFILES, PrintProfile
 from ..rules import Finding
 from .metadata import _material_family, _normalize_printer_model
@@ -618,15 +618,16 @@ def _check_single_plate(
             else:
                 raw_label = analysis.printer_model or analysis.printer_model_id or analysis.printer_settings_id
             sev = "error" if explicit_printer else "warning"
+            configured = printer_label(active_printer, profile.printer.name)
             findings.append(
                 Finding(
                     "G008",
                     False,
-                    f"sliced for printer '{raw_label}' ({detected_printer}) but checking against '{profile.printer.name}'",
+                    f"sliced for printer '{raw_label}' ({detected_printer}) but checking against {configured}",
                     src,
                     severity=sev,
                     tier=2,
-                    plain=f"This file was sliced for a {raw_label} printer, but you are checking it for a {profile.printer.name}.",
+                    plain=f"This file was sliced for {raw_label}, but the selected printer is {configured}.",
                     fix="Slice again for the printer you will use"
                     + (
                         f", or check with --printer {detected_printer} if that is your printer."

@@ -258,6 +258,7 @@ class PrintProfile:
     def to_dict(self) -> dict[str, Any]:
         return {
             "printer": self.printer.name,
+            "printer_base": self.printer.base or self.printer.name,
             "material": self.material.name,
             "bed_mm": list(self.bed_mm),
             "bed_margin_mm": self.bed_margin_mm,

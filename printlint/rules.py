@@ -16,6 +16,7 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any
 
+import networkx as nx
 import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
@@ -101,11 +102,20 @@ class _Body:
 @dataclass
 class _BodyChecks:
     counts: dict[str, int] = field(default_factory=dict)
+    components: list[list[trimesh.Trimesh]] = field(default_factory=list)
     floating: list[_Body] = field(default_factory=list)
     near: list[tuple[float, _Body, _Body]] = field(default_factory=list)
     min_gap: float | None = None
     incomplete: str | None = None
     unverified_support: bool = False
+
+    @property
+    def seats_together(self) -> bool:
+        floors = [min(mesh.bounds[0, 2] for mesh in group) for group in self.components]
+        return not self.incomplete and (not floors or max(floors) - min(floors) <= BED_TOL_MM)
+
+    def orientation_groups(self) -> list[trimesh.Trimesh]:
+        return [union_meshes(group) for group in self.components]
 
 
 @dataclass
@@ -240,12 +250,15 @@ def _gap_tolerance(first: trimesh.Trimesh, second: trimesh.Trimesh) -> float:
 
 
 def _body_checks(ctx: Context, filename: str) -> _BodyChecks:
+    if filename not in ctx._body_checks_cache:
+        objects = ctx.scene_objects.get(filename) or [(filename, ctx.meshes[filename])]
+        ctx._body_checks_cache[filename] = measure_bodies(filename, objects, ctx.profile.min_clearance_mm)
+    return ctx._body_checks_cache[filename]
+
+
+def measure_bodies(filename: str, objects: list[tuple[str, trimesh.Trimesh]], limit: float) -> _BodyChecks:
     """Measure each candidate once. Only contact, not scene proximity, propagates bed support."""
-    if filename in ctx._body_checks_cache:
-        return ctx._body_checks_cache[filename]
     result = _BodyChecks()
-    ctx._body_checks_cache[filename] = result
-    objects = ctx.scene_objects.get(filename) or [(filename, ctx.meshes[filename])]
     bodies: list[_Body] = []
     for name, mesh in objects:
         shells = mesh.split(only_watertight=False)
@@ -269,8 +282,8 @@ def _body_checks(ctx: Context, filename: str) -> _BodyChecks:
     if len(bodies) < 2:
         return result
 
-    limit = ctx.profile.min_clearance_mm
-    contacts: list[list[int]] = [[] for _ in bodies]
+    contacts = nx.Graph()
+    contacts.add_nodes_from(range(len(bodies)))
     solids = [trimesh_to_manifold(body.mesh)[0] for body in bodies]
     checked = 0
     for left, right in combinations(range(len(bodies)), 2):
@@ -292,20 +305,18 @@ def _body_checks(ctx: Context, filename: str) -> _BodyChecks:
         if not math.isfinite(gap):
             result.incomplete = "could not measure an exact surface gap"
         elif gap <= tolerance:
-            contacts[left].append(right)
-            contacts[right].append(left)
+            contacts.add_edge(left, right)
         else:
             result.min_gap = gap if result.min_gap is None else min(result.min_gap, gap)
             if gap + tolerance < limit:
                 result.near.append((gap, first, second))
 
-    frontier = [index for index, body in enumerate(bodies) if abs(float(body.mesh.bounds[0, 2])) <= BED_TOL_MM]
-    grounded = set(frontier)
-    while frontier:
-        for neighbor in contacts[frontier.pop()]:
-            if neighbor not in grounded:
-                grounded.add(neighbor)
-                frontier.append(neighbor)
+    grounded: set[int] = set()
+    for component in nx.connected_components(contacts):
+        meshes = [bodies[index].mesh for index in sorted(component)]
+        result.components.append(meshes)
+        if any(abs(mesh.bounds[0, 2]) <= BED_TOL_MM for mesh in meshes):
+            grounded.update(component)
     if grounded:
         unresolved = [body for index, body in enumerate(bodies) if index not in grounded and body.mesh.bounds[0, 2] > BED_TOL_MM]
         if result.incomplete:
@@ -563,6 +574,13 @@ def _tilted_hint(tilted: Any) -> dict[str, Any]:
     }
 
 
+def _orient_command(ctx: Context, filename: str, *, seat: bool = False) -> str | None:
+    profile = ctx.profile
+    if profile.printer.base or profile.bed_mm_override is not None or profile.bed_margin_mm_override is not None:
+        return None
+    return orient_cmd(ctx.sub.root / filename, seat=seat, printer=profile.printer.name)
+
+
 @rule("P003", tier=1, severity="error", scope="universal")
 def seated(ctx: Context) -> Iterator[Finding]:
     """Each mesh sits flat on Z = 0 with adequate bed contact (advises brim on slender/narrow bases)."""
@@ -598,7 +616,6 @@ def seated(ctx: Context) -> Iterator[Finding]:
                 }
                 # `orient` moves the whole file as one, so only offer it when this finding is about the whole file.
                 whole = label == f and not checks.floating
-                src = ctx.sub.root / f
                 if not on_bed:
                     if not whole:
                         location = (round(float(m.centroid[0]), 1), round(float(m.centroid[1]), 1), round(zmin, 3))
@@ -607,18 +624,25 @@ def seated(ctx: Context) -> Iterator[Finding]:
                         f"{'The model' if whole else 'This object'} is saved {mm(abs(zmin))} {side} the print bed."
                         " Not every slicer corrects this."
                     )
-                    if contact_ok:
+                    if whole and not checks.seats_together:
+                        p003_hint["seated_contact_ok"] = False
+                        msg += "; a single Z translation cannot establish bed contact for all bodies"
+                        plain += " Moving the lowest point to Z=0 would still leave separate pieces above the bed."
+                        fix = "Place each disconnected piece on the bed or join it to a grounded piece in CAD, then recheck."
+                    elif contact_ok:
                         plain += f" At Z=0, bed contact would be {mm2(contact)} (minimum {mm2(min_req)})."
                         if height > 25.0 and _needs_brim(contact, fp_area, fp_short, height):
                             plain += " The base is narrow for its height; consider a brim."
-                        fix = (
-                            f"Set the base to Z=0 when exporting, or run: {orient_cmd(src, seat=True)}"
-                            if whole else "Move just this object's base to Z=0 in your CAD program, or join it to a grounded part."
-                        )
+                        if not whole:
+                            fix = "Move just this object's base to Z=0 in your CAD program, or join it to a grounded part."
+                        elif command := _orient_command(ctx, f, seat=True):
+                            fix = f"Set the base to Z=0 when exporting, or run: {command}"
+                        else:
+                            fix = "Set the base to Z=0 in a copy, then recheck with the same printer and bed settings."
                     else:
                         plain += f" Even at Z=0, only {mm2(contact)} would touch the bed (minimum {mm2(min_req)})."
                         fix = (
-                            f"Place a wider face on the bed at Z=0. To try a suggested orientation, run: {orient_cmd(src)}"
+                            "Place a wider face on the bed at Z=0 and recheck with the same bed settings."
                             if whole
                             else "Move this object to Z=0 and stand it on a bigger flat face in your CAD program."
                         )
@@ -636,7 +660,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                         f" A flat face of {mm2(tilted.area_mm2)} on its underside is tilted {num(tilted.tilt_deg)}°"
                         " off the bed; turning the part onto it would give more contact."
                     )
-                if contact < min_req and len(m.faces) <= _ORIENT_FACE_CAP:
+                if whole and not checks.incomplete and contact < min_req and len(m.faces) <= _ORIENT_FACE_CAP:
                     best = next(
                         (
                             o
@@ -645,15 +669,17 @@ def seated(ctx: Context) -> Iterator[Finding]:
                                 overhang_deg=ctx.profile.max_overhang_deg,
                                 first_layers_mm=ctx.profile.first_layers_mm,
                                 max_bridge_mm=ctx.profile.max_bridge_mm,
+                                usable_bed_mm=ctx.profile.usable_bed_mm,
+                                groups=checks.orientation_groups(),
                             )
-                            if o.bed_contact_mm2 >= min_req and o.tilt_from_current_deg > 0.0
+                            if o.tilt_from_current_deg > 0.0
                         ),
                         None,
                     )
                     if best is not None:
                         msg += f"; re-orienting onto normal {list(best.normal)} gives {best.bed_contact_mm2:.0f} mm^2 contact"
-                        if whole and on_bed:
-                            fix = f"Try a wider face on the bed. For a suggested orientation, run: {orient_cmd(src)}"
+                        if command := _orient_command(ctx, f):
+                            fix = f"Try a wider face on the bed. For a suggested orientation, run: {command}"
                         p003_hint["suggested_orientation"] = {
                             "normal": list(best.normal),
                             "bed_contact_mm2": best.bed_contact_mm2,
@@ -810,8 +836,8 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
                     p005_plain += f" {biggest} {shape}, {where(worst.location, *m.bounds)}."
                 if ctx.brief.supports:
                     p005_fix = "Check that supports reach this area in your slicer's preview."
-                elif label == f:
-                    p005_fix = f"Enable supports in your slicer, or try a new orientation and recheck: {orient_cmd(ctx.sub.root / f)}"
+                elif label == f and (command := _orient_command(ctx, f)):
+                    p005_fix = f"Enable supports in your slicer, or try a new orientation and recheck: {command}"
                 else:
                     p005_fix = "Enable supports in your slicer or turn this object so the surface faces up."
             if not ok and worst is not None:

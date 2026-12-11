@@ -22,6 +22,7 @@ from .rules import (
     BED_TOL_MM,
     Context,
     Finding,
+    _body_checks,
     estimate_mass_g,
     eval_targets,
     load_scene_meshes,
@@ -380,13 +381,19 @@ def inspect_target(
             part_m["unsupported_overhang_mm2"] = round(unsup_tot, 2)
             part_m["bridged_area_mm2"] = round(bridge_tot, 2)
             part_m["floating_islands"] = isl_tot
-            if len(targets) == 1 and len(targets[0][1].faces) <= _ORIENT_FACE_CAP:
+            if len(targets) == 1 and len(meshes[f_key].faces) <= _ORIENT_FACE_CAP:
+                checks = _body_checks(ctx, f_key)
+                if checks.incomplete:
+                    part_m["suggested_orientations"] = []
+                    continue
                 orientations = suggest_print_orientations(
-                    targets[0][1],
+                    meshes[f_key],
                     overhang_deg=prof.max_overhang_deg,
                     first_layers_mm=prof.first_layers_mm,
                     max_bridge_mm=prof.max_bridge_mm,
                     current_overhang_mm2=unsup_tot,
+                    usable_bed_mm=prof.usable_bed_mm,
+                    groups=checks.orientation_groups(),
                 )
                 part_m["suggested_orientations"] = [
                     {

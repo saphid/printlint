@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import trimesh
 
-from printlint.check import check
+from printlint.check import check, inspect_target
 from printlint.cli import main
 from printlint.geometry import load_mesh_objects_strict, suggest_print_orientations, write_3mf_objects
 from printlint.orient import orient
@@ -22,6 +22,8 @@ def test_panel_suggestions_all_recheck_on_the_selected_printer(tmp_path):
     assert check(source, printer="ender3").passed
     result = orient(source, printer="ender3")
     assert result["suggestions"]
+    inspected = inspect_target(source, printer="ender3")["parts"][0]["suggested_orientations"]
+    assert inspected == result["suggestions"]
     for index, pose in enumerate(result["suggestions"]):
         output = tmp_path / f"panel {index}.stl"
         written = orient(source, output, printer="ender3", index=index)
@@ -29,6 +31,48 @@ def test_panel_suggestions_all_recheck_on_the_selected_printer(tmp_path):
         assert check(output, printer="ender3").passed
         assert pose["bed_contact_mm2"] != 48000
     assert orient(source, printer="p1s")["chosen"]["bed_contact_mm2"] == 48000
+
+
+def test_p003_suggests_only_poses_that_fit_the_checked_bed(tmp_path):
+    source = _box(tmp_path / "post.stl", (0.9, 4, 40))
+    bed = (2, 44, 6)
+    failure = next(row for row in check(source, bed_mm=bed).errors if row.rule == "P003" and not row.ok)
+    assert "printlint orient" not in failure.fix
+    pose = failure.hint["suggested_orientation"]
+    assert pose["bed_contact_mm2"] == 36
+    copy = tmp_path / "copy.stl"
+    trimesh.load(source).apply_transform(np.array(pose["transform"])).export(copy)
+    checked = check(copy, bed_mm=bed)
+    assert checked.by_check["P002"] and checked.by_check["P003"]
+    impossible = next(row for row in check(source, bed_mm=(2, 2, 45)).errors if row.rule == "P003" and not row.ok)
+    assert "suggested_orientation" not in impossible.hint and "printlint orient" not in impossible.fix
+
+
+@pytest.mark.parametrize("layout", ["touching", "disconnected", "two-shells"])
+def test_displaced_layout_advice_agrees_with_seated_copy(tmp_path, layout):
+    source, output = tmp_path / "assembly.3mf", tmp_path / "seated.3mf"
+    touching = layout == "touching"
+    base = trimesh.creation.box((20, 20, 10)).apply_translation((0, 0, 15))
+    tab = trimesh.creation.box((8, 8, 5)).apply_translation((14 if touching else 14.35, 0, 16.5))
+    objects = [("assembly", trimesh.util.concatenate([base, tab]))] if layout == "two-shells" else [("base", base), ("tab", tab)]
+    write_3mf_objects(source, objects)
+    original = source.read_bytes()
+    failure = next(row for row in check(source).errors if row.rule == "P003" and not row.ok)
+    assert ("--seat" in failure.fix) is touching
+    assert failure.hint["seated_contact_ok"] is touching
+    assert bool(inspect_target(source)["parts"][0]["suggested_orientations"]) is touching
+    if not touching:
+        with pytest.raises(ValueError, match="P003"):
+            orient(source, output)
+        assert not output.exists()
+    result = orient(source, output, seat=True)
+    assert source.read_bytes() == original
+    assert result["seat_viable"] is touching
+    assert any("float" in warning for warning in result["warnings"]) is not touching
+    rechecked = check(output)
+    assert rechecked.passed_strict is touching
+    for rule in ("P003", "P004"):
+        assert rechecked.by_check[rule] is touching
 
 
 def test_margin_height_and_explicit_override_survive_recheck(tmp_path):

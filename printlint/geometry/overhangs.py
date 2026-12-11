@@ -819,6 +819,7 @@ def suggest_print_orientations(
     top_k: int = 3,
     current_overhang_mm2: float | None = None,
     usable_bed_mm: tuple[float, float, float] | None = None,
+    groups: list[trimesh.Trimesh] | None = None,
 ) -> list[PrintOrientation]:
     """Rank by overhang and contact. With a usable bed, omit poses failing P002 or hard P003, even from top_k."""
     if len(mesh.faces) == 0 or len(mesh.vertices) == 0 or top_k <= 0:
@@ -830,7 +831,7 @@ def suggest_print_orientations(
         max_bridge_mm=max_bridge_mm,
         current_overhang_mm2=current_overhang_mm2,
         usable_bed_mm=usable_bed_mm,
-        groups=[],
+        groups=groups or [],
     )
     return ranked[:top_k]
 

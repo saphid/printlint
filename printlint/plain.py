@@ -107,12 +107,17 @@ def _shell_arg(path: Path) -> str:
     return '"' + s + '"'
 
 
-def orient_cmd(path: str | Path, *, seat: bool = False) -> str:
+def printer_label(model: str, name: str) -> str:
+    return model if model == name else f"{model} (profile nickname: '{name}')"
+
+
+def orient_cmd(path: str | Path, *, seat: bool = False, printer: str = "p1s") -> str:
     """A ready-to-run ``printlint orient`` command for this mesh file (path as the user gave it), writing next to it."""
     p = Path(path)
     suffix = p.suffix.lower() if p.suffix.lower() in (".stl", ".obj", ".ply", ".3mf") else ".stl"
     out = p.with_name(f"{p.stem}_on_bed{suffix}" if seat else f"{p.stem}_oriented{suffix}")
-    return f"printlint orient {_shell_arg(p)}{' --seat' if seat else ''} -o {_shell_arg(out)}"
+    selection = "" if printer == "p1s" else f" --printer {_shell_arg(Path(printer))}"
+    return f"printlint orient {_shell_arg(p)}{' --seat' if seat else ''}{selection} -o {_shell_arg(out)}"
 
 
 # Fallback wording for failing findings without ``plain`` text of their own (load errors, rebuild, brief probes).

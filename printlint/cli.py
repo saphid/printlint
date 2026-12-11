@@ -11,7 +11,7 @@ from . import feedback
 from ._version import __version__
 from .check import Report, check, inspect_target
 from .geometry import face_cap
-from .plain import plural, words
+from .plain import plural, printer_label, words
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
@@ -321,6 +321,8 @@ def _main(a: argparse.Namespace) -> int:
         else:
             ch = res["chosen"]
             pose = "current orientation, seated on the bed" if res["seat"] else f"suggestion {res['index']}"
+            if res["seat"] and not res["seat_viable"]:
+                pose = "lowest point moved to Z=0; check bed fit and grounding before printing"
             print(
                 f"{res['source']}: {pose} normal {ch['normal']} -> "
                 f"bed contact {ch['bed_contact_mm2']} mm^2, overhang {ch['unsupported_overhang_mm2']} mm^2, "
@@ -444,7 +446,8 @@ def _print_report(rep: Report, passed: bool, *, details: bool) -> None:
         summary += " (--strict treats warnings as failures)"
     profile = rep.metrics.get("profile")
     if profile:
-        summary += f" | Profile: {profile['printer']} / {profile['material']} / {profile['nozzle_mm']:g} mm nozzle"
+        printer = printer_label(profile["printer_base"], profile["printer"])
+        summary += f" | Profile: {printer} / {profile['material']} / {profile['nozzle_mm']:g} mm nozzle"
     print(f"{'PASS' if passed else 'FAIL'}: {summary}")
 
     for f in errors + warnings:

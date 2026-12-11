@@ -82,7 +82,7 @@ This is the real output for the example part in the picture:
 ```text
 FAIL: 1 problem, 2 warnings | Profile: a1 / pla / 0.4 mm nozzle
 FAIL P005 blocky_primitive_owl.stl: 1412 mm² (about 38 x 38 mm) of the underside may sag without support. It is a flat ledge sticking straight out, near the bottom of the part (12 mm above its base), in the middle [file: X 0, Y 0, Z 12].
-     Fix: Enable supports in your slicer, or try a new orientation and recheck: printlint orient blocky_primitive_owl.stl -o blocky_primitive_owl_oriented.stl
+     Fix: Enable supports in your slicer, or try a new orientation and recheck: printlint orient blocky_primitive_owl.stl --printer a1 -o blocky_primitive_owl_oriented.stl
 WARN P003 blocky_primitive_owl.stl: Only 7% of the footprint touches the bed. This 92 mm part may wobble.
      Fix: Add a brim in your slicer to widen the first layer.
 WARN P008 blocky_primitive_owl.stl: A thin section (1 mm thick, 8 mm wide) may snap along a layer line, at the top of the part (87.9 mm above its base), toward the left (seen from the front) [file: X -11, Y 2, Z 88]. Another one is at the top of the part, toward the right.
@@ -96,7 +96,7 @@ Left and right match the picture's **Front Elevation**. From above, the front is
 
 Use `--details` for exact measurements and limits. For scripts, `--json` and MCP return `passed` for the selected mode, including `--strict` (MCP `strict: true`). The CLI exits `0` for a pass, `1` for a failed check and `2` for invalid arguments or configuration. The structured `score` tracks the fraction of error-level checks passed, not the chance of a good print. Warnings can fail a strict check even with a score of 10.
 
-If the model is saved above the bed, `P003` reports the offset and how much of the base would touch the bed at Z=0. Not all slicers correct the offset, so it still fails. `printlint orient part.stl --seat -o part_on_bed.stl` moves the whole file along Z only, without rotating it or changing X or Y. Check the copy again: meeting the contact minimum does not guarantee adhesion.
+If the model is saved above the bed, `P003` reports the offset and how much of the base would touch the bed at Z=0. Not all slicers correct the offset, so it still fails. `printlint orient part.stl --seat -o part_on_bed.stl` moves the whole file along Z only, without rotating it or changing X or Y. It cannot lower one floating piece independently. Check the copy again with the same printer and bed settings: meeting the contact minimum does not guarantee adhesion.
 
 If the output is unclear or seems wrong, the last line points to [Feedback](#feedback).
 
@@ -167,7 +167,7 @@ There is also an Agent Skill, a short instruction file that tells an assistant w
 
 **What does it not know?** It checks geometry against your printer and material limits. It does not know your exact slicer settings, unless you check the sliced file. A `PASS` means the model has no problems printlint can find, not that the print cannot fail.
 
-**Can it fix the model for me?** `printlint orient part.stl -o part_oriented.stl` writes a suggested orientation based on overhangs and bed contact. It may keep the original orientation. Run `printlint check part_oriented.stl` with the same profile to see what still needs attention.
+**Can it fix the model for me?** `printlint orient part.stl --printer ender3 -o part_oriented.stl` looks for a pose that fits the selected bed and has enough contact. It may keep the original orientation or find no suitable pose. Keep the original: 3MF exports preserve geometry and object names, not slicer project settings. Use STL, OBJ or 3MF for a copy you can recheck, not PLY. Run `printlint check part_oriented.stl --printer ender3` to see what still needs attention.
 
 ## Feedback
 
@@ -281,7 +281,7 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `C001` | T1/T3 | brief | Free-standing CoM inside footprint (supports `use_rotate_deg` and `load_point_mm`) + static tip-over angle check |
 | `G001–G013` | T1–T3 | gcode | Sliced `.gcode` / multi-plate `.gcode.3mf` bounds & exclusion zones, start/end sequences, G2/G3 arc layer connectivity (layers follow slicer `; Z_HEIGHT:` / `;Z:` markers, so scarf-seam ramps stay in one layer), enclosed heat-creep (active chamber cooling aware), min layer time, AMS-aware tool changes (`--multicolor`), non-planar XYZ extrusion, slicer/profile drift (printer ID/nozzle/material), aux-fan proximity, and AMS/plate preflight: incompatible mixed materials (G010), flush + prime-tower waste (G011), bed plate type vs material and bed temperature (G012), and missing brims (G013) |
 
-**G008 has two severities.** The catalog lists `error`, the highest severity. A printer or nozzle mismatch is an error when you explicitly selected that printer or nozzle, otherwise a warning. A filament family mismatch is a warning. A missing `printer_model_id` in a plate's `slice_info.config` also warns: printlint cannot verify that ID, even if another field names the model. That alone is not a mismatch. Check the selected printer in the slicer and re-slice if it is wrong.
+**G008 has two severities.** The catalog lists `error`, the highest severity. A printer or nozzle mismatch is an error when you explicitly selected that printer or nozzle, otherwise a warning. A custom printer's `base` identifies the hardware; `name` is only a nickname. A filament family mismatch is a warning. A missing `printer_model_id` in a plate's `slice_info.config` also warns: printlint cannot verify that ID, even if another field names the model. That alone is not a mismatch. Check the selected printer in the slicer and re-slice if it is wrong.
 
 ### Typed Briefs, Probes & Profiles
 
@@ -319,7 +319,7 @@ wall_loops = 4
 
 #### Multi-Object `.3mf` & Advisory Mode
 
-- **Multi-object & multicolor `.3mf` scenes**: `printlint` preserves named objects and scene transforms inside `.3mf` files instead of flattening them into one mesh. Every object is checked individually for `P001` (watertight/manifold) plus pairwise inter-object overlaps (`> 0.1 mm^3`). Touching multicolor assemblies (pairwise surface distance `<= 0.5 mm`, such as a colored inlay sitting on a base) are evaluated on their composite manifold union for `P002`/`P003`/`P005`–`P008` without false floating-body or color-seam thin-wall failures, while disjoint multi-part plates lint each part independently (`model.3mf::part_name`) and verify that the full plate fits the bed (`P002`).
+- **Multi-object & multicolor `.3mf` scenes**: `printlint` preserves named objects and scene transforms. It checks each object for `P001` and checks for pairwise overlaps (`> 0.1 mm^3`). Nearby objects within 0.5 mm can share a composite for seam analysis, but proximity does not prove support. For `P003` and `P004` a raised body needs a chain of physical contacts to the bed. Disjoint parts get individual labels (`model.3mf::part_name`), and `P002` also checks the whole plate.
 - **CAD vs Advisory mode (`--mode cad|advisory` / `--advisory`)**: Default `--mode cad` enforces strict CAD printability. Pass `--advisory` (or `--mode advisory`) for decorative MakerWorld/Printables downloads intended to be sliced with tree supports: Tier-1 geometric identities (`M001`, `P001`–`P004`) remain hard errors, while `P005` (overhangs), `P006` (thin walls), and `P007` (floating islands) downgrade to warnings.
 
 #### Optional Slicer Ground Truth (`--slicer`)
