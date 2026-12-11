@@ -1,0 +1,1 @@
+{"from": "User", "inherits": "Creality Ender-3 S1 Plus 0.4 nozzle", "name": "My S1 Plus", "printer_settings_id": "My S1 Plus", "nozzle_diameter": ["0.4"], "retraction_length": ["0.8"], "version": "2.2.0.4"}

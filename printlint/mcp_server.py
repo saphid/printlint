@@ -23,7 +23,7 @@ from .check import check, inspect_target
 from .geometry import face_cap
 from .orient import orient
 from .probes import PROBES
-from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
+from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec, resolve_profile
 from .render import load_report_findings, render_with_markers
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
@@ -33,6 +33,19 @@ SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")
 MAX_RENDER_IMAGE_BYTES = 4 * 1024 * 1024  # raw PNG bytes (base64 adds ~33%)
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 SERVER_INFO = {"name": "printlint", "version": __version__}
+
+_PROFILE_DESC = (
+    "Optional profile path: printlint .toml, PrusaSlicer .ini, OrcaSlicer/Bambu Studio preset .json, "
+    "a project .3mf with slicer settings, or a folder of .json/.ini presets"
+)
+_VARIANT_PROP = {"type": "string", "description": "Named nozzle/toolhead variant of the printer (e.g. '0.6'; see printlint_profiles)"}
+_THRESHOLD_PROPS: dict[str, Any] = {
+    "variant": _VARIANT_PROP,
+    "line_width_mm": {"type": "number", "description": "Extrusion line width in mm (default 1.05 x nozzle)"},
+    "min_wall_mm": {"type": "number", "description": "Minimum wall in mm (default 3 x nozzle, 1.2 mm at 0.4 mm)"},
+    "min_feature_mm": {"type": "number", "description": "Smallest printable feature in mm (default: the nozzle diameter)"},
+    "max_overhang_deg": {"type": "number", "description": "Steepest unsupported overhang, degrees from vertical (default: material/printer)"},
+}
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -52,7 +65,8 @@ TOOLS: list[dict[str, Any]] = [
                 "nozzle_mm": {"type": "number", "description": "Nozzle diameter in mm (default 0.4)"},
                 "layer_height_mm": {"type": "number", "description": "Layer height in mm (default 0.2)"},
                 "bed": {"type": "string", "description": "Custom bed WxDxH in mm (e.g. 220x220x250)"},
-                "profile": {"type": "string", "description": "Optional custom TOML profile path"},
+                "profile": {"type": "string", "description": _PROFILE_DESC},
+                **_THRESHOLD_PROPS,
                 "slicer": {"type": "string", "enum": ["off", "auto", "prusa", "orca", "bambu"], "default": "off"},
                 "supports": {"type": "boolean", "default": False, "description": "Downgrade overhang/island errors to warnings"},
                 "mode": {
@@ -94,7 +108,8 @@ TOOLS: list[dict[str, Any]] = [
                 "nozzle_mm": {"type": "number"},
                 "layer_height_mm": {"type": "number"},
                 "bed": {"type": "string"},
-                "profile": {"type": "string"},
+                "profile": {"type": "string", "description": _PROFILE_DESC},
+                **_THRESHOLD_PROPS,
                 "plate": {"type": "integer", "minimum": 1, "description": "Only this plate of a multi-plate .gcode.3mf (plate_N)"},
                 "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
             },
@@ -128,7 +143,9 @@ TOOLS: list[dict[str, Any]] = [
                 "annotate": {"type": "string", "description": "Path to a saved `check --json` report whose failing locations to mark"},
                 "printer": {"type": "string", "description": "Printer profile for from_check"},
                 "material": {"type": "string", "description": "Material profile for from_check"},
-                "profile": {"type": "string", "description": "Custom TOML profile for from_check"},
+                "profile": {"type": "string", "description": "Custom profile for from_check (same formats as printlint_check)"},
+                "nozzle_mm": {"type": "number", "description": "Nozzle diameter in mm for from_check"},
+                "variant": _VARIANT_PROP,
                 "advisory": {"type": "boolean", "default": False, "description": "from_check in advisory mode"},
                 "supports": {"type": "boolean", "default": False, "description": "from_check with intentional supports"},
                 "plate": {"type": "integer", "minimum": 1, "description": "Only this plate of a multi-plate .gcode.3mf (plate_N)"},
@@ -151,7 +168,11 @@ TOOLS: list[dict[str, Any]] = [
                 "index": {"type": "integer", "minimum": 0, "default": 0, "description": "Ranked suggestion to apply (0 = best)"},
                 "printer": {"type": "string"},
                 "material": {"type": "string"},
-                "profile": {"type": "string"},
+                "profile": {"type": "string", "description": _PROFILE_DESC},
+                "nozzle_mm": {"type": "number"},
+                "layer_height_mm": {"type": "number"},
+                "variant": _VARIANT_PROP,
+                "max_overhang_deg": _THRESHOLD_PROPS["max_overhang_deg"],
                 "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
             },
             "required": ["target"],
@@ -185,13 +206,28 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "printlint_profiles",
-        "description": "List built-in printer and material profiles.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": (
+            "List built-in printer and material profiles (with nozzle variants). Pass printer, material, profile, nozzle_mm, "
+            "layer_height_mm, bed or a threshold override to also get the fully resolved profile under 'resolved'."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "printer": {"type": "string"},
+                "material": {"type": "string"},
+                "profile": {"type": "string", "description": _PROFILE_DESC},
+                "nozzle_mm": {"type": "number"},
+                "layer_height_mm": {"type": "number"},
+                "bed": {"type": "string"},
+                **_THRESHOLD_PROPS,
+            },
+        },
         "outputSchema": {
             "type": "object",
             "properties": {
                 "printers": {"type": "object", "description": "Printer profile name -> bed size, nozzle, cooling and exclusion-zone settings"},
                 "materials": {"type": "object", "description": "Material profile name -> density, infill, temperature and limit settings"},
+                "resolved": {"type": "object", "description": "Resolved profile with thresholds and their sources, when profile arguments were given"},
             },
             "required": ["printers", "materials"],
             "additionalProperties": True,
@@ -209,10 +245,79 @@ def _opt_int(args: dict[str, Any], key: str) -> int | None:
     return val
 
 
+def _opt_num(args: dict[str, Any], key: str) -> float | None:
+    val = args.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{key} must be a number, got {val!r}")
+    return float(val)
+
+
+def _opt_str(args: dict[str, Any], key: str) -> str | None:
+    val = args.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise ValueError(f"{key} must be a string, got {val!r}")
+    return val
+
+
+def _threshold_args(args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "variant": _opt_str(args, "variant"),
+        "line_width_mm": _opt_num(args, "line_width_mm"),
+        "min_wall_mm": _opt_num(args, "min_wall_mm"),
+        "min_feature_mm": _opt_num(args, "min_feature_mm"),
+        "max_overhang_deg": _opt_num(args, "max_overhang_deg"),
+    }
+
+
+def _profile_args(args: dict[str, Any]) -> dict[str, Any]:
+    """printer/material/nozzle/layer/bed/profile arguments, type-checked."""
+    bed = _opt_str(args, "bed")
+    return {
+        "printer": _opt_str(args, "printer"),
+        "material": _opt_str(args, "material"),
+        "nozzle_mm": _opt_num(args, "nozzle_mm"),
+        "layer_height_mm": _opt_num(args, "layer_height_mm"),
+        "bed_mm": parse_bed_spec(bed) if bed else None,
+        "profile_file": _opt_str(args, "profile"),
+    }
+
+
 def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Execute one printlint MCP tool and return a JSON-serializable payload."""
     with face_cap(_opt_int(args, "max_faces")):
         return _call_tool(name, args)
+
+
+def _profiles_listing() -> dict[str, Any]:
+    return {
+        "printers": {
+            k: {
+                "bed_mm": list(v.bed_mm),
+                "enclosed": v.enclosed,
+                "active_chamber_cooling": v.active_chamber_cooling,
+                "nozzle_mm": v.nozzle_mm,
+                "exclusion_zones_mm": [list(z) for z in v.exclusion_zones_mm],
+                "aux_fan_zones_mm": [list(z) for z in v.aux_fan_zones_mm],
+                "variants": [x.name for x in v.variants],
+            }
+            for k, v in PRINTER_PROFILES.items()
+        },
+        "materials": {
+            k: {
+                "density_g_cm3": v.density_g_cm3,
+                "default_infill": v.default_infill,
+                "max_overhang_deg": v.max_overhang_deg,
+                "max_bridge_mm": v.max_bridge_mm,
+                "min_clearance_mm": v.min_clearance_mm,
+                "softening_c": v.softening_c,
+            }
+            for k, v in MATERIAL_PROFILES.items()
+        },
+    }
 
 
 def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -225,30 +330,14 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             ],
         }
     if name == "printlint_profiles":
-        return {
-            "printers": {
-                k: {
-                    "bed_mm": list(v.bed_mm),
-                    "enclosed": v.enclosed,
-                    "active_chamber_cooling": v.active_chamber_cooling,
-                    "nozzle_mm": v.nozzle_mm,
-                    "exclusion_zones_mm": [list(z) for z in v.exclusion_zones_mm],
-                    "aux_fan_zones_mm": [list(z) for z in v.aux_fan_zones_mm],
-                }
-                for k, v in PRINTER_PROFILES.items()
-            },
-            "materials": {
-                k: {
-                    "density_g_cm3": v.density_g_cm3,
-                    "default_infill": v.default_infill,
-                    "max_overhang_deg": v.max_overhang_deg,
-                    "max_bridge_mm": v.max_bridge_mm,
-                    "min_clearance_mm": v.min_clearance_mm,
-                    "softening_c": v.softening_c,
-                }
-                for k, v in MATERIAL_PROFILES.items()
-            },
-        }
+        listing = _profiles_listing()
+        pargs = {**_profile_args(args), **_threshold_args(args)}
+        if any(v is not None for v in pargs.values()):
+            prof_file = pargs["profile_file"]
+            pargs["printer"] = pargs["printer"] if pargs["printer"] is not None else (None if prof_file else "p1s")
+            pargs["material"] = pargs["material"] if pargs["material"] is not None else (None if prof_file else "pla")
+            listing["resolved"] = resolve_profile(**pargs).to_dict()
+        return listing
     if name == "printlint_render":
         findings: list[Any] | None = None
         if args.get("annotate") and args.get("from_check"):
@@ -258,9 +347,11 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         elif args.get("from_check"):
             findings = check(
                 args["target"],
-                printer=args.get("printer"),
-                material=args.get("material"),
-                profile_file=args.get("profile"),
+                printer=_opt_str(args, "printer"),
+                material=_opt_str(args, "material"),
+                profile_file=_opt_str(args, "profile"),
+                nozzle_mm=_opt_num(args, "nozzle_mm"),
+                variant=_opt_str(args, "variant"),
                 mode="advisory" if args.get("advisory") else None,
                 supports=bool(args.get("supports", False)),
                 plate=_opt_int(args, "plate"),
@@ -283,24 +374,22 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             args["target"],
             args.get("out"),
             index=0 if idx is None else idx,
-            printer=args.get("printer"),
-            material=args.get("material"),
-            profile_file=args.get("profile"),
+            printer=_opt_str(args, "printer"),
+            material=_opt_str(args, "material"),
+            profile_file=_opt_str(args, "profile"),
+            nozzle_mm=_opt_num(args, "nozzle_mm"),
+            layer_height_mm=_opt_num(args, "layer_height_mm"),
+            variant=_opt_str(args, "variant"),
+            max_overhang_deg=_opt_num(args, "max_overhang_deg"),
         )
     if name == "printlint_inspect":
-        bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
         return inspect_target(
             args["target"],
-            printer=args.get("printer"),
-            material=args.get("material"),
-            nozzle_mm=args.get("nozzle_mm"),
-            layer_height_mm=args.get("layer_height_mm"),
-            bed_mm=bed_tuple,
-            profile_file=args.get("profile"),
+            **_profile_args(args),
+            **_threshold_args(args),
             plate=_opt_int(args, "plate"),
         )
     if name == "printlint_check":
-        bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
         brief = load_brief(args["brief"]) if args.get("brief") else None
         req_mode = args.get("mode")
         if args.get("advisory"):
@@ -311,13 +400,9 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             args["target"],
             brief,
             do_rebuild=bool(args.get("rebuild", False)),
-            printer=args.get("printer"),
-            material=args.get("material"),
-            nozzle_mm=args.get("nozzle_mm"),
-            layer_height_mm=args.get("layer_height_mm"),
-            bed_mm=bed_tuple,
+            **_profile_args(args),
+            **_threshold_args(args),
             slicer=str(args.get("slicer", "off")),
-            profile_file=args.get("profile"),
             supports=bool(args.get("supports", False)),
             mode=str(req_mode) if req_mode is not None else None,
             multicolor=args.get("multicolor"),

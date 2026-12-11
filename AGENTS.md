@@ -23,7 +23,8 @@ Locally, use the repo venv: `.venv/bin/pytest -q` (likewise `.venv/bin/ruff`, `.
 ## Architecture Map
 
 - `printlint/spec.py` — Typed `Brief`, `Part`, `Fastener`, `Instance`, `Submission` dataclasses and strict manifest/brief validation.
-- `printlint/profiles.py` — Built-in printer (`p2s`, `p1s`, `x1c`, `a1`, `a1mini`, `mk4`, `ender3`, `voron24_350`, `generic`) & material profiles and custom TOML resolution.
+- `printlint/profiles.py` — Built-in printer (`p2s`, `p1s`, `x1c`, `a1`, `a1mini`, `mk4`, `ender3`, `voron24_350`, `generic`) & material profiles, named nozzle variants, nozzle-derived thresholds (line width, min wall/feature, layer range), validated custom TOML resolution and precedence (see `docs/profiles.md`).
+- `printlint/slicer_profiles.py` — Offline, size-capped import of PrusaSlicer `.ini`, OrcaSlicer/Bambu Studio preset `.json` (file or folder) and project `.3mf` settings into profile tables.
 - `printlint/geometry/` — Exact mesh loading, stdlib Core + Production Extension 3MF parser, `manifold3d` topological checks, yaw-invariant bed fit, overhangs/bridges, floating islands, thin-wall ray-casting, slender features, and print-orientation suggestions.
 - `printlint/gcode/` — Multi-plate `.gcode.3mf` & `.gcode` parser (full G2/G3 arcs, Bambu metadata/AMS manifest), layer connectivity, and `G001–G009` readback checks.
 - `printlint/rules.py` — Tiered mesh/assembly/stability rules (`M001–M003`, `P001–P008`, `S001–S003`, `A001–A002`, `C001`) and the canonical `RULE_CATALOG` (`RULE_META`).

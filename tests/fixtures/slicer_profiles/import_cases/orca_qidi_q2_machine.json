@@ -1,0 +1,21 @@
+{
+    "type": "machine",
+    "name": "Qidi Q2 0.4 nozzle",
+    "inherits": "fdm_q_common",
+    "from": "system",
+    "printer_model": "Qidi Q2",
+    "printer_settings_id": "Qidi",
+    "nozzle_diameter": [
+        "0.4"
+    ],
+    "printable_area": [
+        "0x0",
+        "270x0",
+        "270x270",
+        "0x270"
+    ],
+    "printable_height": "256",
+    "bed_exclude_area": [
+        "0x0,11x0,11x16,0x16"
+    ]
+}

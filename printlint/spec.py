@@ -109,7 +109,7 @@ class Brief:
     max_mass_g: float | None = None
     max_fasteners: int | None = 8
     max_overhang_mm2: float = 100.0
-    min_wall_mm: float = 1.2
+    min_wall_mm: float | None = None  # None = derived from the nozzle (1.2 mm at 0.4 mm)
     free_standing: bool = False
     probes: tuple[Probe, ...] = ()
     # Extended v0.2 options (all optional with backward-compatible defaults)
@@ -122,6 +122,9 @@ class Brief:
     max_overhang_deg: float | None = None
     max_bridge_mm: float | None = None
     min_clearance_mm: float | None = None
+    variant: str | None = None
+    line_width_mm: float | None = None
+    min_feature_mm: float | None = None
     min_com_margin_mm: float = 3.0
     min_tip_angle_deg: float = 10.0
     use_rotate_deg: tuple[float, float, float] | None = None
@@ -148,12 +151,16 @@ class Brief:
         max_bridge_mm: float | None = None,
         supports: bool = False,
         mode: str = "cad",
+        profile: PrintProfile | None = None,
     ) -> "Brief":
-        """Zero-brief universal printability mode (no task budgets enforced)."""
+        """Zero-brief universal printability mode (no task budgets enforced).
+
+        Pass an already-resolved ``profile`` to reuse it instead of resolving the keyword overrides again.
+        """
         mode_norm = str(mode).lower()
         if mode_norm not in MODES:
             raise SpecError(f"mode must be one of {MODES} (got {mode!r})")
-        prof = resolve_profile(
+        prof = profile if profile is not None else resolve_profile(
             printer=printer,
             material=material,
             nozzle_mm=nozzle_mm,
@@ -203,6 +210,9 @@ class Brief:
             max_bridge_mm=self.max_bridge_mm,
             min_wall_mm=self.min_wall_mm,
             min_clearance_mm=self.min_clearance_mm,
+            line_width_mm=self.line_width_mm,
+            min_feature_mm=self.min_feature_mm,
+            variant=self.variant,
         )
 
     @property
@@ -221,6 +231,15 @@ class Brief:
     @property
     def density(self) -> float:
         return MATERIALS[self.material]
+
+
+def _opt_float(raw: dict[str, Any], key: str, where: str) -> float | None:
+    val = raw.get(key)
+    if val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0:
+        raise SpecError(f"{where}: {key} must be a positive number, got {val!r}")
+    return float(val)
 
 
 def load_brief(path: str | Path) -> Brief:
@@ -275,7 +294,7 @@ def load_brief(path: str | Path) -> Brief:
         max_mass_g=float(budget["max_mass_g"]) if budget.get("max_mass_g") is not None else None,
         max_fasteners=int(budget.get("max_fasteners", 8)) if budget.get("max_fasteners", 8) is not None else None,
         max_overhang_mm2=float(raw.get("max_overhang_mm2", 100.0)),
-        min_wall_mm=float(raw.get("min_wall_mm", 1.2)),
+        min_wall_mm=_opt_float(raw, "min_wall_mm", w),
         free_standing=bool(raw.get("free_standing", False)),
         probes=probes,
         nozzle_mm=float(raw["nozzle_mm"]) if raw.get("nozzle_mm") is not None else None,
@@ -287,6 +306,9 @@ def load_brief(path: str | Path) -> Brief:
         max_overhang_deg=float(raw["max_overhang_deg"]) if raw.get("max_overhang_deg") is not None else None,
         max_bridge_mm=float(raw["max_bridge_mm"]) if raw.get("max_bridge_mm") is not None else None,
         min_clearance_mm=float(raw["min_clearance_mm"]) if raw.get("min_clearance_mm") is not None else None,
+        variant=str(raw["variant"]) if raw.get("variant") is not None else None,
+        line_width_mm=_opt_float(raw, "line_width_mm", w),
+        min_feature_mm=_opt_float(raw, "min_feature_mm", w),
         min_com_margin_mm=float(raw.get("min_com_margin_mm", 3.0)),
         min_tip_angle_deg=float(raw.get("min_tip_angle_deg", 10.0)),
         use_rotate_deg=use_rot,

@@ -41,7 +41,7 @@ Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` 
 printlint check part.stl --json
 ```
 
-If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`, `plate`, `max_faces`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Successful `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules` and `printlint_profiles` results also include the same JSON as `structuredContent`; `printlint_render` returns the PNG as an inline image block (no `structuredContent`). Pass absolute paths for `target`, `brief`, `profile` and `out`; relative paths resolve against the MCP server's working directory, not yours.
+If the `printlint` MCP tools are available, prefer them: `printlint_check` takes the same options as JSON fields (`target`, `brief`, `printer`, `material`, `nozzle_mm`, `layer_height_mm`, `bed`, `profile`, `variant`, `line_width_mm`, `min_wall_mm`, `min_feature_mm`, `max_overhang_deg`, `slicer`, `supports`, `advisory`, `mode`, `multicolor`, `strict`, `rebuild`, `plate`, `max_faces`) and returns the same report. With MCP there is no exit code: done means `passed: true` (set `strict: true` to gate warnings too), and an `isError: true` result is a config error like exit `2`. Successful `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules` and `printlint_profiles` results also include the same JSON as `structuredContent`; `printlint_render` returns the PNG as an inline image block (no `structuredContent`). Pass absolute paths for `target`, `brief`, `profile` and `out`; relative paths resolve against the MCP server's working directory, not yours.
 
 ## Quick Reference
 
@@ -49,6 +49,7 @@ If the `printlint` MCP tools are available, prefer them: `printlint_check` takes
 |---|---|
 | Universal printability check | `printlint check part.stl --json` |
 | Pick printer / material / nozzle | `printlint check part.3mf --printer a1mini --material petg --nozzle 0.4 --json` |
+| Use a stock nozzle variant / your slicer's settings | `printlint check part.3mf --printer p1s --variant 0.6 --json` · `printlint check part.3mf --profile project.3mf --json` |
 | Custom bed size | `printlint check part.stl --bed 220x220x250 --json` |
 | Decorative model printed with supports | `printlint check model.3mf --advisory --json` |
 | CAD submission vs brief, with rebuild | `printlint check ./my_part --brief brief.toml --rebuild --json` |
@@ -87,7 +88,7 @@ For full CAD submissions (`submission.json`, parametric source, `--rebuild`), fo
 - **STEP without `[cad]`:** the check fails `M001` with "STEP/STP support requires optional 'cad' dependencies". Install the extra; do not convert by hand.
 - **Directories:** a directory target uses its `submission.json`, else it auto-discovers mesh files. With `--brief`, `submission.json` is required. STEP files are never auto-discovered: pass them directly or declare them in `submission.json`.
 - **Print-in-place and multi-body parts:** `P004` expects one body per file, so a single STL of a print-in-place hinge fails with "2 bodies". Do not fuse the parts to pass: declare the body count in `submission.json` (for example `{"parts": [{"file": "hinge.stl", "bodies": 2}]}`) and check the directory instead. `P009` then checks that separate bodies keep the material's `min_clearance_mm` gap so they do not fuse.
-- **Wrong printer:** the default profile is `p1s` + `pla`. Bed fit (`P002`), overhang limits and G-code drift rules depend on `--printer`, `--material` and `--nozzle`, so set them.
+- **Wrong printer:** the default profile is `p1s` + `pla`. Bed fit (`P002`), overhang limits, the thin-wall limit (`P006`, 3 x nozzle by default) and G-code drift rules depend on `--printer`, `--material` and `--nozzle` (or `--variant`), so set them. `printlint profiles --printer p1s --variant 0.6` shows the resolved thresholds and where each came from.
 - **Slow or large meshes:** inputs are capped (about 50 MiB, 500k faces). For a trusted high-poly file, raise the cap with `--max-faces` (MCP `max_faces`); otherwise decimate huge scans before you check them.
 - **Do not edit the mesh to pass:** fix the parametric source and re-export, or `--rebuild` (M002) will fail.
 

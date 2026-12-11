@@ -75,7 +75,7 @@ Check it worked with `printlint --version`. To update later: `pipx upgrade print
 printlint check part.stl --printer a1
 ```
 
-Printer names include `a1`, `a1mini`, `p1s`, `p2s`, `x1c`, `mk4` and `ender3`; `printlint profiles` lists them all (see also [Questions](#questions)). It assumes PLA and a 0.4 mm nozzle; add `--material petg` or `--nozzle 0.6` to change that. In the commands below, replace `part.stl` with your file (drag it in again).
+Printer names include `a1`, `a1mini`, `p1s`, `p2s`, `x1c`, `mk4` and `ender3`; `printlint profiles` lists them all (see also [Questions](#questions)). It assumes PLA and a 0.4 mm nozzle; add `--material petg` or `--nozzle 0.6` (or `--variant 0.6` for your printer's stock 0.6 mm setup) to change that. Wall and layer limits follow the nozzle. You can also point `--profile` at settings exported from your slicer (see [Custom Printer / Material Profiles](#custom-printer--material-profiles)). In the commands below, replace `part.stl` with your file (drag it in again).
 
 This is the real output for the example part in the picture:
 
@@ -151,7 +151,9 @@ There is also an Agent Skill, a short instruction file that tells an assistant w
 
 ## Questions
 
-**Which printers are built in?** Bambu Lab P2S (`p2s`), P1S (`p1s`), X1C (`x1c`), A1 (`a1`) and A1 mini (`a1mini`), Prusa MK4 (`mk4`), Creality Ender-3 (`ender3`), Voron 2.4 350 (`voron24_350`), and a `generic` 220 mm printer. If you do not give `--printer`, printlint uses `p1s`. For any other printer, give your bed size with `--bed 220x220x250` or write a [custom profile](#custom-printer--material-profiles).
+**Which printers are built in?** Bambu Lab P2S (`p2s`), P1S (`p1s`), X1C (`x1c`), A1 (`a1`) and A1 mini (`a1mini`), Prusa MK4 (`mk4`), Creality Ender-3 (`ender3`), Voron 2.4 350 (`voron24_350`), and a `generic` 220 mm printer. If you do not give `--printer`, printlint uses `p1s`. For any other printer, give your bed size with `--bed 220x220x250`, write a [custom profile](#custom-printer--material-profiles), or pass your slicer's exported settings with `--profile` (PrusaSlicer `.ini`, OrcaSlicer/Bambu Studio `.json` presets, or a saved project `.3mf`).
+
+**Which nozzles?** Every built-in printer has named nozzle variants (`printlint profiles` lists them, for example `--variant 0.6`). The thin-wall limit is three nozzle widths (1.2 mm on a 0.4 mm nozzle, 1.8 mm on a 0.6 mm), the smallest printable feature is one nozzle width, and the layer height must be between 15% and 80% of the nozzle. Override any of them with `--min-wall`, `--min-feature` or `--line-width`. A `--min-wall` you set is used as given. Only a `--min-feature` you set (or one from a profile or variant) puts a floor under it. `printlint profiles --printer p1s --variant 0.6` shows the values in use and where each one came from.
 
 **Which materials?** `pla` (the default), `pla_silk`, `petg`, `asa`, `abs` and `tpu`, chosen with `--material`. Each has its own limits for overhang angle, bridge length and the gap moving parts need.
 
@@ -191,6 +193,8 @@ To install from a checkout or from GitHub instead of PyPI, see [Contributing](#c
 # 1. Universal printability check on any STL/3MF or directory (no brief needed)
 printlint check part.stl
 printlint check part.stl --printer a1mini --material pla_silk --nozzle 0.4
+printlint check part.stl --printer p1s --variant 0.6            # named nozzle/toolhead variant
+printlint check part.stl --profile my_project.3mf             # settings from a saved slicer project
 printlint check decorative_model.3mf --advisory   # or --mode advisory (P005/P006/P007 -> warnings)
 
 # 2. Check a CAD submission against a typed task brief + clean rebuild verification
@@ -210,9 +214,11 @@ printlint check model.gcode.3mf --printer p2s --plate 2   # one plate of a multi
 # 5b. Write the part in its best print orientation (.stl/.obj/.ply/.3mf; 4x4 transform, quaternion and Euler angles in --json)
 printlint orient part.stl -o part_oriented.stl --json
 
-# 6. List every enforced rule (with epistemic tier) and built-in profiles
+# 6. List every enforced rule (with epistemic tier) and built-in profiles, or show one resolved profile
 printlint rules
 printlint profiles
+printlint profiles --printer mk4 --variant 0.6
+printlint profiles --profile PrusaSlicer_config.ini
 
 # 7. Run as a zero-dependency MCP stdio server for any MCP-compatible LLM agent
 printlint mcp
@@ -240,7 +246,7 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `P003` | T1/T3 | universal | Seated flat on `Z = 0` with adequate bed contact; warns when slender footprint needs a brim and flags tilted nearby base faces |
 | `P004` | T1 | universal | Connected body count equals declared `bodies` (default 1; `>1` for print-in-place) with zero floating bodies; multi-object `.3mf` scenes preserve per-object structure |
 | `P005` | T2 | profile | Unsupported overhangs & cantilevers past profile angle (true two-sided bridges `<= max_bridge_mm` exempt; warning with `--supports` or `--advisory`) |
-| `P006` | T2 | profile | Corner-filtered opposing-wall thickness meets `min_wall_mm`, reporting exact `[x, y, z]` of thinnest region (warning with `--advisory`) |
+| `P006` | T2 | profile | Corner-filtered opposing-wall thickness meets `effective_min_wall_mm`: `min_wall_mm` (3 x nozzle by default), raised to `min_feature_mm` only when you set the minimum feature, reporting exact `[x, y, z]` of thinnest region (warning with `--advisory`) |
 | `P007` | T1 | universal | Zero mid-air local Z-minima (layer-by-layer slice connectivity proof; warning with `--supports` or `--advisory`) |
 | `P008` | T3 | universal | Advisory for narrow Z-loaded necks (`< 15 mm²`) and slender cantilevered clips/fingers prone to flexing or layer delamination |
 | `P009` | T1 | universal | Separate bodies (print-in-place shells, multi-object 3MF/STEP solids) keep at least the material's `min_clearance_mm`, so hinges and gears do not fuse (no brief needed) |
@@ -266,7 +272,7 @@ See [`examples/briefs/`](examples/briefs/) for full task briefs. Available `[[pr
 
 #### Custom Printer / Material Profiles
 
-Pass `--printer`, `--material`, `--nozzle`, `--layer-height`, `--bed WxDxH`, or `--profile my_printer.toml`:
+Pass `--printer`, `--material`, `--nozzle`, `--variant`, `--layer-height`, `--line-width`, `--min-wall`, `--min-feature`, `--max-overhang`, `--bed WxDxH`, or `--profile my_printer.toml`:
 
 ```toml
 [printer]
@@ -274,6 +280,12 @@ base = "p1s"
 bed_mm = [256, 256, 256]
 bed_margin_mm = 5.0
 enclosed = true
+max_overhang_deg = 48.0          # what this printer's cooling handles; caps the material's limit
+
+[printer.variants."cht-0.6"]     # select with --variant cht-0.6 (built-in 0.2/0.4/0.6/0.8 stay available)
+nozzle_mm = 0.6
+line_width_mm = 0.68
+layer_height_range_mm = [0.12, 0.42]
 
 [material]
 base = "pla_silk"
@@ -285,6 +297,8 @@ nozzle_mm = 0.4
 layer_height_mm = 0.16
 wall_loops = 4
 ```
+
+Values not set are derived from the nozzle: line width 1.05 x nozzle, minimum wall 3 x nozzle (never under two line widths), minimum feature 1 x nozzle, layer range 15%..80% of the nozzle. Explicit flags win over the brief, the brief wins over the file's `[process]` section, and that wins over the variant and printer. The nozzle comes from the highest of these that sets a nozzle or a variant. So `--variant 0.6` beats a brief's or profile's `nozzle_mm`, but `--nozzle` beats every variant. A nozzle given with `--nozzle` that differs from the variant's re-derives the variant's line width, layer range and wall limits. `--profile` also reads PrusaSlicer `.ini`, OrcaSlicer/Bambu Studio preset `.json` files (or a folder of them) and project `.3mf` files. See [docs/profiles.md](docs/profiles.md) for the threshold audit, the full precedence and which slicer exports work.
 
 #### Multi-Object `.3mf` & Advisory Mode
 

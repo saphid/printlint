@@ -10,7 +10,7 @@ from typing import Any
 from ._version import __version__
 from .check import check, inspect_target
 from .geometry import face_cap
-from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
+from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec, resolve_profile
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
@@ -45,6 +45,36 @@ def _cmd_rules(as_json: bool) -> int:
     return 0
 
 
+def _cmd_resolved_profile(a: argparse.Namespace) -> int:
+    """``printlint profiles --profile F`` (or any profile flag): print the fully resolved profile."""
+    bed = parse_bed_spec(a.bed) if a.bed else None
+    prof = resolve_profile(
+        printer=a.printer if a.printer is not None else (None if a.profile else "p1s"),
+        material=a.material if a.material is not None else (None if a.profile else "pla"),
+        nozzle_mm=a.nozzle,
+        layer_height_mm=a.layer_height,
+        bed_mm=bed,
+        profile_file=a.profile,
+        **_threshold_kwargs(a),
+    )
+    d = prof.to_dict()
+    if a.json:
+        print(json.dumps(d, indent=2))
+        return 0
+    lo, hi = d["layer_height_range_mm"]
+    src = d["threshold_sources"]
+    variant = f", variant {d['variant']}" if d["variant"] else ""
+    print(f"printer   {d['printer']}{variant}  bed {'x'.join(f'{v:g}' for v in d['bed_mm'])} mm  (enclosed={d['enclosed']})")
+    print(f"material  {d['material']}  {d['density_g_cm3']:g} g/cm^3")
+    print(f"nozzle    {d['nozzle_mm']:g} mm  line width {d['line_width_mm']:g} mm ({src['line_width_mm']})")
+    print(f"layers    {d['layer_height_mm']:g} mm  (range {lo:g}..{hi:g} mm, {src['layer_height_range_mm']})")
+    print(f"min wall  {d['min_wall_mm']:g} mm ({src['min_wall_mm']})  min feature {d['min_feature_mm']:g} mm ({src['min_feature_mm']})")
+    print(f"overhang  <= {d['max_overhang_deg']:g} deg from vertical ({src['max_overhang_deg']})  bridge <= {d['max_bridge_mm']:g} mm")
+    for note in d.get("notes", []):
+        print(f"note: {note}")
+    return 0
+
+
 def _cmd_profiles(as_json: bool) -> int:
     if as_json:
         print(
@@ -58,6 +88,7 @@ def _cmd_profiles(as_json: bool) -> int:
                             "nozzle_mm": v.nozzle_mm,
                             "exclusion_zones_mm": [list(z) for z in v.exclusion_zones_mm],
                             "aux_fan_zones_mm": [list(z) for z in v.aux_fan_zones_mm],
+                            "variants": [x.name for x in v.variants],
                         }
                         for k, v in PRINTER_PROFILES.items()
                     },
@@ -85,7 +116,11 @@ def _cmd_profiles(as_json: bool) -> int:
             enc = "enclosed"
         else:
             enc = "open"
-        print(f"  {k:<12} {v.bed_mm[0]:g}x{v.bed_mm[1]:g}x{v.bed_mm[2]:g} mm  ({enc}, default {v.nozzle_mm:g} mm nozzle)")
+        nozzles = "/".join(x.name for x in v.variants)
+        print(
+            f"  {k:<12} {v.bed_mm[0]:g}x{v.bed_mm[1]:g}x{v.bed_mm[2]:g} mm  ({enc}, default {v.nozzle_mm:g} mm nozzle"
+            f"{f'; --variant {nozzles}' if nozzles else ''})"
+        )
     print("\nMaterials:")
     for mk, mv in MATERIAL_PROFILES.items():
         print(
@@ -93,6 +128,25 @@ def _cmd_profiles(as_json: bool) -> int:
             f"bridge<={mv.max_bridge_mm:g} mm  clearance>={mv.min_clearance_mm:.2f} mm  soften={mv.softening_c:g} C"
         )
     return 0
+
+
+def _add_threshold_args(sp: argparse.ArgumentParser) -> None:
+    """Nozzle/toolhead variant and explicit threshold overrides (each wins over brief, profile file and derived values)."""
+    sp.add_argument("--variant", default=None, help="named nozzle/toolhead variant of the printer (e.g. 0.6; see `printlint profiles`)")
+    sp.add_argument("--line-width", type=float, default=None, help="extrusion line width in mm (default: 1.05 x nozzle)")
+    sp.add_argument("--min-wall", type=float, default=None, help="minimum wall thickness in mm (default: 3 x nozzle, 1.2 mm at 0.4 mm)")
+    sp.add_argument("--min-feature", type=float, default=None, help="smallest printable feature in mm (default: the nozzle diameter)")
+    sp.add_argument("--max-overhang", type=float, default=None, help="steepest unsupported overhang, degrees from vertical (default: material/printer)")
+
+
+def _threshold_kwargs(a: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "variant": getattr(a, "variant", None),
+        "line_width_mm": getattr(a, "line_width", None),
+        "min_wall_mm": getattr(a, "min_wall", None),
+        "min_feature_mm": getattr(a, "min_feature", None),
+        "max_overhang_deg": getattr(a, "max_overhang", None),
+    }
 
 
 def _add_plate_and_faces(sp: argparse.ArgumentParser) -> None:
@@ -118,7 +172,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--nozzle", type=float, default=None, help="nozzle diameter in mm (default: 0.4)")
     c.add_argument("--layer-height", type=float, default=None, help="layer height in mm (default: 0.2)")
     c.add_argument("--bed", default=None, help="custom bed size WxDxH in mm (e.g. 220x220x250)")
-    c.add_argument("--profile", default=None, help="custom TOML printer/material profile file")
+    c.add_argument(
+        "--profile",
+        default=None,
+        help="custom profile: printlint .toml, or a PrusaSlicer .ini / OrcaSlicer-Bambu .json / project .3mf export (or a folder of presets)",
+    )
+    _add_threshold_args(c)
     c.add_argument("--slicer", default="off", choices=["off", "auto", "prusa", "orca", "bambu"], help="optional Tier-2 slicer backend")
     c.add_argument("--supports", action="store_true", help="model is intentionally printed with supports (downgrade overhang/island errors to warnings)")
     c.add_argument(
@@ -145,6 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     i.add_argument("--layer-height", type=float, default=None)
     i.add_argument("--bed", default=None)
     i.add_argument("--profile", default=None)
+    _add_threshold_args(i)
     _add_plate_and_faces(i)
     i.add_argument("--json", action="store_true")
 
@@ -159,6 +219,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--printer", default=None, help="printer profile for --from-check")
     r.add_argument("--material", default=None, help="material profile for --from-check")
     r.add_argument("--profile", default=None, help="custom TOML profile for --from-check")
+    r.add_argument("--nozzle", type=float, default=None, help="nozzle diameter in mm for --from-check")
+    r.add_argument("--variant", default=None, help="nozzle/toolhead variant for --from-check")
     r.add_argument("--advisory", action="store_true", help="--from-check in advisory mode")
     r.add_argument("--supports", action="store_true", help="--from-check with intentional supports")
     _add_plate_and_faces(r)
@@ -170,14 +232,25 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("--printer", default=None)
     o.add_argument("--material", default=None)
     o.add_argument("--profile", default=None)
+    o.add_argument("--nozzle", type=float, default=None)
+    o.add_argument("--layer-height", type=float, default=None)
+    o.add_argument("--variant", default=None)
+    o.add_argument("--max-overhang", type=float, default=None, help="steepest unsupported overhang, degrees from vertical")
     o.add_argument("--max-faces", type=int, default=None, help="raise the 500000 face safety cap for trusted high-poly files")
     o.add_argument("--json", action="store_true")
 
     ru = sp.add_parser("rules", help="list every enforced rule with its epistemic tier")
     ru.add_argument("--json", action="store_true")
 
-    pr = sp.add_parser("profiles", help="list built-in printer and material profiles")
+    pr = sp.add_parser("profiles", help="list built-in printer and material profiles, or show one resolved profile")
     pr.add_argument("--json", action="store_true")
+    pr.add_argument("--printer", default=None, help="show this printer's resolved profile")
+    pr.add_argument("--material", default=None)
+    pr.add_argument("--nozzle", type=float, default=None)
+    pr.add_argument("--layer-height", type=float, default=None)
+    pr.add_argument("--bed", default=None)
+    pr.add_argument("--profile", default=None, help="show the profile resolved from this .toml/.ini/.json/.3mf file or preset folder")
+    _add_threshold_args(pr)
 
     sp.add_parser("mcp", help="start a zero-dependency MCP stdio server for LLM agents")
     return ap
@@ -211,7 +284,14 @@ def _main(a: argparse.Namespace) -> int:
     if a.cmd == "rules":
         return _cmd_rules(a.json)
     if a.cmd == "profiles":
-        return _cmd_profiles(a.json)
+        shown = (a.printer, a.material, a.nozzle, a.layer_height, a.bed, a.profile, *_threshold_kwargs(a).values())
+        if all(v is None for v in shown):
+            return _cmd_profiles(a.json)
+        try:
+            return _cmd_resolved_profile(a)
+        except (SpecError, ValueError, OSError) as e:
+            print(f"profile error: {e}", file=sys.stderr)
+            return 2
     if a.cmd == "mcp":
         from .mcp_server import serve_stdio
 
@@ -232,6 +312,8 @@ def _main(a: argparse.Namespace) -> int:
                     mode="advisory" if a.advisory else None,
                     supports=a.supports,
                     plate=a.plate,
+                    nozzle_mm=a.nozzle,
+                    variant=a.variant,
                 ).findings
             print(render(a.target, a.out, blind=a.blind, explode=a.explode, plate=a.plate, findings=findings))
         except (SpecError, ValueError, OSError) as e:
@@ -242,7 +324,18 @@ def _main(a: argparse.Namespace) -> int:
         from .orient import orient
 
         try:
-            res = orient(a.target, a.out, index=a.index, printer=a.printer, material=a.material, profile_file=a.profile)
+            res = orient(
+                a.target,
+                a.out,
+                index=a.index,
+                printer=a.printer,
+                material=a.material,
+                profile_file=a.profile,
+                nozzle_mm=a.nozzle,
+                layer_height_mm=a.layer_height,
+                variant=a.variant,
+                max_overhang_deg=a.max_overhang,
+            )
         except (SpecError, ValueError, OSError) as e:
             print(f"orient error: {e}", file=sys.stderr)
             return 2
@@ -278,6 +371,7 @@ def _main(a: argparse.Namespace) -> int:
                 bed_mm=bed_tuple,
                 profile_file=a.profile,
                 plate=a.plate,
+                **_threshold_kwargs(a),
             )
         except (SpecError, ValueError, OSError) as e:
             print(f"inspect error: {e}", file=sys.stderr)
@@ -332,6 +426,7 @@ def _main(a: argparse.Namespace) -> int:
             mode=eff_mode,
             multicolor=a.multicolor,
             plate=a.plate,
+            **_threshold_kwargs(a),
         )
     except (SpecError, ValueError, OSError) as e:
         print(f"config error: {e}", file=sys.stderr)
