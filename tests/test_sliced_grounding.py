@@ -64,6 +64,59 @@ def test_every_layer_after_the_first_needs_support(tmp_path, start_of_island):
     assert failure.location == (100, 40, heights[start_of_island])
 
 
+def _two_perimeters(first_layer: int, *, split: bool = False, small_first: bool = False) -> str:
+    small = "G1 X110 Y40\nG1 X113 E1\nG1 Y43 E1\nG1 X110 E1\nG1 Y40 E1\n"
+    if split:
+        small = (
+            "G1 X110 Y40\nG1 X111.5 E.5\nG1 X113 E.5\nG1 Y41.5 E.5\nG1 Y43 E.5\n"
+            "G1 X111.5 E.5\nG1 X110 E.5\nG1 Y41.5 E.5\nG1 Y40 E.5\n"
+        )
+    layers = []
+    for layer, height in enumerate((0.2, 0.4, 0.6, 0.8), start=1):
+        base = ";TYPE:External perimeter\n" + _square(height)
+        key = ";TYPE:Overhang perimeter\n" + small if layer >= first_layer else ""
+        layers.append(f"G1 Z{height}\n" + (key + base if small_first else base + key))
+    return _job("".join(layers))
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("small_first", [False, True])
+@pytest.mark.parametrize("first_layer", [1, 2, 3])
+def test_small_perimeter_needs_its_own_anchor(tmp_path, first_layer, small_first, split):
+    path = tmp_path / "pair.gcode"
+    path.write_text(_two_perimeters(first_layer, split=split, small_first=small_first))
+    if first_layer == 1:
+        assert check(path, printer="a1").passed_strict
+    else:
+        failure = _failure(path)
+        assert failure.rule == "G003" and failure.location == (110, 40, first_layer / 5)
+
+
+def test_small_island_is_not_diluted_by_exempt_infill_or_partial_gaps(tmp_path):
+    path = tmp_path / "bridge.gcode"
+    overhang = "G1 X60 Y45\nG1 X63 E1\nG1 Y48 E1\nG1 X60 E1\n"
+    bridge = ";TYPE:Bridge infill\nG1 X40 Y50\nG1 X60 E1\n"
+    moves = ";TYPE:External perimeter\n" + _square(0.2) + _square(0.4) + overhang + bridge
+    path.write_text(_job(moves))
+    assert check(path, printer="a1").passed_strict
+    island = ";TYPE:Overhang perimeter\nG1 X110 Y40\nG1 X111 E1\nG1 Y41 E1\nG1 X110 E1\nG1 Y40 E1\n"
+    path.write_text(_job(moves + island))
+    failure = _failure(path)
+    assert failure.rule == "G003" and failure.location == (110.5, 40, 0.4)
+
+
+def test_small_island_cannot_borrow_support_from_another_plate(tmp_path):
+    path = tmp_path / "pair.gcode.3mf"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("Metadata/plate_1.gcode", _two_perimeters(1))
+        archive.writestr("Metadata/plate_2.gcode", _two_perimeters(3))
+    assert check(path, printer="a1", plate=1).passed_strict
+    for plate in (None, 2):
+        failure = _failure(path, plate=plate)
+        assert failure.rule == "G003" and failure.part == "pair.gcode.3mf:plate_2"
+        assert failure.location == (110, 40, 0.6)
+
+
 def test_layer_after_a_vertical_gap_points_to_the_path_not_its_empty_center(tmp_path):
     path = tmp_path / "gap.gcode"
     path.write_text(_job(_square(0.2) + _square(1.2)))
