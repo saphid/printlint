@@ -14,6 +14,7 @@ from .geometry import (
     min_footprint_rect,
     suggest_print_orientations,
 )
+from .plain import words
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
 from .rules import _ORIENT_FACE_CAP, Context, Finding, estimate_mass_g, eval_targets, load_scene_meshes, run_rules, scene_manifold_status
@@ -56,15 +57,18 @@ class Report:
         checks = self.by_check
         return round(10.0 * sum(checks.values()) / len(checks), 2) if checks else 0.0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, strict: bool = False) -> dict[str, Any]:
         serialized_findings: list[dict[str, Any]] = []
         for f in self.findings:
             fd = asdict(f)
-            if fd.get("hint") is None:
-                fd.pop("hint", None)
+            if not f.ok:
+                fd["plain"], fd["fix"] = words(f)
+            for key in ("hint", "plain", "fix"):
+                if fd.get(key) is None:
+                    fd.pop(key, None)
             serialized_findings.append(fd)
         return {
-            "passed": self.passed,
+            "passed": self.passed_strict if strict else self.passed,
             "score": self.score,
             "checks": self.by_check,
             "warnings": sum(1 for w in self.warnings if not w.ok),

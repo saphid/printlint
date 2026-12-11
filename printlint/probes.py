@@ -819,12 +819,24 @@ def run_probes(ctx: Context) -> list[Finding]:
     for pr in ctx.brief.probes:
         fn = PROBES.get(pr.type)
         if fn is None:
-            out.append(Finding(pr.type, False, f"unknown probe type '{pr.type}'", tier=1))
+            out.append(
+                Finding(
+                    pr.type, False, f"unknown probe type '{pr.type}'", tier=1,
+                    plain=f"The brief asks for a check called '{pr.type}', which printlint does not know.",
+                    fix="Fix the probe type in the brief; `printlint rules` lists the probe types.",
+                )
+            )
             continue
         part = ctx.sub.part_for_role(pr.role)
         mesh = ctx.meshes.get(part.file) if part is not None else None
         if part is None or mesh is None:
-            out.append(Finding(pr.type, False, f"no part with role '{pr.role}'", tier=1))
+            out.append(
+                Finding(
+                    pr.type, False, f"no part with role '{pr.role}'", tier=1,
+                    plain=f"The brief's {pr.type} check is for the part with role '{pr.role}', but no part has that role.",
+                    fix=f"Give a part role '{pr.role}' in submission.json, or change the role in the brief.",
+                )
+            )
             continue
         out.extend(fn(ctx, pr, mesh, part.file))
     return out

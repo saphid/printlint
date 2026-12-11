@@ -24,17 +24,18 @@ Shapes produced by printlint v0.6.2. Run `printlint rules --json` for the full r
 }
 ```
 
-- `passed`: every error-level check in `checks` passed. With the CLI, `--strict` changes the exit code but not this field. With MCP `strict: true`, this field is the strict result.
+- `passed`: every error-level check passed and, with CLI `--strict` or MCP `strict: true`, no warning failed. This matches the human verdict and CLI exit status. Strict mode does not change `score`, `checks` or finding severities.
 - `score`: 10 × the fraction of `checks` that passed. Use it for progress, not as a gate.
 - `checks`: one boolean per rule with error-severity findings (warning-only rules, such as `P005`–`P007` under `--advisory`, are left out).
 - `warnings`: count of failing `warning` findings.
 - `findings[]`: every check result, passing ones included. Filter on `ok == false`.
-  - `severity`: `error` (blocks) or `warning` (advisory, gated only by `--strict`).
+  - `severity`: `error` (blocks) or `warning` (advisory, gated only by `--strict`). Use the finding, not the catalog maximum: G008 errors on explicit printer/nozzle mismatches but warns on inferred mismatches, missing plate printer IDs and filament family drift.
   - `tier`: `1` T1:math, `2` T2:slice, `3` T3:empirical.
   - `part`: file, or `file::object` for multi-object 3MF. `null` for whole-submission rules (S001–S003).
   - `value` / `limit`: measured value and threshold. Units depend on the rule (mm, mm², degrees, or a fraction such as P006's thin-surface share), and may differ from how the message prints them (P006 `value` 0.0133 is shown as 1.3%).
   - `location`: `[x, y, z]` in mm (model coordinates) of the worst spot, or `null`.
   - `hint`: present only on some failures. Omitted otherwise.
+  - `plain` / `fix`: present on every failing finding. `plain` says in plain words what is wrong and where; `fix` says what to do. They are the text a person sees in the human report; quote them to a user instead of rewriting `message`. Omitted on passing findings.
 - Rule IDs ending in `000` (for example `M000`) are load/config errors: fix the input, not the model.
 
 ### `hint` keys by rule
@@ -42,7 +43,7 @@ Shapes produced by printlint v0.6.2. Run `printlint rules --json` for the full r
 | Rule | Keys | Use |
 |---|---|---|
 | P001 (object overlap in a 3MF) | `overlap_objects`, `overlap_mm3` | Separate or union the two named objects. |
-| P003 (bed contact / slender footprint) | `z_min_mm`, `translate_z_mm`, `bed_contact_mm2`, `min_contact_mm2`, and when found `rotate_to_face_normal`, `tilt_deg`, `contact_area_mm2`, `suggested_orientation` | Move the part by `translate_z_mm` so it sits on Z=0. For low contact, apply `suggested_orientation.transform` (same pose keys as `suggested_orientations[]`) or re-orient onto `rotate_to_face_normal`. |
+| P003 (bed contact / slender footprint) | `z_min_mm`, `translate_z_mm`, `bed_contact_mm2` (measured at the part's lowest point, so for a raised part it is the contact once seated), `min_contact_mm2`, `seated_contact_ok`, and when found `rotate_to_face_normal`, `tilt_deg`, `contact_area_mm2`, `suggested_orientation` | Move the part by `translate_z_mm` so it sits on Z=0 (`printlint orient <target> --seat -o out.stl` does this and keeps the orientation). For low contact, apply `suggested_orientation.transform` (same pose keys as `suggested_orientations[]`) or re-orient onto `rotate_to_face_normal`. |
 | P005 (overhang) | `worst_kind`, `worst_angle_deg`, `max_overhang_deg`, `unsupported_area_mm2`, `location` | Chamfer/fillet to at most `max_overhang_deg`, shorten the cantilever, or re-orient. |
 | P006 (thin wall) | `min_thickness_mm`, `required_mm`, `deficit_mm`, `location` | Raise thin walls to `required_mm`, starting at `location` (may be `null`). `deficit_mm` is only the gap at the thinnest point; the rule passes when the thin share of the surface (`value`) is at most `0.02`. |
 | P009 (bodies too close) | `bodies`, `gap_mm`, `min_clearance_mm`, `widen_by_mm` | Widen the gap between the two named bodies by `widen_by_mm`, or join them. |
@@ -72,6 +73,7 @@ Mesh targets (`kind: "mesh"`): top-level `profile`, `mode`, `pieces`, `est_total
 - `rotation_matrix`, `quaternion_wxyz`: the same rotation without the translation.
 - `euler_xyz_deg`: static-frame (extrinsic) rotations about X, then Y, then Z, so R = Rz·Ry·Rx (trimesh `"sxyz"`, SciPy `"xyz"`; build123d `Rotation(*euler_xyz_deg, ordering=Extrinsic.XYZ)`). Apply the rotation first, then `translation_mm`.
 - `printlint orient <file> -o out.stl` writes the re-oriented mesh for you (`.stl`, `.obj`, `.ply` or `.3mf`; `.3mf` keeps each object and its name; `--index N` picks a lower-ranked suggestion).
+- `--seat` (MCP `seat: true`) translates the whole file only along Z and preserves XY and rotation. Without it, the top-ranked candidate may be the current pose. Recheck the output; neither command guarantees a pass.
 
 G-code targets (`kind: "gcode"`): `gcode` includes `source`, `layer_count`, `plate_count`, `extents_mm`, `filament_g`, `print_time_s`, `support_fraction`, `min_layer_time_s`, `tool_changes`, `arc_moves`, `linear_moves`, `object_names`, `bed_type`, `flush_g`, `prime_tower_g`, `brim_present`, plus slicer metadata (`printer_model`, `nozzle_diameter_mm`, `bed_temp_c`, `filaments`). Each `filaments[]` entry from a Bambu `.gcode.3mf` includes `used_for_object` and `used_for_support`. `--plate N` (MCP `plate`) limits a multi-plate `.gcode.3mf` to plate N.
 

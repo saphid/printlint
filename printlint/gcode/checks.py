@@ -11,7 +11,8 @@ from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
-from ..profiles import PrintProfile
+from ..plain import mm, num, plural, where
+from ..profiles import PRINTER_PROFILES, PrintProfile
 from ..rules import Finding
 from .metadata import _material_family, _normalize_printer_model
 from .parser import GcodeAnalysis, ToolpathSegment, _segment_intersects_box, parse_gcode
@@ -262,6 +263,14 @@ def _check_layer_connectivity(
     return floating
 
 
+def _zone_span(zone: tuple[float, float, float, float]) -> str:
+    """A bed zone (x0, y0, x1, y1) as the strip a person can find: its narrow side's range."""
+    x0, y0, x1, y1 = zone
+    if x1 - x0 <= y1 - y0:
+        return f"bed X {num(x0)} to {num(x1)} mm"
+    return f"bed Y {num(y0)} to {num(y1)} mm"
+
+
 def _check_single_plate(
     analysis: GcodeAnalysis,
     profile: PrintProfile,
@@ -316,6 +325,29 @@ def _check_single_plate(
         if excl_zone_hit is not None
         else ""
     )
+    lo, hi = analysis.bbox_min, analysis.bbox_max
+    g001_plain: list[str] = []
+    g001_fix = None
+    if not has_ext:
+        g001_plain.append("The G-code has no printing moves in it.")
+        g001_fix = "Slice the model again and export the G-code."
+    else:
+        if analysis.bbox_min[2] < -0.5:
+            g001_plain.append(f"The toolpath goes {mm(-analysis.bbox_min[2])} below the bed, so the nozzle would crash into it.")
+        if any(
+            (lo[0] < -1.0, lo[1] < -1.0, hi[0] > bx + 1.0, hi[1] > by + 1.0, hi[2] > bz + 1.0)
+        ):
+            g001_plain.append(
+                f"The print goes outside the {profile.printer.name} build area"
+                f" (it spans X {num(lo[0])} to {num(hi[0])}, Y {num(lo[1])} to {num(hi[1])}, up to Z {num(hi[2])};"
+                f" the printer fits {num(bx)} x {num(by)} x {num(bz)} mm)."
+            )
+        if excl_count:
+            g001_plain.append(
+                f"{plural(excl_count, 'printing move')} {'runs' if excl_count == 1 else 'run'} into an area of the"
+                f" {profile.printer.name} bed that must stay clear, {where(excl_loc, lo, hi, thing='the print', layer=True)}."
+            )
+        g001_fix = "Move or scale the part in your slicer so it stays inside the printable area, then slice again."
     findings.append(
         Finding(
             "G001",
@@ -325,6 +357,8 @@ def _check_single_plate(
             src,
             tier=1,
             location=excl_loc,
+            plain=None if in_bounds else " ".join(g001_plain) or None,
+            fix=None if in_bounds else g001_fix,
         )
     )
 
@@ -338,6 +372,15 @@ def _check_single_plate(
             f"end_gcode={'ok' if analysis.has_end_gcode else 'missing'}",
             src,
             tier=2,
+            plain=None if seq_ok else (
+                "The G-code is missing the printer's "
+                + " and ".join(w for w, have in (("start", analysis.has_start_gcode), ("end", analysis.has_end_gcode)) if not have)
+                + " steps (heating, homing, and parking the nozzle when done)."
+            ),
+            fix=None if seq_ok else (
+                "Slice again with your printer selected in the slicer, which adds these steps. If you edited"
+                " the printer's start or end G-code, put it back."
+            ),
         )
     )
 
@@ -355,6 +398,13 @@ def _check_single_plate(
                 0.0,
                 tier=2,
                 location=floats[0],
+                plain=(
+                    f"Part of a layer prints onto nothing (thin air), {where(floats[0], lo, hi, thing='the print', layer=True)}."
+                    if len(floats) == 1
+                    else f"Parts of {len(floats)} layers print onto nothing (thin air); the first is"
+                    f" {where(floats[0], lo, hi, thing='the print', layer=True)}."
+                ),
+                fix="Look at that height in your slicer's preview to see what floats, then turn on supports or fix the model, and slice again.",
             )
         )
     else:
@@ -391,6 +441,12 @@ def _check_single_plate(
                     profile.material.softening_c,
                     severity="warning",
                     tier=3,
+                    plain=(
+                        f"The bed is set to {num(analysis.bed_temp_c)} °C in a closed {profile.printer.name}; that is hot"
+                        f" enough to soften {profile.material.name} ({num(profile.material.softening_c)} °C), so the"
+                        " filament may jam or the part may sag."
+                    ) if heat_creep else None,
+                    fix="Print with the door open or the top glass off." if heat_creep else None,
                 )
             )
 
@@ -408,6 +464,11 @@ def _check_single_plate(
                 6.0,
                 severity="warning",
                 tier=3,
+                plain=None if min_ok else (
+                    f"Some layers print in only {num(analysis.min_layer_time_s)} seconds, too fast to cool;"
+                    " small tops and tips may curl or blob."
+                ),
+                fix=None if min_ok else "Raise the minimum layer time in your slicer (6 s or more), or print two copies at once.",
             )
         )
 
@@ -444,6 +505,11 @@ def _check_single_plate(
                     0.0,
                     severity="warning",
                     tier=2,
+                    plain=f"The G-code changes filament {plural(analysis.tool_changes, 'time')}, but it looks like a one-colour print.",
+                    fix=(
+                        "If the colour change is on purpose, nothing is wrong (add --multicolor so printlint stops"
+                        " flagging it). If not, slice again with one filament."
+                    ),
                 )
             )
 
@@ -462,6 +528,14 @@ def _check_single_plate(
                 severity="warning",
                 tier=2,
                 location=analysis.first_non_planar_loc,
+                plain=(
+                    f"{plural(analysis.non_planar_moves, 'printing move')} {'goes' if analysis.non_planar_moves == 1 else 'go'}"
+                    f" up and sideways at the same time (up to {mm(analysis.max_non_planar_dz_mm)}); the nozzle or fan"
+                    " duct could hit the part"
+                    + (f", first {where(analysis.first_non_planar_loc, lo, hi, thing='the print', layer=True)}" if analysis.first_non_planar_loc else "")
+                    + "."
+                ),
+                fix="If this is on purpose (non-planar printing), check the nozzle and fan duct clear the part. If not, slice again.",
             )
         )
 
@@ -500,19 +574,33 @@ def _check_single_plate(
                     src,
                     severity=sev,
                     tier=2,
+                    plain=f"This file was sliced for a {raw_label} printer, but you are checking it for a {profile.printer.name}.",
+                    fix="Slice again for the printer you will use"
+                    + (
+                        f", or check with --printer {detected_printer} if that is your printer."
+                        if detected_printer in PRINTER_PROFILES
+                        else "."
+                    ),
                 )
             )
             g008_issues += 1
 
         if analysis.slice_info_present and analysis.dropped_printer_model_id:
+            model = analysis.printer_model or detected_printer
+            model_note = f" The file names {model}, but" if model else " Without it,"
             findings.append(
                 Finding(
                     "G008",
                     False,
-                    "slice_info.config has empty/missing printer_model_id (dropped target printer model ID)",
+                    "slice_info.config has empty/missing printer_model_id",
                     src,
                     severity="warning",
                     tier=2,
+                    plain=(
+                        f"The plate is missing its printer ID (printer_model_id).{model_note} printlint cannot"
+                        " verify the target by ID. This alone is not a printer mismatch."
+                    ),
+                    fix="Check the printer in your slicer. If it is wrong, select your printer's profile and slice again.",
                 )
             )
             g008_issues += 1
@@ -530,6 +618,11 @@ def _check_single_plate(
                     round(profile.nozzle_mm, 2),
                     severity=nz_sev,
                     tier=2,
+                    plain=(
+                        f"This file was sliced for a {mm(analysis.nozzle_diameter_mm)} nozzle,"
+                        f" but you are checking for a {mm(profile.nozzle_mm)} nozzle."
+                    ),
+                    fix=f"Slice again for the nozzle you have fitted, or check with --nozzle {analysis.nozzle_diameter_mm:g}.",
                 )
             )
             g008_issues += 1
@@ -550,6 +643,8 @@ def _check_single_plate(
                         src,
                         severity="warning",
                         tier=2,
+                        plain=f"This file was sliced for {raw_types} filament, but you are checking for {profile.material.name}.",
+                        fix="Slice again with the filament you will load, or check with --material to match the file.",
                     )
                 )
                 g008_issues += 1
@@ -593,7 +688,7 @@ def _check_single_plate(
                 Finding(
                     "G009",
                     False,
-                    f"{aux_count} model segment(s) sit in left-side auxiliary cooling fan zone "
+                    f"{aux_count} model segment(s) sit in auxiliary cooling fan zone "
                     f"{[round(v, 1) for v in aux_zone_hit]} on {profile.printer.name} "
                     f"(height {model_height_mm:.1f} mm) — risking warping/uneven cooling; "
                     f"reposition away from the aux fan or reduce aux fan speed",
@@ -603,6 +698,11 @@ def _check_single_plate(
                     severity="warning",
                     tier=3,
                     location=aux_loc,
+                    plain=(
+                        f"Part of the print reaches into the area next to the {profile.printer.name}'s side cooling"
+                        f" fan ({_zone_span(aux_zone_hit)}), so one side may cool faster and warp."
+                    ),
+                    fix="Move the part away from that edge of the bed in your slicer, or turn the side fan down.",
                 )
             )
 
@@ -661,6 +761,10 @@ def check_gcode(
                 round(analysis.filament_g, 1),
                 max_mass_g,
                 tier=2,
+                plain=None if analysis.filament_g <= max_mass_g else (
+                    f"The print uses {num(analysis.filament_g)} g of filament; the brief allows {num(max_mass_g)} g."
+                ),
+                fix=None if analysis.filament_g <= max_mass_g else "Remove material, use thinner walls, or use less infill.",
             )
         )
 

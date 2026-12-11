@@ -38,6 +38,7 @@ from .geometry import (
     trimesh_to_manifold,
     union_meshes,
 )
+from .plain import area, mm, mm2, num, orient_cmd, plural, where
 from .profiles import PrintProfile
 from .spec import Brief, Submission
 
@@ -62,6 +63,9 @@ class Finding:
     tier: int = 1
     location: tuple[float, float, float] | None = None
     hint: dict[str, Any] | None = field(default=None, hash=False, compare=False)
+    # Plain-language text for people: what is wrong and where (``plain``), and what to do about it (``fix``).
+    plain: str | None = field(default=None, hash=False, compare=False)
+    fix: str | None = field(default=None, hash=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -261,11 +265,18 @@ def files_exist(ctx: Context) -> Iterator[Finding]:
     """Every declared part exists and loads within mesh safety limits (<= 50 MiB, <= 500k faces)."""
     for p in ctx.sub.parts:
         if p.file in ctx.load_errors:
-            yield Finding("M001", False, f"failed to load: {ctx.load_errors[p.file]}", p.file, tier=1)
+            yield Finding(
+                "M001", False, f"failed to load: {ctx.load_errors[p.file]}", p.file, tier=1,
+                plain=f"printlint could not open this file: {ctx.load_errors[p.file]}.",
+                fix="Re-export the file from your CAD program or slicer.",
+            )
         elif p.file in ctx.meshes:
             yield Finding("M001", True, "present", p.file, tier=1)
         else:
-            yield Finding("M001", False, "listed but missing", p.file, tier=1)
+            yield Finding(
+                "M001", False, "listed but missing", p.file, tier=1,
+                plain="This file is listed in submission.json but is not in the folder.", fix="Add the file, or remove it from submission.json.",
+            )
 
 
 @rule("M003", tier=1, severity="warning", scope="universal")
@@ -283,6 +294,8 @@ def no_undeclared_meshes(ctx: Context) -> Iterator[Finding]:
             tier=1,
             value=float(len(ctx.sub.undeclared_files)),
             limit=0.0,
+            plain=f"{plural(len(ctx.sub.undeclared_files), 'model file')} in the folder {'is' if len(ctx.sub.undeclared_files) == 1 else 'are'} not listed in submission.json ({listed}).",
+            fix="List them in submission.json, or move them out of the folder.",
         )
 
 
@@ -315,7 +328,15 @@ def _check_one_watertight(label: str, m: trimesh.Trimesh) -> tuple[list[Finding]
         if n_deg > 0:
             reasons.append(deg_note)
         msg = "; ".join(reasons)
-    findings = [Finding("P001", ok, msg, label, tier=1)]
+    plain = fix = None
+    if not ok:
+        if not pos and wt and wind:
+            plain = "The model's surface is inside out (faces point inward), so slicers may treat it as empty."
+            fix = "Flip the normals or re-export it as a solid from your CAD program; most slicers' 'repair' also fixes this."
+        else:
+            plain = "The model's surface has holes or broken faces, so it is not one closed solid. The slicer may guess wrong and leave gaps."
+            fix = "Use your slicer's 'repair model' option, or re-export it as a solid body from your CAD program."
+    findings = [Finding("P001", ok, msg, label, tier=1, plain=plain, fix=fix)]
     if ok and n_deg > 0:
         findings.append(
             Finding(
@@ -327,6 +348,8 @@ def _check_one_watertight(label: str, m: trimesh.Trimesh) -> tuple[list[Finding]
                 0.0,
                 severity="warning",
                 tier=1,
+                plain=f"The model has {plural(n_deg, 'tiny zero-size triangle')}. Usually harmless, but often a sign of a bad cut or chamfer.",
+                fix="If the print looks wrong there, re-export the model or use your slicer's 'repair model' option.",
             )
         )
     return findings, man, man_ok
@@ -355,6 +378,8 @@ def watertight(ctx: Context) -> Iterator[Finding]:
                     0.1,
                     tier=1,
                     hint={"overlap_objects": [name_i, name_j], "overlap_mm3": round(ix_vol, 3)},
+                    plain=f"Two objects in this file, {name_i} and {name_j}, overlap each other ({num(ix_vol)} mm³ shared).",
+                    fix="Move them apart, or merge them into one object in your CAD program.",
                 )
         else:
             obj_findings, _, _ = _check_one_watertight(f, m)
@@ -374,12 +399,17 @@ def fits_bed(ctx: Context) -> Iterator[Finding]:
             z_ok = float(ex[2]) <= uz + 1e-6
             ok = xy_ok and z_ok
             yaw_note = f" (fits at {yaw:.0f} deg yaw)" if (ok and yaw > 0.5) else ""
+            size = " x ".join(num(float(v)) for v in ex)
+            bed = " x ".join(num(v) for v in (ux, uy, uz))
+            too = "too tall" if xy_ok else "too big"
             yield Finding(
                 "P002",
                 ok,
                 f"extents {ex.round(1).tolist()} vs bed {[round(ux, 1), round(uy, 1), round(uz, 1)]}{yaw_note}",
                 label,
                 tier=1,
+                plain=None if ok else f"The part is {too} for the {prof.printer.name} bed: it is {size} mm, the printer fits {bed} mm.",
+                fix=None if ok else "Scale it down, split it into pieces, or check a larger printer with --printer.",
             )
         if _is_multi_object_file(ctx, f) and len(targets) > 1:
             ex = m.extents
@@ -395,7 +425,14 @@ def fits_bed(ctx: Context) -> Iterator[Finding]:
                 f,
                 severity="warning",
                 tier=3,
+                plain=None if ok else "The objects in this file do not all fit on one bed together.",
+                fix=None if ok else "Print them on separate plates, or arrange them closer together.",
             )
+
+
+def _needs_brim(contact: float, fp_area: float, fp_short: float, height: float) -> bool:
+    """P003's brim advisory test: a tiny contact ratio or a tall, narrow footprint."""
+    return contact / max(fp_area, 1e-6) < 0.12 or height / max(fp_short, 1e-6) > 6.0
 
 
 def _tilted_hint(tilted: Any) -> dict[str, Any]:
@@ -417,16 +454,50 @@ def seated(ctx: Context) -> Iterator[Finding]:
             fp_area, fp_short, _ = min_footprint_rect(m)
             height = float(m.extents[2])
             min_req = 50.0 if fp_area >= 100.0 else max(4.0, 0.4 * fp_area)
-            ok = abs(zmin) <= BED_TOL_MM and contact >= min_req
+            on_bed = abs(zmin) <= BED_TOL_MM
+            contact_ok = contact >= min_req
+            ok = on_bed and contact_ok
             msg = f"z_min={zmin:.3f} mm, bed contact {contact:.0f} mm^2"
             p003_hint: dict[str, Any] | None = None
+            plain: str | None = None
+            fix: str | None = None
             if not ok:
+                # `contact` is measured at the part's own lowest point, so for a raised part it is the contact it
+                # would have once seated on the bed: report it so a good base is not mistaken for a poor one.
                 p003_hint = {
                     "z_min_mm": round(zmin, 3),
                     "translate_z_mm": round(-zmin, 3) + 0.0,
                     "bed_contact_mm2": round(contact, 1),
                     "min_contact_mm2": round(min_req, 1),
+                    "seated_contact_ok": contact_ok,
                 }
+                # `orient` moves the whole file as one, so only offer it when this finding is about the whole file.
+                whole = label == f
+                src = ctx.sub.root / f
+                if not on_bed:
+                    side = "above" if zmin > 0 else "below"
+                    plain = (
+                        f"{'The model' if whole else 'This object'} is saved {mm(abs(zmin))} {side} the print bed."
+                        " Not every slicer corrects this."
+                    )
+                    if contact_ok:
+                        plain += f" At Z=0, bed contact would be {mm2(contact)} (minimum {mm2(min_req)})."
+                        if height > 25.0 and _needs_brim(contact, fp_area, fp_short, height):
+                            plain += " The base is narrow for its height; consider a brim."
+                        fix = (
+                            f"Set the base to Z=0 when exporting, or run: {orient_cmd(src, seat=True)}"
+                            if whole else "Move this object's base to Z=0 in your CAD program."
+                        )
+                    else:
+                        plain += f" Even at Z=0, only {mm2(contact)} would touch the bed (minimum {mm2(min_req)})."
+                        fix = (
+                            f"Place a wider face on the bed at Z=0. To try a suggested orientation, run: {orient_cmd(src)}"
+                            if whole
+                            else "Move it to Z=0 and stand it on a bigger flat face in your CAD program."
+                        )
+                else:
+                    plain = f"Only {mm2(contact)} touches the print bed (minimum {mm2(min_req)})."
+                    fix = "Give the part a wider flat base or place a larger face on the bed."
                 tilted = find_tilted_base_face(m, contact)
                 if tilted is not None:
                     msg += (
@@ -434,6 +505,10 @@ def seated(ctx: Context) -> Iterator[Finding]:
                         f"({tilted.area_mm2:.1f} mm²) — rotating onto that face improves bed contact"
                     )
                     p003_hint.update(_tilted_hint(tilted))
+                    plain += (
+                        f" A flat face of {mm2(tilted.area_mm2)} on its underside is tilted {num(tilted.tilt_deg)}°"
+                        " off the bed; turning the part onto it would give more contact."
+                    )
                 if contact < min_req and len(m.faces) <= _ORIENT_FACE_CAP:
                     best = next(
                         (
@@ -450,6 +525,8 @@ def seated(ctx: Context) -> Iterator[Finding]:
                     )
                     if best is not None:
                         msg += f"; re-orienting onto normal {list(best.normal)} gives {best.bed_contact_mm2:.0f} mm^2 contact"
+                        if whole and on_bed:
+                            fix = f"Try a wider face on the bed. For a suggested orientation, run: {orient_cmd(src)}"
                         p003_hint["suggested_orientation"] = {
                             "normal": list(best.normal),
                             "bed_contact_mm2": best.bed_contact_mm2,
@@ -465,16 +542,25 @@ def seated(ctx: Context) -> Iterator[Finding]:
                 round(min_req, 1),
                 tier=1,
                 hint=p003_hint,
+                plain=plain,
+                fix=fix,
             )
             # Tier-3 print-time stability advisory (slender tall part or tiny contact ratio)
             if ok and height > 25.0:
                 contact_ratio = contact / max(fp_area, 1e-6)
                 slenderness = height / max(fp_short, 1e-6)
-                if contact_ratio < 0.12 or slenderness > 6.0:
+                if _needs_brim(contact, fp_area, fp_short, height):
                     warn_msg = (
                         f"slender bed footprint (height/width={slenderness:.1f}, contact={contact_ratio:.0%}) — use a brim"
                     )
                     warn_hint: dict[str, Any] | None = None
+                    if slenderness > 6.0:
+                        warn_plain = (
+                            f"The part is tall and narrow on the bed ({num(slenderness)} times taller than its base is"
+                            " wide), so it may wobble or get knocked loose while printing."
+                        )
+                    else:
+                        warn_plain = f"Only {contact_ratio:.0%} of the footprint touches the bed. This {mm(height)} part may wobble."
                     tilted = find_tilted_base_face(m, contact)
                     if tilted is not None:
                         warn_msg += (
@@ -482,6 +568,10 @@ def seated(ctx: Context) -> Iterator[Finding]:
                             f"({tilted.area_mm2:.1f} mm²) — rotating onto that face improves bed contact"
                         )
                         warn_hint = _tilted_hint(tilted)
+                        warn_plain += (
+                            f" A flat face of {mm2(tilted.area_mm2)} is tilted {num(tilted.tilt_deg)}° off the bed;"
+                            " turning the part onto it would give more contact."
+                        )
                     yield Finding(
                         "P003",
                         False,
@@ -492,7 +582,30 @@ def seated(ctx: Context) -> Iterator[Finding]:
                         severity="warning",
                         tier=3,
                         hint=warn_hint,
+                        plain=warn_plain,
+                        fix="Add a brim in your slicer to widen the first layer.",
                     )
+
+
+_FLOATING_FIX = "Connect it to the main body, or move it down onto the bed."
+_BODIES_FIX = (
+    "Join the pieces into one body in your CAD program (union). If separate pieces are on purpose"
+    " (print-in-place), set `bodies` for this file in submission.json."
+)
+
+
+def _floating_plain(count: int, up_mm: float, loc: tuple[float, float, float], m: trimesh.Trimesh) -> str:
+    what = "A separate piece" if count == 1 else f"{count} separate pieces"
+    verb = "floats" if count == 1 else "float"
+    lowest = "it starts" if count == 1 else "the lowest starts"
+    return (
+        f"{what} of the model {verb} in mid-air: {lowest} {mm(up_mm)} above the bed with nothing holding it up,"
+        f" {where(loc, *m.bounds)}. It will print as loose strands."
+    )
+
+
+def _bodies_plain(n: int, want: int) -> str:
+    return f"The file holds {n} separate solid pieces where {want} {'was' if want == 1 else 'were'} expected."
 
 
 @rule("P004", tier=1, severity="error", scope="universal")
@@ -507,6 +620,7 @@ def one_body(ctx: Context) -> Iterator[Finding]:
             for grp in groups:
                 if grp.z_min > plate_zmin + 0.35:
                     loc = grp.composite.centroid
+                    loc3 = (round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1))
                     yield Finding(
                         "P004",
                         False,
@@ -515,7 +629,12 @@ def one_body(ctx: Context) -> Iterator[Finding]:
                         float(len(grp.objects)),
                         1.0,
                         tier=1,
-                        location=(round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1)),
+                        location=loc3,
+                        plain=(
+                            f"This object floats in mid-air: it starts {mm(grp.z_min - plate_zmin)} above the bed with"
+                            f" nothing under it, {where(loc3, *m.bounds, thing='the model')}."
+                        ),
+                        fix="Move it down onto the bed, or connect it to the rest of the model.",
                     )
                     continue
                 grp_ok = True
@@ -540,6 +659,7 @@ def one_body(ctx: Context) -> Iterator[Finding]:
                         obj_label = f"{f}::{obj_name}"
                         if floating_sub:
                             loc = floating_sub[0].centroid
+                            loc3 = (round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1))
                             yield Finding(
                                 "P004",
                                 False,
@@ -548,10 +668,15 @@ def one_body(ctx: Context) -> Iterator[Finding]:
                                 float(n),
                                 1.0,
                                 tier=1,
-                                location=(round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1)),
+                                location=loc3,
+                                plain=_floating_plain(len(floating_sub), float(floating_sub[0].bounds[0][2]) - plate_zmin, loc3, m),
+                                fix=_FLOATING_FIX,
                             )
                         else:
-                            yield Finding("P004", False, f"{n} bodies", obj_label, float(n), 1.0, tier=1)
+                            yield Finding(
+                                "P004", False, f"{n} bodies", obj_label, float(n), 1.0, tier=1,
+                                plain=_bodies_plain(n, 1), fix=_BODIES_FIX,
+                            )
                 if grp_ok:
                     msg = "1 bodies" if len(grp.objects) == 1 else f"{len(grp.objects)} objects (1 body each)"
                     yield Finding(
@@ -572,6 +697,7 @@ def one_body(ctx: Context) -> Iterator[Finding]:
         ok = (n == want[f]) and (len(floating) == 0)
         if floating:
             loc = floating[0].centroid
+            loc3 = (round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1))
             yield Finding(
                 "P004",
                 False,
@@ -580,10 +706,15 @@ def one_body(ctx: Context) -> Iterator[Finding]:
                 float(n),
                 float(want[f]),
                 tier=1,
-                location=(round(float(loc[0]), 1), round(float(loc[1]), 1), round(float(loc[2]), 1)),
+                location=loc3,
+                plain=_floating_plain(len(floating), float(floating[0].bounds[0][2]) - zmin, loc3, m),
+                fix=_FLOATING_FIX,
             )
         else:
-            yield Finding("P004", ok, f"{n} bodies", f, float(n), float(want[f]), tier=1)
+            yield Finding(
+                "P004", ok, f"{n} bodies", f, float(n), float(want[f]), tier=1,
+                plain=None if ok else _bodies_plain(n, want[f]), fix=None if ok else _BODIES_FIX,
+            )
 
 
 @rule("P005", tier=2, severity="error", scope="profile")
@@ -603,6 +734,26 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
             ok = rep.unsupported_area_mm2 <= lim
             worst = rep.worst
             p005_hint: dict[str, Any] | None = None
+            p005_plain = p005_fix = None
+            if not ok:
+                p005_plain = f"{area(rep.unsupported_area_mm2)} of the underside may sag without support."
+                if worst is not None:
+                    biggest = (
+                        "It is"
+                        if worst.area_mm2 >= 0.9 * rep.unsupported_area_mm2
+                        else f"The biggest area ({area(worst.area_mm2)}) is"
+                    )
+                    if worst.angle_deg >= 80.0:
+                        shape = "a flat ledge sticking straight out" if worst.kind == "cantilever" else "a flat underside"
+                    else:
+                        shape = f"a slope {num(worst.angle_deg)}° from upright (profile limit {num(prof.max_overhang_deg)}°)"
+                    p005_plain += f" {biggest} {shape}, {where(worst.location, *m.bounds)}."
+                if ctx.brief.supports:
+                    p005_fix = "Check that supports reach this area in your slicer's preview."
+                elif label == f:
+                    p005_fix = f"Enable supports in your slicer, or try a new orientation and recheck: {orient_cmd(ctx.sub.root / f)}"
+                else:
+                    p005_fix = "Enable supports in your slicer or turn this object so the surface faces up."
             if not ok and worst is not None:
                 msg = (
                     f"unsupported overhang {rep.unsupported_area_mm2:.0f} mm^2 "
@@ -632,6 +783,8 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
                 tier=2,
                 location=loc,
                 hint=p005_hint,
+                plain=p005_plain,
+                fix=p005_fix,
             )
 
 
@@ -643,7 +796,11 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
     for f in ctx.meshes:
         for label, m in eval_targets(ctx, f):
             if not m.is_watertight:
-                yield Finding("P006", False, "skipped (mesh not watertight)", label, severity=sev, tier=2)
+                yield Finding(
+                    "P006", False, "skipped (mesh not watertight)", label, severity=sev, tier=2,
+                    plain="Wall thickness could not be checked because the model is not a closed solid (see P001).",
+                    fix="Repair the model first, then check again.",
+                )
                 continue
             rep = analyze_wall_thickness(m, lim)
             ok = rep.thin_fraction <= 0.02
@@ -658,6 +815,14 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
                 min_note = f" (min {rep.min_thickness_mm:.2f} mm)" if rep.min_thickness_mm is not None else ""
                 msg = f"{rep.thin_fraction:.1%} of surface thinner than {lim} mm{min_note}"
                 loc = None
+            p006_plain = p006_fix = None
+            if not ok:
+                thinnest = f"; the thinnest is {mm(rep.min_thickness_mm)}" if rep.min_thickness_mm is not None else ""
+                at = f", {where(rep.thinnest_location, *m.bounds)}" if rep.thinnest_location is not None else ""
+                p006_plain = (
+                    f"{rep.thin_fraction:.0%} of the surface is thinner than the profile minimum of {lim:g} mm{thinnest}{at}."
+                )
+                p006_fix = f"Thicken these walls to at least {lim:g} mm in the model, then export and check again."
             if not ok and rep.min_thickness_mm is not None:
                 p006_hint = {
                     "min_thickness_mm": round(rep.min_thickness_mm, 3),
@@ -676,6 +841,8 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
                 tier=2,
                 location=loc,
                 hint=p006_hint,
+                plain=p006_plain,
+                fix=p006_fix,
             )
 
 
@@ -700,9 +867,26 @@ def no_floating_islands(ctx: Context) -> Iterator[Finding]:
                     severity=sev,
                     tier=1,
                     location=first.location,
+                    plain=(
+                        f"{'A section' if len(islands) == 1 else plural(len(islands), 'section')} of the model"
+                        f" {'starts' if len(islands) == 1 else 'start'} in mid-air with nothing below to print onto."
+                        f" {'It' if len(islands) == 1 else 'The lowest'} starts {where(first.location, *m.bounds)}"
+                        f" and covers {mm2(first.area_mm2)}."
+                    ),
+                    fix="Turn on supports in your slicer, or change the design so this part grows up from something below it.",
                 )
             else:
                 yield Finding("P007", True, "0 floating islands", label, 0.0, 0.0, severity=sev, tier=1)
+
+
+def _more_spots(spots: list[dict], m: trimesh.Trimesh) -> str:
+    """' Another one is <where>.' / ' 2 more like it; the next is <where>.' for the 2nd+ hits of a P008 list."""
+    if len(spots) < 2:
+        return ""
+    nxt = where(spots[1]["location"], *m.bounds, brief=True)
+    if len(spots) == 2:
+        return f" Another one is {nxt}."
+    return f" There are {len(spots) - 1} more like it; the next is {nxt}."
 
 
 @rule("P008", tier=3, severity="warning", scope="universal")
@@ -733,6 +917,8 @@ def slender_features(ctx: Context) -> Iterator[Finding]:
                     f"{worst_n['short_side_mm']:.1f}x{worst_n['long_side_mm']:.1f} mm over {worst_n['height_mm']:.1f} mm Z"
                     f"{mass_note}) at {list(loc_n)}{extra_n} — orient load along XY perimeters, widen neck, or add gussets/ribs"
                 )
+                holds = " that holds up the part above it" if worst_n["carries_mass_above"] else ""
+                more_n = _more_spots(necks, m)
                 yield Finding(
                     "P008",
                     False,
@@ -743,6 +929,11 @@ def slender_features(ctx: Context) -> Iterator[Finding]:
                     severity="warning",
                     tier=3,
                     location=loc_n,
+                    plain=(
+                        f"A thin section ({mm(worst_n['short_side_mm'])} thick, {mm(worst_n['long_side_mm'])} wide){holds}"
+                        f" may snap along a layer line, {where(loc_n, *m.bounds)}.{more_n}"
+                    ),
+                    fix="Make it thicker or add a small brace where it joins the part.",
                 )
 
             if cants:
@@ -764,6 +955,11 @@ def slender_features(ctx: Context) -> Iterator[Finding]:
                     severity="warning",
                     tier=3,
                     location=loc_c,
+                    plain=(
+                        f"A thin clip or finger ({num(worst_c['length_mm'])} mm long, {num(worst_c['width_mm'])} mm wide)"
+                        f" sticks out and may snap when bent, {where(loc_c, *m.bounds)}.{_more_spots(cants, m)}"
+                    ),
+                    fix="Make it thicker or add a small brace where it joins the part, or hold the part with a screw instead of a snap fit.",
                 )
 
 
@@ -847,6 +1043,11 @@ def body_clearance(ctx: Context) -> Iterator[Finding]:
                     "min_clearance_mm": lim,
                     "widen_by_mm": round(lim - gap, 3),
                 },
+                plain=(
+                    f"{ni} and {nj} are only {mm(gap)} apart, so they will fuse together when printed"
+                    f" (they need at least {mm(lim)}), {where(mid, *m.bounds)}."
+                ),
+                fix=f"Widen the gap by {mm(lim - gap)}, or join the two pieces on purpose.",
             )
 
 
@@ -857,7 +1058,11 @@ def piece_budget(ctx: Context) -> Iterator[Finding]:
     if lim is None:
         yield Finding("S001", True, f"{n} printed pieces (no limit set)", None, float(n), tier=1)
     else:
-        yield Finding("S001", n <= lim, f"{n} printed pieces", None, float(n), float(lim), tier=1)
+        yield Finding(
+            "S001", n <= lim, f"{n} printed pieces", None, float(n), float(lim), tier=1,
+            plain=None if n <= lim else f"The design has {n} printed pieces; the brief allows {lim}.",
+            fix=None if n <= lim else "Combine pieces so there are fewer to print.",
+        )
 
 
 @rule("S002", tier=2, severity="error", scope="brief")
@@ -878,7 +1083,11 @@ def mass_budget(ctx: Context) -> Iterator[Finding]:
     if lim is None:
         yield Finding("S002", True, f"{mass:.0f} g{src_tag} (no limit set)", None, round(mass, 1), tier=2)
     else:
-        yield Finding("S002", mass <= lim, f"{mass:.0f} g{src_tag} printed", None, round(mass, 1), lim, tier=2)
+        yield Finding(
+            "S002", mass <= lim, f"{mass:.0f} g{src_tag} printed", None, round(mass, 1), lim, tier=2,
+            plain=None if mass <= lim else f"The print would weigh about {num(mass)} g; the brief allows {num(lim)} g.",
+            fix=None if mass <= lim else "Remove material, use thinner walls, or use less infill.",
+        )
 
 
 @rule("S003", tier=1, severity="error", scope="brief")
@@ -894,7 +1103,11 @@ def fastener_budget(ctx: Context) -> Iterator[Finding]:
     if lim is None:
         yield Finding("S003", True, f"{n} fasteners{extra} (no limit set)", None, float(n), tier=1)
     else:
-        yield Finding("S003", n <= lim, f"{n} fasteners{extra}", None, float(n), float(lim), tier=1)
+        yield Finding(
+            "S003", n <= lim, f"{n} fasteners{extra}", None, float(n), float(lim), tier=1,
+            plain=None if n <= lim else f"The design uses {plural(n, 'screw or fastener', 'screws or fasteners')}; the brief allows {lim}.",
+            fix=None if n <= lim else "Use fewer screws, for example with clips or interlocking parts.",
+        )
 
 
 # --- Assembly and stability --------------------------------------------------
@@ -930,6 +1143,8 @@ def no_collisions(ctx: Context) -> Iterator[Finding]:
                 f"assembly_instances counts {dict(inst_counts)} do not match declared parts {dict(declared)}",
                 severity="warning",
                 tier=1,
+                plain="The assembly list in submission.json does not use each printed part the number of times it is declared.",
+                fix="Make assembly_instances list every part as many times as its quantity.",
             )
 
     if len(placed) < 2:
@@ -940,6 +1155,8 @@ def no_collisions(ctx: Context) -> Iterator[Finding]:
                 f"multi-part submission ({ctx.sub.pieces} pieces) has no assembly_instances to verify fit",
                 severity="warning",
                 tier=1,
+                plain=f"There are {ctx.sub.pieces} printed pieces, but nothing says how they fit together, so the fit was not checked.",
+                fix="Add assembly_instances to submission.json to have the fit checked.",
             )
         return
 
@@ -947,7 +1164,11 @@ def no_collisions(ctx: Context) -> Iterator[Finding]:
     for name, m in placed:
         man, ok_m, msg_m = trimesh_to_manifold(m)
         if not ok_m or man is None:
-            yield Finding("A001", False, f"cannot check collisions on non-manifold {name}: {msg_m}", tier=1)
+            yield Finding(
+                "A001", False, f"cannot check collisions on non-manifold {name}: {msg_m}", tier=1,
+                plain=f"Could not check whether the parts collide, because {name} is not a closed solid (see P001).",
+                fix="Repair that part first, then check again.",
+            )
             return
         mans.append((name, man))
 
@@ -975,6 +1196,8 @@ def no_collisions(ctx: Context) -> Iterator[Finding]:
         1.0,
         tier=1,
         hint=a001_hint,
+        plain=None if ok else f"Two parts overlap by {num(worst)} mm³ when assembled ({pair}), so they will not fit together.",
+        fix=None if ok else "Move them apart or add clearance between them.",
     )
 
 
@@ -1034,6 +1257,11 @@ def assembly_engagement(ctx: Context) -> Iterator[Finding]:
             3.0,
             severity="warning",
             tier=3,
+            plain=(
+                f"{plural(len(isolated), 'part')} ({', '.join(isolated[:3])}) {'does' if len(isolated) == 1 else 'do'}"
+                f" not touch the rest of the assembly (closest gap {mm(inter_gap)})."
+            ),
+            fix="Check where these parts are placed in assembly_instances, or how they attach.",
         )
 
 
@@ -1087,11 +1315,17 @@ def stable(ctx: Context) -> Iterator[Finding]:
         zmin = float(m.bounds[0][2])
         base = m.vertices[m.vertices[:, 2] < zmin + 0.25][:, :2]
         if len(base) < 3:
-            yield Finding("C001", False, "no footprint", target_name, tier=1)
+            yield Finding(
+                "C001", False, "no footprint", target_name, tier=1,
+                plain="The part has no flat base to stand on.", fix="Give it a flat base so it can stand on its own.",
+            )
             continue
         hull = MultiPoint([tuple(p) for p in base]).convex_hull
         if hull.geom_type != "Polygon":
-            yield Finding("C001", False, "degenerate footprint", target_name, tier=1)
+            yield Finding(
+                "C001", False, "degenerate footprint", target_name, tier=1,
+                plain="The part stands on a line or a point, not a flat base.", fix="Give it a wider flat base so it can stand on its own.",
+            )
             continue
         com3 = np.asarray(m.center_mass, dtype=np.float64)
         xy = com3[:2]
@@ -1114,6 +1348,12 @@ def stable(ctx: Context) -> Iterator[Finding]:
             round(margin, 2),
             margin_lim,
             tier=1,
+            plain=None if ok else (
+                f"The part may tip over: its weight sits {mm(margin)} inside the edge of its base"
+                f" (needs {mm(margin_lim)})." if margin >= 0 else
+                f"The part will tip over: its weight sits {mm(-margin)} outside its base."
+            ),
+            fix=None if ok else "Widen the base, add weight low down, or move heavy parts closer over the base.",
         )
         if ok and tip_deg < ctx.brief.min_tip_angle_deg:
             yield Finding(
@@ -1125,6 +1365,11 @@ def stable(ctx: Context) -> Iterator[Finding]:
                 ctx.brief.min_tip_angle_deg,
                 severity="warning",
                 tier=3,
+                plain=(
+                    f"The part tips over if tilted more than {num(tip_deg)}° (aim for at least"
+                    f" {num(ctx.brief.min_tip_angle_deg)}°), so a small knock could topple it."
+                ),
+                fix="Widen the base or lower its weight.",
             )
 
 
@@ -1185,7 +1430,10 @@ _GCODE_RULES: tuple[RuleMeta, ...] = (
         tier=2,
         severity="error",
         scope="gcode",
-        doc="Slicer/profile drift check comparing sliced printer model/ID, nozzle diameter, and filament family against active profile.",
+        doc=(
+            "Printer or nozzle mismatch: error for an explicitly selected printer or nozzle, warning for defaults. "
+            "Missing plate printer ID and filament family mismatch are warnings."
+        ),
     ),
     RuleMeta(
         "G009",

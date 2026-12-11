@@ -67,12 +67,16 @@ def main(exe: str, workdir: str) -> int:
     rules = json.loads(run(exe, "rules", "--json", cwd=wd))
     print("rules:", ", ".join(sorted(rules)) if isinstance(rules, dict) else len(rules))
 
-    # check exits 1 when the model has FAIL findings (the owl does, by design); 0/1 are both "ran cleanly".
-    out = run(exe, "check", str(stl), "--printer", "a1", cwd=wd, ok_codes=(0, 1))
-    summary = [ln for ln in out.splitlines() if "score" in ln]
-    if not summary:
-        raise SystemExit(f"no summary line in check output:\n{out}")
-    print("check summary:", summary[-1].strip())
+    out = run(exe, "check", str(stl), "--printer", "a1", cwd=wd, ok_codes=(1,))
+    lines = out.splitlines()
+    if len(lines) < 3 or lines[0] != "FAIL: 1 problem, 2 warnings | Profile: a1 / pla / 0.4 mm nozzle":
+        raise SystemExit(f"unexpected check verdict:\n{out}")
+    if not lines[1].startswith("FAIL P005 ") or not lines[2].startswith("     Fix: ") or "Score" in out:
+        raise SystemExit(f"expected the blocking overhang and its fix first:\n{out}")
+    print("check summary:", lines[0])
+    strict = json.loads(run(exe, "check", str(stl), "--advisory", "--strict", "--json", cwd=wd, ok_codes=(1,)))
+    if strict["passed"] is not False or strict["warnings"] != 3 or strict["score"] != 10.0:
+        raise SystemExit(f"inconsistent strict report: {strict}")
 
     png = wd / "out.png"
     run(exe, "render", str(stl), "--from-check", "--printer", "a1", "-o", str(png), cwd=wd)

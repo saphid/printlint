@@ -179,6 +179,8 @@ def check_mixed_materials(analysis: GcodeAnalysis, src: str) -> list[Finding]:
             severity="warning",
             tier=3,
             hint=hint,
+            plain=f"The part is printed in materials that do not stick to each other well ({pairs}); it may split apart.",
+            fix="Use one kind of material for the part. A second material is fine for supports only.",
         )
     ]
 
@@ -222,6 +224,14 @@ def check_flush_waste(analysis: GcodeAnalysis, src: str) -> list[Finding]:
             severity="warning",
             tier=3,
             hint=hint,
+            plain=None if ok else (
+                f"Colour changes waste {waste_g:.0f} g of filament (flushing and the prime tower),"
+                f" more than the {model_g:.0f} g the part itself uses."
+            ),
+            fix=None if ok else (
+                "Keep each colour to fewer layers (turn the part so colour borders are flat), flush into infill,"
+                " or print the colours as separate parts."
+            ),
         )
     ]
 
@@ -266,7 +276,12 @@ def check_bed_type(analysis: GcodeAnalysis, src: str) -> list[Finding]:
         return [Finding("G012", True, msg, src, severity="warning", tier=3, hint=hint)]
     return [
         Finding(
-            "G012", False, "; ".join(problems + advice), src, float(len(problems)), 0.0, severity="warning", tier=3, hint=hint
+            "G012", False, "; ".join(problems + advice), src, float(len(problems)), 0.0, severity="warning", tier=3, hint=hint,
+            plain=f"The bed plate or bed temperature does not suit this filament: {'; '.join(problems)}.",
+            fix=(
+                "Pick a plate type and bed temperature your slicer rates for this filament, then slice again."
+                + (" Also use glue stick as a release agent." if advice else "")
+            ),
         )
     ]
 
@@ -428,14 +443,19 @@ def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list
         height = float(np.max(mids[inside, 2])) if np.any(inside) else 0.0
         ratio = height / short_side
         reasons: list[str] = []
+        why: list[str] = []  # the same reasons in plain words
         if height > SLENDER_HEIGHT_MM and ratio > SLENDER_RATIO:
             reasons.append(f"slender base (height/width {ratio:.1f})")
+            why.append(f"it is {ratio:.0f} times taller than its base is wide")
         if fams & _WARP_PRONE and long_side > WARP_LONG_SIDE_MM:
-            reasons.append(f"warp-prone {'/'.join(sorted(_FAMILY_LABEL[f] for f in fams & _WARP_PRONE))} over {long_side:.0f} mm")
+            warp = "/".join(sorted(_FAMILY_LABEL[f] for f in fams & _WARP_PRONE))
+            reasons.append(f"warp-prone {warp} over {long_side:.0f} mm")
+            why.append(f"{warp} tends to lift at the corners on a part {long_side:.0f} mm long")
         if ratio > AUX_FAN_SLENDER_RATIO and height > 10.0:
             for zone in profile.aux_fan_zones_mm:
                 if any(m.intersects(shapely.box(*zone).buffer(10.0)) for m in members):
                     reasons.append("tall narrow part next to the aux fan")
+                    why.append("it is tall and narrow and stands next to the side fan")
                     break
         if not reasons:
             continue
@@ -462,6 +482,11 @@ def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list
                 tier=3,
                 location=None if has_brim else loc,
                 hint=None if has_brim else hint,
+                plain=None if has_brim else (
+                    f"The part on the bed at X {loc[0]:.0f}, Y {loc[1]:.0f} has no brim, but it needs one to stay"
+                    f" stuck: {'; '.join(why)}."
+                ),
+                fix=None if has_brim else "Turn on a brim (outer only, 5-8 mm wide) for this part in your slicer.",
             )
         )
         if len(findings) >= 8:
