@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,6 +96,156 @@ class Probe:
     type: str
     role: str | None
     params: dict[str, Any]
+
+
+DEFAULT_CAVITY_TOL_MM = 0.15
+DEFAULT_CLEARANCE_MAX_MM = 2.0
+MAX_SWEEP_STEPS = 50
+
+_PROBE_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "dims": ((), ("min_dims_mm", "max_dims_mm", "min_x_mm", "max_x_mm", "min_y_mm", "max_y_mm", "min_z_mm", "max_z_mm")),
+    "hole_pattern": (("pitch_mm", "dia_min", "dia_max"), ("tol_mm", "recess_dia_min", "recess_depth_min")),
+    "top_rest": (("min_len_mm", "min_width_mm"), ("band_mm", "max_flat_frac")),
+    "curved_face": (
+        (),
+        ("face", "bend_axis", "band_mm", "min_sagitta_mm", "max_sagitta_mm", "radius_mm", "tol_frac", "max_residual_mm"),
+    ),
+    "cavity": (("min_size_mm",), ("tol_mm",)),
+    "clearance": ((), ("min_mm", "max_mm", "other_role")),
+    "sweep_clearance": ((), ("translate_mm", "rotate_deg", "pivot_mm", "steps", "max_overlap_mm3", "min_clearance_mm", "against_roles")),
+}
+
+
+def _probe_number(value: object, where: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not -sys.float_info.max <= value <= sys.float_info.max:
+        raise SpecError(f"{where} must be a finite number")
+
+
+def _role_name(value: object, where: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise SpecError(f"{where} must be a non-empty role name")
+
+
+def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None = None) -> None:
+    """Validate both file-backed probes and probes passed directly to check()."""
+    if not isinstance(probe, Probe):
+        raise SpecError(f"{where} must be a Probe")
+    kind, params = probe.type, probe.params
+    if not isinstance(kind, str) or kind not in _PROBE_FIELDS:
+        raise SpecError(f"{where}.type: unknown probe type {kind!r}; choose from {', '.join(_PROBE_FIELDS)}")
+    where = f"{where} ({kind})"
+    if probe.role is not None:
+        _role_name(probe.role, f"{where}.role")
+    if not isinstance(params, dict):
+        raise SpecError(f"{where}.params must be an object")
+    required, optional = _PROBE_FIELDS[kind]
+    allowed = required + optional
+    for field_name in params:
+        if field_name not in allowed:
+            raise SpecError(f"{where}: unknown field {field_name!r}; expected {', '.join(allowed)}")
+    for field_name in required:
+        if field_name not in params:
+            raise SpecError(f"{where}: missing required field '{field_name}'")
+
+    for key, value in params.items():
+        label = f"{where}.{key}"
+        if key in ("min_dims_mm", "max_dims_mm", "min_size_mm", "pitch_mm", "translate_mm", "rotate_deg", "pivot_mm"):
+            lengths = (1, 2) if key == "pitch_mm" else (3,)
+            if not isinstance(value, (list, tuple)) or len(value) not in lengths:
+                raise SpecError(f"{label} must be a list of {'1 or 2' if key == 'pitch_mm' else '3'} numbers")
+            for index, item in enumerate(value):
+                _probe_number(item, f"{label}[{index}]")
+                if key == "min_dims_mm" and item < 0:
+                    raise SpecError(f"{label}[{index}] must be non-negative")
+                if key in ("max_dims_mm", "min_size_mm", "pitch_mm") and item <= 0:
+                    raise SpecError(f"{label}[{index}] must be positive")
+        elif key == "steps":
+            if isinstance(value, bool) or not isinstance(value, int) or not 2 <= value <= MAX_SWEEP_STEPS:
+                raise SpecError(f"{label} must be an integer from 2 to {MAX_SWEEP_STEPS}")
+        elif key == "face":
+            if not isinstance(value, str) or value.lower() not in ("+x", "-x", "+y", "-y", "+z", "-z"):
+                raise SpecError(f"{label} must be +x, -x, +y, -y, +z or -z")
+        elif key == "bend_axis":
+            if not isinstance(value, str) or value.lower() not in ("x", "y", "z"):
+                raise SpecError(f"{label} must be x, y or z")
+        elif key == "other_role":
+            _role_name(value, label)
+            if probe.role is None or probe.role == value:
+                raise SpecError(f"{label} requires a distinct 'role' for the first part")
+        elif key == "against_roles":
+            if not isinstance(value, (list, tuple)) or not value:
+                raise SpecError(f"{label} must be a non-empty list of role names")
+            for index, role in enumerate(value):
+                _role_name(role, f"{label}[{index}]")
+            if probe.role in value:
+                raise SpecError(f"{label} must not include the moving role")
+        else:
+            _probe_number(value, label)
+            if key in ("max_flat_frac", "tol_frac") and not 0 <= value <= 1:
+                raise SpecError(f"{label} must be between 0 and 1")
+            if key in (
+                "dia_min", "dia_max", "recess_dia_min", "recess_depth_min", "band_mm", "min_len_mm", "min_width_mm",
+                "radius_mm", "max_x_mm", "max_y_mm", "max_z_mm",
+            ) and value <= 0:
+                raise SpecError(f"{label} must be positive")
+            if value < 0:
+                raise SpecError(f"{label} must be non-negative")
+
+    for low, high in (
+        ("min_x_mm", "max_x_mm"), ("min_y_mm", "max_y_mm"), ("min_z_mm", "max_z_mm"),
+        ("dia_min", "dia_max"), ("min_sagitta_mm", "max_sagitta_mm"),
+    ):
+        if low in params and high in params and params[low] > params[high]:
+            raise SpecError(f"{where}.{low} must not exceed {high}")
+    if kind == "dims":
+        if not params:
+            raise SpecError(f"{where}: specify at least one dimension bound, e.g. min_z_mm or max_dims_mm")
+        if "min_dims_mm" in params and "max_dims_mm" in params:
+            bounds = zip(sorted(params["min_dims_mm"]), sorted(params["max_dims_mm"]), strict=True)
+            if any(lower > upper for lower, upper in bounds):
+                raise SpecError(f"{where}.min_dims_mm must not exceed max_dims_mm after sorting")
+    elif kind == "hole_pattern":
+        if ("recess_dia_min" in params) != ("recess_depth_min" in params):
+            raise SpecError(f"{where}: specify recess_dia_min and recess_depth_min together")
+        if "recess_dia_min" in params and params["recess_dia_min"] <= params["dia_max"]:
+            raise SpecError(f"{where}.recess_dia_min must exceed dia_max to distinguish a recess from the through-hole")
+    elif kind == "curved_face":
+        if "bend_axis" in params and params["bend_axis"].lower() == params.get("face", "-z")[1].lower():
+            raise SpecError(f"{where}.bend_axis must differ from the face normal")
+        if "tol_frac" in params and "radius_mm" not in params:
+            raise SpecError(f"{where}.tol_frac requires radius_mm")
+        if not params.keys() & {"min_sagitta_mm", "max_sagitta_mm", "radius_mm", "max_residual_mm"}:
+            raise SpecError(f"{where}: specify min_sagitta_mm, max_sagitta_mm, radius_mm or max_residual_mm")
+    elif kind == "cavity":
+        if params.get("tol_mm", DEFAULT_CAVITY_TOL_MM) >= min(params["min_size_mm"]):
+            raise SpecError(f"{where}.tol_mm must be smaller than every min_size_mm dimension")
+    elif kind == "clearance":
+        minimum = params.get("min_mm", min_clearance_mm)
+        maximum = params.get("max_mm", DEFAULT_CLEARANCE_MAX_MM)
+        if minimum is not None and minimum > maximum:
+            raise SpecError(f"{where}.min_mm ({minimum:g}) must not exceed max_mm ({maximum:g})")
+    elif kind == "sweep_clearance":
+        rotating = any(params.get("rotate_deg", ()))
+        if "pivot_mm" in params and not rotating:
+            raise SpecError(f"{where}.pivot_mm requires non-zero rotate_deg")
+        if not rotating and not any(params.get("translate_mm", ())):
+            raise SpecError(f"{where}: specify a non-zero translate_mm or rotate_deg")
+
+
+def _parse_probes(raw: object, where: str) -> tuple[Probe, ...]:
+    if not isinstance(raw, list):
+        raise SpecError(f"{where}: probes must be a list of objects (use [[probes]] in TOML)")
+    probes = []
+    for index, item in enumerate(raw):
+        label = f"{where}: probes[{index}]"
+        if not isinstance(item, dict):
+            raise SpecError(f"{label} must be an object")
+        kind = _need(item, "type", str, label)
+        role = _need(item, "role", str, label) if "role" in item else None
+        probe = Probe(kind, role, {key: value for key, value in item.items() if key not in ("type", "role")})
+        validate_probe(probe, label)
+        probes.append(probe)
+    return tuple(probes)
 
 
 @dataclass(frozen=True)
@@ -237,14 +388,9 @@ def load_brief(path: str | Path) -> Brief:
     if material not in MATERIAL_PROFILES:
         raise SpecError(f"{w}: unknown material '{material}' (known: {sorted(MATERIAL_PROFILES)})")
     budget = raw.get("budget", {})
-    probes = tuple(
-        Probe(
-            type=_need(pr, "type", str, f"{w} probe"),
-            role=pr.get("role"),
-            params={k: v for k, v in pr.items() if k not in ("type", "role")},
-        )
-        for pr in raw.get("probes", [])
-    )
+    if "probe" in raw:
+        raise SpecError(f"{w}: unknown 'probe' field; use 'probes' ([[probes]] in TOML)")
+    probes = _parse_probes(raw.get("probes", []), w)
     bed_override = _parse_vec3(raw["bed_mm"], f"{w}: bed_mm") if "bed_mm" in raw else None
     use_rot = _parse_vec3(raw["use_rotate_deg"], f"{w}: use_rotate_deg") if "use_rotate_deg" in raw else None
     load_pt = _parse_vec3(raw["load_point_mm"], f"{w}: load_point_mm") if "load_point_mm" in raw else None
@@ -448,6 +594,10 @@ def load_submission(
         if not isinstance(p, dict):
             raise SpecError(f"{mf}: parts[{idx}] must be an object")
         fname = _validate_rel_path(target, _need(p, "file", str, f"{mf} parts[{idx}]"), f"{mf} parts[{idx}]", allow_external)
+        resolved = (target / fname).resolve()
+        if resolved in declared_resolved:
+            raise SpecError(f"{mf}: parts[{idx}].file '{fname}' duplicates a declared path; list it once and use quantity")
+        declared_resolved.add(resolved)
         qty = p.get("quantity", 1)
         if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
             raise SpecError(f"{mf}: {fname} quantity must be an integer >= 1")
@@ -458,7 +608,6 @@ def load_submission(
         parts_list.append(
             Part(file=fname, quantity=qty, role=p.get("role"), bodies=bodies, bodies_explicit=bodies_explicit)
         )
-        declared_resolved.add((target / fname).resolve())
 
     raw_fasteners = raw.get("fasteners", [])
     if not isinstance(raw_fasteners, list):
