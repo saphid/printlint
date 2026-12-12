@@ -100,12 +100,17 @@ class ModelTargets:
             return
         if not self.relative_e:
             raise SliceError(f"Unknown extrusion mode before extrusion at {self._location(number)}")
-        if not self.in_model or params["E"] <= 0:
+        if params["E"] <= 0:
             return
         # A full circle with a center offset deposits despite coincident endpoints.
         arc = opcode in ("G2", "G3") and (params.get("I") or params.get("J"))
         if previous == (self.x, self.y) and not arc:
             return
+        # This preset purges along X in front of the bed. On the bed, even
+        # the first layer and object markers can arrive after deposition.
+        if not self.in_model and opcode == "G0" and previous[1] == self.y < 0:
+            return
+        self.in_model = True
         for heater, target, expected in (("nozzle", self.nozzle, _NOZZLE), ("bed", self.bed, _BED)):
             if target == expected:
                 continue

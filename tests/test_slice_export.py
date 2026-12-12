@@ -249,6 +249,24 @@ def test_active_targets_before_first_feature_label(tmp_path, source, engine, mar
     assert not (tmp_path / "job").exists()
 
 
+@pytest.mark.parametrize("move", [b"G1 X30.2 E.01", b"G2 X30.2 I.05 E.01", b"G3 I.05 E.01"])
+def test_deposition_before_all_model_markers(tmp_path, source, engine, move):
+    first = b";Z:0.2\n;TYPE:Perimeter"
+    early = [b";TYPE:Custom", b"G0 X30 Y30 Z0.2 F6000", b"G1 X30.1 E.01", b"M140 S45", move, b"M140 S60"]
+    engine["output"] = engine["output"].replace(first, b"\n".join([*early, first]), 1)
+    with pytest.raises(SliceError, match="bed target mismatch.*layer 1"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
+
+
+def test_startup_purge_in_front_of_the_bed_is_not_model_deposition(tmp_path, source, engine):
+    first = b";Z:0.2"
+    purge = b";TYPE:Custom\nM104 S170\nG0 X0 Y-4 Z0.2 F4800\nG0 X15 E7 F500\nM109 S215\n"
+    engine["output"] = engine["output"].replace(first, purge + first, 1)
+    manifest = export_stl(source, tmp_path / "job", **SELECTION)
+    assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": 215, "bed_c": 60}
+
+
 def test_heater_changes_during_travel_prime_and_wipe(tmp_path, source, engine):
     travel = b"G0 X30 Y30 Z0.6 F6000"
     moves = [b"M104 S0", b"M140 S45", travel, b"G1 E.5", b"G1 X30 Y30 E.5",
