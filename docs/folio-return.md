@@ -55,12 +55,22 @@ For an older or unsupported file you can still run
 ## What the comparison covers
 
 This route is deliberately narrow. It targets the single-object Studio
-02.09.02.65 layout and setup above. It compares the plate bounding box and
-area with a low STL section. The tray is wider at the rails than at the bed.
+02.09.02.65 layout and setup above. The project settings and embedded G-code
+must agree on the filament vendor and each wall, infill and support assignment.
+With one filament, each assignment can be automatic (`0`) or use slot `1`.
+Keep supports off.
+
+The review compares the plate bounding box and area with a low STL section.
+The tray is wider at the rails than at the bed.
 For each 0.20 mm layer it compares the outer-wall paths with the corresponding
 STL section, accounting for line width, first-layer compensation and nozzle
 offset. It checks the top deposition height separately from the span between
-the first and last layers. The numeric allowances apply only to this layout.
+the first and last layers. Each expected outer wall must stay within 0.05 mm
+of a deposited outer wall and vice versa, including at seams. The total wall
+lengths may differ by up to 2 mm per layer. The reported `max_wall_error_mm`
+is a sampled distance. The coverage check also examines the paths between
+samples. This review supports up to 64 layers, with at most 1,024 outer-wall
+segments and 1,024 STL section coordinates per layer.
 
 The report is a snapshot. Its SHA-256 values identify the supplied files.
 Anyone can change a label. The comparison cannot authenticate the source

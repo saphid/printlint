@@ -15,7 +15,7 @@ from typing import Any
 from xml.etree.ElementTree import ParseError
 
 from PIL import Image, ImageDraw
-from shapely import MultiLineString, hausdorff_distance
+from shapely import MultiLineString, get_num_coordinates, hausdorff_distance, line_merge
 from shapely.affinity import translate
 from shapely.errors import GEOSException
 
@@ -30,6 +30,10 @@ from .handoff import ROLES, _directory, _plain, _publish, handoff
 LIMITS = ("Best-effort comparison only. Labels can be changed and cannot prove origin or revision. "
           "The project stays a vendor handoff. The review records no local build and contacts no printer. "
           "It cannot confirm available filament, printing, assembly or fit.")
+
+_WALL_TOLERANCE_MM = .05
+_MAX_WALL_ELEMENTS = 1024
+_MAX_WALL_LAYERS = 64
 
 
 def _preview(analysis: GcodeAnalysis) -> bytes:
@@ -61,10 +65,16 @@ def _geometry(path: Path, plate: dict[str, Any], analysis: GcodeAnalysis) -> dic
             and abs(floor.area - plate["area_mm2"]) <= .01):
         raise ValueError(f"Bed footprint mismatch. The STL section is {right-left:.2f} × {back-front:.2f} mm, {floor.area:.3f} mm². "
                          f"Studio reports {x1-x0:.2f} × {y1-y0:.2f} mm, {plate['area_mm2']:.3f} mm².")
+    # Bound both sides of the per-layer buffer operations before building them.
+    if analysis.layer_count > _MAX_WALL_LAYERS:
+        raise ValueError("Too many layers for Folio outer wall comparison.")
     walls: dict[float, list[tuple[tuple[float, float], tuple[float, float]]]] = defaultdict(list)
     for segment in analysis.segments:
         if segment.feature == "model" and segment.in_model_block and segment.role == "outer_wall":
-            walls[segment.z].append(((segment.x0, segment.y0), (segment.x1, segment.y1)))
+            lines = walls[segment.z]
+            if len(walls) > analysis.layer_count or len(lines) >= _MAX_WALL_ELEMENTS:
+                raise ValueError(f"Too many outer wall segments at Z {segment.z:g} mm for Folio comparison.")
+            lines.append(((segment.x0, segment.y0), (segment.x1, segment.y1)))
     top = analysis.bbox_max[2]
     if (not walls or sorted(walls) != [n / 5 for n in range(1, analysis.layer_count+1)]
             or abs(top - mesh.extents[2]) > .10001 or top != max(walls)):
@@ -76,12 +86,17 @@ def _geometry(path: Path, plate: dict[str, Any], analysis: GcodeAnalysis) -> dic
     for z, lines in walls.items():
         # Section through the middle, just below a coincident horizontal face.
         section = slice_xy_polygon(mesh, z - .1001)
+        if get_num_coordinates(section) > _MAX_WALL_ELEMENTS:
+            raise ValueError(f"Too many STL section coordinates at Z {z:g} mm for Folio comparison.")
         inset = .5 / 2 + .15 if z == .2 else .42 / 2
         expected = translate(section.buffer(-inset, join_style="mitre"), dx, dy).boundary
         actual = MultiLineString(lines)
         error = float(hausdorff_distance(expected, actual, densify=.25))
-        # Studio leaves a short seam in each loop, up to 1.5 mm total on the tray.
-        if not error <= .05 or abs(expected.length - actual.length) > 2:
+        # The sampled error can miss a gap on a long stroke. Require full
+        # coverage in both directions, including across each short seam.
+        if (not error <= _WALL_TOLERANCE_MM or abs(expected.length - actual.length) > 2
+                or not expected.buffer(_WALL_TOLERANCE_MM).covers(actual)
+                or not line_merge(actual).buffer(_WALL_TOLERANCE_MM).covers(expected)):
             raise ValueError(f"Outer walls disagree with the issued STL at Z {z:g} mm. Check openings, rails and orientation.")
         worst = max(worst, error)
     spans = [analysis.bbox_max[i] - analysis.bbox_min[i] for i in (0, 1)]

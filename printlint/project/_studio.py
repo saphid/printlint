@@ -26,6 +26,7 @@ _MAX_METADATA = 2 * 1024 * 1024
 _PLATE = re.compile(r"Metadata/plate_([1-9][0-9]{0,3})\.gcode")
 _VERSION = "02.09.02.65"
 _SECONDARY = {"printer_model_id", "nozzle_diameters", "object_id", "plate_id", "plate_number", "plate_index", "plater_id", "skipped"}
+_FILAMENT_SELECTORS = ("wall_filament", "sparse_infill_filament", "solid_infill_filament", "support_filament", "support_interface_filament")
 _SETTINGS = {
     "printer_model": "Bambu Lab P1S", "printer_settings_id": "Bambu Lab P1S 0.4 nozzle", "printer_variant": "0.4",
     "print_settings_id": "0.20mm Standard @BBL X1C", "print_sequence": "by layer", "enable_support": "0",
@@ -37,6 +38,7 @@ _SETTINGS = {
     "xy_hole_compensation": "0", "xy_contour_compensation": "0", "curr_bed_type": "Textured PEI Plate",
     "printable_area": ["0x0", "256x0", "256x256", "0x256"], "printable_height": "250",
     "bed_exclude_area": ["0x0", "18x0", "18x28", "0x28"], "filament_settings_id": ["Bambu PETG HF @BBL P1S 0.4 nozzle"],
+    "filament_vendor": ["Bambu Lab"],
     "filament_ids": ["GFG02"], "filament_type": ["PETG"], "filament_map": ["1"], "filament_density": ["1.28"],
     "filament_diameter": ["1.75"], "nozzle_temperature_initial_layer": ["230", "230"], "nozzle_temperature": ["245", "245"],
     "textured_plate_temp_initial_layer": ["70"], "textured_plate_temp": ["70"],
@@ -373,6 +375,12 @@ def evidence(files: dict[str, bytes], analysis: GcodeAnalysis) -> dict[str, Any]
     settings: dict[str, Any] = {**_SETTINGS, "filament_colour": [color]}
     project = _json(files["Metadata/project_settings.config"])
     _expect(project, {**settings, "version": _VERSION}, "project")
+    # These selectors are one-based. Keep the choice so the embedded config
+    # must agree even when automatic and explicit selection use the same slot.
+    for key in _FILAMENT_SELECTORS:
+        slot = project.get(key)
+        _require(slot in ("0", "1"), f"Missing or unsupported project {key}. Expected automatic (0) or the only filament (1).")
+        settings[key] = slot
     compatible = project.get("print_compatible_printers")
     _require(isinstance(compatible, list) and all(isinstance(s, str) for s in compatible)
              and settings["printer_settings_id"] in compatible, "Missing or incompatible process printer list.")

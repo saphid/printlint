@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+from dataclasses import replace
 from io import BytesIO, StringIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -60,6 +61,8 @@ def _members(stl, plate):
         "nozzle_diameter": ["0.4"], "extruder_nozzle_diameter": ["0.4"], "extruder_offset": ["0x2"],
         "nozzle_volume_type": ["Standard"], "layer_height": "0.2", "initial_layer_print_height": "0.2",
         "filament_settings_id": ["Bambu PETG HF @BBL P1S 0.4 nozzle"], "filament_ids": ["GFG02"], "filament_map": ["1"],
+        "filament_vendor": ["Bambu Lab"], "wall_filament": "0", "sparse_infill_filament": "0", "solid_infill_filament": "0",
+        "support_filament": "0", "support_interface_filament": "0",
         "filament_type": ["PETG"], "filament_colour": ["#123456"], "filament_density": ["1.28"], "filament_diameter": ["1.75"],
         "nozzle_temperature": ["245", "245"], "nozzle_temperature_initial_layer": ["230", "230"],
         "textured_plate_temp": ["70"], "textured_plate_temp_initial_layer": ["70"], "elefant_foot_compensation": "0.15",
@@ -212,6 +215,62 @@ def lid_plate(issued, tmp_path_factory):
     return _studio.read_archive(path.read_bytes()), parse_gcode(path)
 
 
+@pytest.mark.parametrize("key", [
+    "wall_filament", "sparse_infill_filament", "solid_infill_filament", "support_filament", "support_interface_filament",
+])
+@pytest.mark.parametrize(("project_slot", "embedded_slot"), [
+    ("1", "1"), ("0", "1"), ("1", "0"), ("2", "2"), (None, "0"), ("0", None), (["1"], "1"),
+])
+def test_single_filament_assignments(lid_plate, key, project_slot, embedded_slot):
+    files, readback = lid_plate
+    changed = files.copy()
+    name = "Metadata/project_settings.config"
+    settings = json.loads(files[name])
+    if project_slot is None:
+        del settings[key]
+    else:
+        settings[key] = project_slot
+    changed[name] = json.dumps(settings).encode()
+    line = f"; {key} = {embedded_slot}\n".encode() if embedded_slot is not None else b""
+    _update_code(changed, f"; {key} = 0\n".encode(), line)
+    if project_slot == embedded_slot == "1":
+        assert _studio.evidence(changed, readback)["settings"][key] == "1"
+    else:
+        with pytest.raises(ValueError, match=key):
+            _studio.evidence(changed, readback)
+
+
+@pytest.mark.parametrize(("key", "value"), [("wall_filament", "2"), ("filament_vendor", ["Generic"])])
+def test_conflicting_lid_filament_stops_only_that_role(issued, tmp_path, capsys, key, value):
+    root, pair, tray, lid = issued
+    files = _studio.read_archive(lid.read_bytes())
+    name = "Metadata/project_settings.config"
+    files[name] = json.dumps({**json.loads(files[name]), key: value}).encode()
+    changed = _write(tmp_path / "lid.gcode.3mf", files)
+    args = (root, pair, tray, changed)
+    assert main([*_cli(args, tmp_path / "cli"), "--json"]) == 1
+    cli = json.loads(capsys.readouterr().out)
+    rpc = _mcp(args, tmp_path / "rpc")["structuredContent"]
+    assert cli["status"] == rpc["status"] == "stop"
+    assert cli["estimates"] == rpc["estimates"] == {"print_time_s": None, "filament_g": None}
+    assert cli["jobs"] == rpc["jobs"]
+    good, bad = cli["jobs"]["tray"], cli["jobs"]["lid"]
+    assert not good["reasons"] and good["geometry"]["wall_layers"] == 59 and good["preview"]
+    assert key in bad["reasons"][0] and bad["readback"]["passed"] and bad["preview"]
+    assert main(["inspect", str(changed), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["gcode"]["plate_count"] == 1
+
+
+def test_matching_wrong_vendor_is_incompatible_with_preset(lid_plate):
+    files, readback = lid_plate
+    changed = files.copy()
+    name = "Metadata/project_settings.config"
+    changed[name] = files[name].replace(b'["Bambu Lab"]', b'["Generic"]')
+    _update_code(changed, b"; filament_vendor = Bambu Lab", b'; filament_vendor = "Generic"')
+    with pytest.raises(ValueError, match="filament_vendor"):
+        _studio.evidence(changed, readback)
+
+
 @pytest.mark.parametrize(("member", "original", "replacement", "reason"), [
     ("model_settings.config", b'key="plater_id"', b'key="absent"', "plater_id"),
     ("model_settings.config", b'plate_3.json', b'plate_4.json', "pattern_bbox_file"),
@@ -249,6 +308,8 @@ def lid_plate(issued, tmp_path_factory):
     ("project_settings.config", b'{', b'{"plate_id":7,', "secondary"),
     ("project_settings.config", b'"printer_model": "Bambu Lab P1S"', b'"printer_model": "Bambu Lab P2S"', "printer_model"),
     ("project_settings.config", b'"PETG"', b'"ABS"', "filament_type"),
+    ("project_settings.config", b'"filament_vendor"', b'"other"', "filament_vendor"),
+    ("project_settings.config", b'["Bambu Lab"]', b'["Bambu Lab", "Generic"]', "filament_vendor"),
     ("project_settings.config", b'"layer_height": "0.2"', b'"layer_height": "0.16"', "layer_height"),
     ("project_settings.config", b'"print_settings_id"', b'"missing_process"', "print_settings_id"),
     ("project_settings.config", b'0.20mm Standard', b'0.28mm Extra Draft', "print_settings_id"),
@@ -293,6 +354,8 @@ def lid_plate(issued, tmp_path_factory):
     ("plate_3.gcode", b'X1 0.4 nozzle";"Bambu Lab P1S', b'X1 0.4 nozzle";"Bambu Lab P2S', "compatible"),
     ("plate_3.gcode", b'M104 M S245', b'M104 M S200', "heater"),
     ("plate_3.gcode", b'; filament_type = PETG', b'; filament_type = PLA', "filament_type"),
+    ("plate_3.gcode", b'; filament_vendor = Bambu Lab', b'; filament_vendor = Generic', "filament_vendor"),
+    ("plate_3.gcode", b'; filament_vendor = Bambu Lab\n', b'', "filament_vendor"),
     ("plate_3.gcode", b'; printer_model =', b'; printer_model = P2S\n; printer_model =', "Duplicate"),
     ("plate_3.gcode", b'; nozzle_diameter = 0.4', b'; nozzle_diameter = 0.6', "nozzle_diameter"),
     ("plate_3.gcode", b'; total estimated time: 2000s', b'; total estimated time: 4000s', "estimates"),
@@ -478,3 +541,36 @@ def test_compare_bed_openings_and_upper_rails(issued, tmp_path):
     analysis.segments = [s for s in analysis.segments if not (s.z == 10 and s.y0 < 90 and s.y1 < 90)]
     with pytest.raises(ValueError, match="walls"):
         _geometry(stl, plate, analysis)
+
+
+@pytest.mark.parametrize(("position", "pieces"), [(.04, 1), (.5, 1), (.96, 1), (.04, 9)])
+@pytest.mark.parametrize("gap", [.06, .9, 1.5])
+def test_wall_coverage_is_local_even_at_equal_total_length(issued, lid_plate, position, pieces, gap):
+    files, analysis = lid_plate
+    stl = next(issued[1].glob("*-lid.stl"))
+    plate = _studio.evidence(files, analysis)
+    segments = analysis.segments.copy()
+    wall = next(s for s in segments if s.z == .2 and s.role == "outer_wall" and s.x1 - s.x0 > 90)
+    start = wall.x0 + position * (wall.x1 - wall.x0) - gap / 2
+    # Move a short stroke elsewhere on the same wall. The layer's total length stays fixed.
+    segments.remove(wall)
+    step = (start - wall.x0) / pieces
+    segments.extend(replace(wall, x0=wall.x0+i*step, x1=wall.x0+(i+1)*step) for i in range(pieces))
+    segments.extend([replace(wall, x0=start+gap), replace(wall, x1=wall.x0+gap)])
+    changed = replace(analysis, segments=segments)
+    if gap == .06:  # A normal seam leaves each point within 0.05 mm of a deposit.
+        assert _geometry(stl, plate, changed)["wall_layers"] == 42
+    else:
+        with pytest.raises(ValueError, match="walls.*Z 0.2"):
+            _geometry(stl, plate, changed)
+
+
+def test_wall_comparison_limits(issued, lid_plate):
+    files, analysis = lid_plate
+    stl = next(issued[1].glob("*-lid.stl"))
+    plate = _studio.evidence(files, analysis)
+    wall = next(s for s in analysis.segments if s.role == "outer_wall")
+    with pytest.raises(ValueError, match="Too many outer wall segments"):
+        _geometry(stl, plate, replace(analysis, segments=[wall] * 1025))
+    with pytest.raises(ValueError, match="Too many layers"):
+        _geometry(stl, plate, replace(analysis, layer_count=65))
