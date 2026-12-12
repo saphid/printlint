@@ -120,6 +120,49 @@ def test_single_plate_deposition_with_only_zero_weight(tmp_path):
     assert not report.by_check["G008"] and report.metrics["gcode"]["filament_g"] is None
 
 
+@pytest.mark.parametrize("slots", [(1, 3), (3, 1), (5, 3, 1, 3)])
+def test_all_possible_slots_invalid_without_identifying_the_depositing_slot(tmp_path, slots):
+    target = tmp_path / "candidate.gcode.3mf"
+    rows = "".join(f'<filament id="{slot}" used_g="0"/>' for slot in slots)
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("Metadata/project_settings.config", json.dumps({"filament_density": [0, 1.26, -1, None, 0]}))
+        archive.writestr("Metadata/slice_info.config", f"""<config>
+            <plate><metadata key="index" value="1"/>{rows}</plate>
+            <plate><metadata key="index" value="2"/><filament id="2" used_g="2"/></plate>
+            </config>""")
+        for plate in (1, 2):
+            archive.writestr(f"Metadata/plate_{plate}.gcode", PATH)
+    report = check(target, printer="generic")
+    (error,) = [item for item in report.errors if item.rule == "G008"]
+    assert error.part == "candidate.gcode.3mf:plate_1"
+    assert "filament_density" in error.message and "unknown" in error.message
+    assert "used filament slots" not in error.message
+    metrics = report.metrics["gcode"]
+    bad, good = metrics["plates"]
+    for key in ("filament_g", "flush_g", "prime_tower_g"):
+        assert metrics[key] is bad[key] is None
+        assert good[key] is not None
+    assert check(target, printer="generic", plate=2).metrics["gcode"]["filament_g"] == 2
+
+
+@pytest.mark.parametrize(("density", "code"), [
+    ("0,0,1.26", PATH),
+    ("0,0", PATH),
+    ("0,1.26,0", "T1\n" + PATH),
+    ("0,1.26,0", "; filament used [g] = 0,1,0\n" + PATH),
+    ("0,1.26,0", "G0 X100 Y100 Z0.2\n"),
+])
+def test_ambiguous_rows_alone_do_not_prove_invalid_density(tmp_path, density, code):
+    target = tmp_path / "idle.gcode.3mf"
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("Metadata/plate_1.gcode", f"; filament_density = {density}\n{code}")
+        archive.writestr("Metadata/slice_info.config", '<config><plate><filament id="3" used_g="0"/>'
+                         '<filament id="1" used_g="0"/></plate></config>')
+    report = check(target, printer="generic")
+    assert not any(item.rule == "G008" for item in report.errors)
+    assert report.metrics["gcode"]["filament_g"] is not None
+
+
 @pytest.mark.parametrize("density", ["", "; filament_density = 0,1.26,0\n", "; filament_density = ,1.26,\n"])
 def test_inactive_slots_and_smaller_bed_are_not_drift(tmp_path, density):
     target = tmp_path / "custom.gcode"
