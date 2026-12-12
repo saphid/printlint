@@ -112,35 +112,88 @@ class Form(ttk.Frame):
 
 class Drawing(tk.Canvas):
     def __init__(self, parent: tk.Misc) -> None:
-        super().__init__(parent, bg=STAGE, width=1, height=1, highlightthickness=0)
+        super().__init__(parent, bg=STAGE, width=1, height=56, highlightthickness=0)
         self.preview: Preview | None = None
         self.message = ""
         self.error = False
         self.mode = tk.StringVar(self, "Lifted")
+        self.caption = ttk.Label(parent, style="Stage.TLabel", justify="center", anchor="center")
+        self.caption.pack(side="bottom", fill="x", padx=12, pady=(0, 14))
         self.photo: tk.PhotoImage | None = None
         self.pending: str | None = None
         self.bind("<Configure>", self._resize)
+        # A wide caption can temporarily leave the canvas unmapped during resize.
+        parent.bind("<Configure>", self._resize, add="+")
 
     def _resize(self, event: tk.Event) -> None:
         if self.pending:
             self.after_cancel(self.pending)
-        self.pending = self.after(50, self.draw)
+        self.pending = self.after_idle(self.draw)
 
     def show(self, preview: Preview | None, message: str = "", error: bool = False) -> None:
+        if self.pending:
+            self.after_cancel(self.pending)
         self.preview, self.message, self.error = preview, message, error
         self.draw()
 
+    def _compact(self, labels: tuple[str, ...], w: int, h: int) -> tuple[str, bool]:
+        # Keep the values on single lines. Long decimals or large headings
+        # can otherwise wrap enough times to push the model out of view.
+        for name in ("TkHeadingFont", "TkDefaultFont"):
+            face = font.nametofont(name)
+            line = face.metrics("linespace")
+            widest = max(map(face.measure, labels))
+            side = widest + 32 + 3 * line <= w
+            reserve = 12 if side else self.winfo_reqheight() + 18
+            if widest <= w - 32 and len(labels) * line + reserve <= h:
+                return name, side
+        return "TkDefaultFont", False
+
+    def _labels(self, preview: Preview, source: Image.Image) -> tuple[int, str, str]:
+        """Choose both full axis labels or a single, complete dimension list."""
+        view_w, view_h = self.master.winfo_width(), self.master.winfo_height()
+        inside = self.mode.get() == "Inside"
+        side = False
+        pad = 0
+        horizontal = vertical = ""
+        caption = "1 body  +  1 lid    ·    Print separately, open side up"
+        face = "TkDefaultFont"
+        if inside:
+            length, width, height = preview.box.inside_mm
+            horizontal, vertical = f"Length  {number(length)} mm", f"Width  {number(width)} mm"
+            caption = f"Inside height  {number(height)} mm  ·  floor to rim"
+            face = "TkHeadingFont"
+            heading = font.nametofont(face)
+            line = heading.metrics("linespace")
+            # Reserve the caption and the two axes. Keep the rotated text within
+            # the model's height so it cannot overlap the horizontal label.
+            available = view_w - 48 - 2 * line
+            image_height = min(view_h - 32 - 3 * line - 20, available * source.height / source.width)
+            if (heading.measure(horizontal) + 4 <= available and heading.measure(vertical) + 4 <= image_height
+                    and heading.measure(caption) <= view_w - 32):
+                pad = 2 * line
+            else:
+                labels = (horizontal, vertical, f"Height  {number(height)} mm")
+                face, side = self._compact(labels, view_w, view_h)
+                caption = "\n".join(labels)
+        self.caption.configure(text=caption, wraplength=max(1, view_w - 32), justify="left" if side else "center",
+                               font=face, foreground=INK if inside else MUTED)
+        self.caption.pack_configure(side="right" if side else "bottom", fill="y" if side else "x",
+                                    padx=(8, 18) if side else 12, pady=4 if side else (0, 14))
+        return pad, horizontal, vertical
+
     def draw(self) -> None:
+        self.pending = None
         self.delete("all")
         self.photo = None
         w, h = self.winfo_width(), self.winfo_height()
         if not self.preview:
+            self.caption.configure(text="")
             self.create_text(w / 2, h / 2, text=self.message, fill=RUST if self.error else MUTED,
                              font="TkHeadingFont", justify="center", width=max(1, w - 72))
             return
-        inside = self.mode.get() == "Inside"
         source = self.preview.views[self.mode.get()]
-        pad = font.nametofont("TkDefaultFont").metrics("linespace") * 2 if inside else 0
+        pad, horizontal, vertical = self._labels(self.preview, source)
         ratio = min((w - 48 - pad) / source.width, (h - 32 - pad) / source.height)
         if ratio <= 0:
             return
@@ -157,19 +210,17 @@ class Drawing(tk.Canvas):
         pixels = f"P6\n{w} {h}\n255\n".encode("ascii") + frame.tobytes()
         self.photo = tk.PhotoImage(master=self, data=pixels, format="PPM")
         self.create_image(0, 0, image=self.photo, anchor="nw")
-        if inside:
+        if pad:
             length, width, _ = self.preview.box.inside_mm
             wall = self.preview.box.wall_mm
             dx, dy = size[0] * wall / (length + 2 * wall), size[1] * wall / (width + 2 * wall)
-            self._dimension(x + dx, y - 9, size[0] - 2 * dx, f"Length  {number(length)} mm")
-            self._dimension(x + size[0] + 9, y + dy, size[1] - 2 * dy, f"Width  {number(width)} mm", vertical=True)
+            self._dimension(x + dx, y - 9, size[0] - 2 * dx, horizontal)
+            self._dimension(x + size[0] + 9, y + dy, size[1] - 2 * dy, vertical, vertical=True)
 
     def _dimension(self, x: float, y: float, span: float, text: str, *, vertical: bool = False) -> None:
         dx, dy = (0.0, span) if vertical else (span, 0.0)
         line = self.create_line(x, y, x + dx, y + dy, width=2, fill=GREEN)
         if span > 24:
             self.itemconfigure(line, arrow="both")
-        if vertical and font.nametofont("TkHeadingFont").measure(text) > 2 * (self.winfo_height() - y - dy / 2):
-            text = text.split("  ")[-1]
         self.create_text(x + dx / 2 + (6 if vertical else 0), y + dy / 2 - (0 if vertical else 6), text=text,
                          anchor="n" if vertical else "s", angle=90 if vertical else 0, fill=INK, font="TkHeadingFont")

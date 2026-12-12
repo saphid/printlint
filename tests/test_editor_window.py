@@ -148,3 +148,74 @@ def test_restore_original_size_then_move_source_during_review(tmp_path, monkeypa
     finally:
         editor.workers.shutdown(cancel_futures=True)
         root.destroy()
+
+
+def test_inside_dimensions_stay_complete_when_space_or_font_changes():
+    import tkinter as tk
+    from tkinter import font, ttk
+
+    from printlint.editor import model
+    from printlint.editor.widgets import Drawing
+
+    preview = model.build(model.parse(("80", "157.75", "25", "2", "8", ".3"), "generic"))
+    root = tk.Tk()
+    try:
+        view = ttk.Frame(root)
+        view.pack(expand=True, fill="both")
+        drawing = Drawing(view)
+        drawing.pack(expand=True, fill="both")
+        drawing.mode.set("Inside")
+        heading = font.nametofont("TkHeadingFont")
+        heading.configure(size=-22)
+        labels = ("Length  80 mm", "Width  157.75 mm")
+        root.geometry("529x164")
+        root.update()
+        drawing.show(preview)
+
+        def check(size, compact):
+            root.geometry(size)
+            root.update()
+            caption = drawing.caption
+            assert caption.winfo_ismapped() and caption.winfo_height() >= caption.winfo_reqheight()
+            assert caption.winfo_width() >= caption.winfo_reqwidth()
+            items = [i for i in drawing.find_all() if drawing.type(i) == "text"]
+            for item in items:
+                x1, y1, x2, y2 = drawing.bbox(item)
+                assert 0 < x1 < x2 < drawing.winfo_width()
+                assert 0 < y1 < y2 < drawing.winfo_height()
+            if compact:
+                assert not items
+                assert caption.cget("text").splitlines() == [*labels, "Height  25 mm"]
+            else:
+                assert tuple(drawing.itemcget(i, "text") for i in items) == labels
+                assert drawing.bbox(items[0])[3] < drawing.bbox(items[1])[1]
+            assert "25 mm" in caption.cget("text")
+            assert drawing.photo
+
+        check("529x164", True)  # Save adds a folder row on a small scaled display.
+        heading.configure(size=-40)
+        check("529x164", True)  # Large headings must leave room for the model.
+        heading.configure(size=-22)
+        check("190x470", True)  # Enough height for Width, too narrow for Length.
+        check("640x480", False)
+        heading.configure(size=-48)
+        check("640x480", True)
+        heading.configure(size=-16)
+        check("640x480", False)
+        root.geometry("529x164")
+        drawing.show(None, "Checking")
+        root.update()
+        assert not drawing.caption.cget("text") and not drawing.photo
+        drawing.show(preview)
+        check("529x164", True)
+        precise = ("99.12345678901234", "121.76543210987654", "26.123456789012344")
+        drawing.show(model.build(model.parse((*precise, "2", "8", ".3"), "generic")))
+        heading.configure(size=-40)
+        root.geometry("529x240")
+        root.update()
+        assert drawing.photo and drawing.caption.winfo_height() >= drawing.caption.winfo_reqheight()
+        assert drawing.caption.cget("text").splitlines() == [
+            f"{name}  {value} mm" for name, value in zip(("Length", "Width", "Height"), precise, strict=True)
+        ]
+    finally:
+        root.destroy()

@@ -161,7 +161,9 @@ class Editor:
         workspace.pack(fill="both", expand=True)
         bar = ttk.Frame(workspace, style="Stage.TFrame", padding=(18, 16, 18, 0))
         bar.pack(fill="x")
-        self.drawing = Drawing(workspace)
+        view = ttk.Frame(workspace, style="Stage.TFrame")
+        view.pack(fill="both", expand=True)
+        self.drawing = Drawing(view)
         for label in ("Lifted", "Closed", "Inside"):
             ttk.Radiobutton(bar, text=label, value=label, variable=self.drawing.mode, style="View.Toolbutton",
                             takefocus=True, command=self._view).pack(side="left")
@@ -178,9 +180,7 @@ class Editor:
         self.overall.bind("<Configure>", lambda event: self.overall.configure(wraplength=event.width))
         self.next_step = _note(bottom)
         ttk.Separator(workspace).pack(side="bottom", fill="x")
-        self.caption = ttk.Label(workspace, style="Stage.TLabel", justify="center", anchor="center")
-        self.caption.pack(side="bottom", fill="x", padx=12, pady=(0, 14))
-        self.caption.bind("<Configure>", lambda event: self.caption.configure(wraplength=event.width))
+        self.caption = self.drawing.caption
         self.drawing.pack(fill="both", expand=True)
         return bar
 
@@ -338,10 +338,6 @@ class Editor:
 
     def _view(self) -> None:
         if self.preview:
-            mode = self.drawing.mode.get()
-            height = number(self.preview.box.inside_mm[2])
-            label = f"Inside height  {height} mm  ·  floor to rim" if mode == "Inside" else "1 body  +  1 lid    ·    Print separately, open side up"
-            self.caption.configure(text=label)
             self.drawing.show(self.preview)
 
     def _watch(self) -> None:
