@@ -13,6 +13,8 @@ from shapely.ops import unary_union
 
 from .mesh import _extract_polygons, fits_rect_any_yaw, min_footprint_rect, slice_xy_polygon
 
+BED_TOL_MM = 0.05
+
 
 @dataclass(frozen=True)
 class OverhangRegion:
@@ -794,18 +796,22 @@ def _bed_contact(mesh: trimesh.Trimesh) -> float:
     return float(mesh.area_faces[down].sum())
 
 
+def minimum_bed_contact(footprint_mm2: float) -> float:
+    return 50.0 if footprint_mm2 >= 100.0 else max(4.0, 0.4 * footprint_mm2)
+
+
 def _adequate_contact(mesh: trimesh.Trimesh, contact: float) -> bool:
     """P003's hard contact requirement, using this pose's footprint, not the original's."""
     if contact >= 50.0:
         return True
     area, _, _ = min_footprint_rect(mesh)
-    return contact >= (50.0 if area >= 100.0 else max(4.0, 0.4 * area))
+    return contact >= minimum_bed_contact(area)
 
 
 def _groups_seated(groups: list[trimesh.Trimesh], rotation: np.ndarray, floor: float) -> bool:
     for group in groups:
         moved = trimesh.Trimesh(vertices=group.vertices @ rotation.T, faces=group.faces, process=False)
-        if abs(moved.bounds[0, 2] - floor) > 0.05 or not _adequate_contact(moved, _bed_contact(moved)):
+        if abs(moved.bounds[0, 2] - floor) > BED_TOL_MM or not _adequate_contact(moved, _bed_contact(moved)):
             return False
     return True
 

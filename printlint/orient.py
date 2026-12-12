@@ -11,7 +11,7 @@ import trimesh
 
 from .geometry import PrintOrientation, load_mesh_objects_strict, write_3mf_objects
 from .geometry.overhangs import _rank_orientations
-from .plain import _shell_arg
+from .plain import _shell_arg, printer_label
 from .profiles import resolve_profile
 from .rules import measure_bodies
 from .spec import CAD_SUFFIXES, MESH_SUFFIXES
@@ -84,8 +84,9 @@ def orient(
             warnings.append("Seating only changes Z. This pose still fails bed fit (P002) or bed contact (P003).")
     elif not suggestions:
         bed = " x ".join(f"{size:g}" for size in prof.usable_bed_mm)
+        model = printer_label(prof.printer.base or prof.printer.name, prof.printer.name)
         raise ValueError(
-            f"{src.name}: no sampled orientation fits the {prof.printer.name} usable bed ({bed} mm, P002) "
+            f"{src.name}: no sampled orientation fits the {model} usable bed ({bed} mm, P002) "
             "and has enough bed contact (P003). Try a wider base, split the model or use a larger printer."
         )
     elif index >= len(suggestions):

@@ -344,6 +344,32 @@ def test_summary_first_and_fix_paths_survive_overflow(folder: str, monkeypatch: 
         assert _query(url)["output"].splitlines()[:3] == [summary, finding, fix.replace(folder, "")]
 
 
+@pytest.mark.parametrize("seat", [False, True])
+@pytest.mark.parametrize("folder,quote", [("Kit O'\"'\"'Clock/", "'"), ("Kit O'Clock\\", '"'), ("Kit $O''Clock\\", "'")])
+def test_orient_report_paths(folder: str, quote: str, seat: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    output = "part_on_bed.stl" if seat else "part_oriented.stl"
+    flags = (" --seat" if seat else "") + " --printer a1mini"
+    fix = f"printlint orient {quote}{folder}part.stl{quote}{flags} -o {quote}{folder}{output}{quote}"
+    report = f"FAIL P003 part.stl: small base\n     Fix: {fix}\n"
+    expected = fix.replace(folder, "")
+    feedback.save_last_check(["check", folder + "part.stl"], report)
+    cache = feedback.cache_dir() / feedback.LAST_CHECK_FILE
+    saved = json.loads(cache.read_text(encoding="utf-8"))
+    assert expected in saved["output"] and "Kit" not in saved["output"]
+    cache.write_text(json.dumps(dict(saved, output=report)), encoding="utf-8")
+    assert main(["feedback", "--no-open"]) == 0
+    assert "part.stl" not in capsys.readouterr().out
+    for options, piped in [(["--last"], ""), ([], report), ([], report + "other\n")]:
+        monkeypatch.setattr(feedback, "_read_stdin", lambda text=piped: text)
+        assert main(["feedback", "--no-open", *options]) == 0
+        preview = capsys.readouterr().out
+        fields = _query(preview.splitlines()[-1])
+        assert "Kit" not in preview and expected in fields["output"]
+        assert bool(fields.get("command")) == (bool(options) or piped == report)
+    draft = _mcp({"output": report})["structuredContent"]
+    assert "Kit" not in json.dumps(draft) and expected in _query(draft["url"])["output"]
+
+
 def test_cache_scrubs_before_writing_and_rejects_legacy_data(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("USERNAME", "testmaker")
     monkeypatch.setenv("COMPUTERNAME", "deskbox")

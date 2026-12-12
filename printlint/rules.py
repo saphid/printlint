@@ -40,11 +40,12 @@ from .geometry import (
     trimesh_to_manifold,
     union_meshes,
 )
-from .plain import area, mm, mm2, num, orient_cmd, plural, where
+from .geometry.overhangs import BED_TOL_MM as BED_TOL_MM
+from .geometry.overhangs import _bed_contact, minimum_bed_contact
+from .plain import area, mm, mm2, num, orient_cmd, plural, printer_label, where
 from .profiles import PrintProfile
 from .spec import Brief, Submission
 
-BED_TOL_MM = 0.05
 FIRST_LAYERS_MM = 1.0  # legacy constant retained for backwards compatibility
 BRIDGE_MM = 5.0
 OVERHANG_DEG = 46.0
@@ -102,7 +103,7 @@ class _Body:
 @dataclass
 class _BodyChecks:
     counts: dict[str, int] = field(default_factory=dict)
-    components: list[list[trimesh.Trimesh]] = field(default_factory=list)
+    components: list[_Body] = field(default_factory=list)
     floating: list[_Body] = field(default_factory=list)
     near: list[tuple[float, _Body, _Body]] = field(default_factory=list)
     min_gap: float | None = None
@@ -111,11 +112,11 @@ class _BodyChecks:
 
     @property
     def seats_together(self) -> bool:
-        floors = [min(mesh.bounds[0, 2] for mesh in group) for group in self.components]
+        floors = [group.mesh.bounds[0, 2] for group in self.components]
         return not self.incomplete and (not floors or max(floors) - min(floors) <= BED_TOL_MM)
 
     def orientation_groups(self) -> list[trimesh.Trimesh]:
-        return [union_meshes(group) for group in self.components]
+        return [group.mesh for group in self.components]
 
 
 @dataclass
@@ -313,8 +314,14 @@ def measure_bodies(filename: str, objects: list[tuple[str, trimesh.Trimesh]], li
 
     grounded: set[int] = set()
     for component in nx.connected_components(contacts):
-        meshes = [bodies[index].mesh for index in sorted(component)]
-        result.components.append(meshes)
+        members = [bodies[index] for index in sorted(component)]
+        meshes = [member.mesh for member in members]
+        if len(members) == 1:
+            result.components.append(members[0])
+        else:
+            name = "+".join(member.name for member in members[:3])
+            part = filename if len(members) == len(bodies) else f"{filename}::{name}"
+            result.components.append(_Body(part, name, union_meshes(meshes)))
         if any(abs(mesh.bounds[0, 2]) <= BED_TOL_MM for mesh in meshes):
             grounded.update(component)
     if grounded:
@@ -334,12 +341,15 @@ def _unverified_support(rule_id: str, filename: str, checks: _BodyChecks) -> Fin
     )
 
 
-def _seating_targets(ctx: Context, filename: str, floating: list[_Body]) -> Iterator[tuple[str, trimesh.Trimesh]]:
-    for body in floating:
+def _seating_targets(ctx: Context, filename: str, checks: _BodyChecks) -> Iterator[tuple[str, trimesh.Trimesh]]:
+    if not checks.components:
+        yield filename, ctx.meshes[filename]
+        return
+    for body in checks.floating:
         yield body.part, body.mesh
-    for label, mesh in eval_targets(ctx, filename):
-        if not floating or mesh.bounds[0, 2] <= BED_TOL_MM:
-            yield label, mesh
+    for group in checks.components:
+        if not checks.floating or group.mesh.bounds[0, 2] <= BED_TOL_MM:
+            yield group.part, group.mesh
 
 
 def _find_object_overlaps(
@@ -522,6 +532,7 @@ def fits_bed(ctx: Context) -> Iterator[Finding]:
     """Each mesh fits the printer's usable build volume at some XY bed yaw."""
     prof = ctx.profile
     ux, uy, uz = prof.usable_bed_mm
+    printer = printer_label(prof.printer.base or prof.printer.name, prof.printer.name)
     for f, m in ctx.meshes.items():
         targets = eval_targets(ctx, f)
         for label, tm in targets:
@@ -539,7 +550,7 @@ def fits_bed(ctx: Context) -> Iterator[Finding]:
                 f"extents {ex.round(1).tolist()} vs bed {[round(ux, 1), round(uy, 1), round(uz, 1)]}{yaw_note}",
                 label,
                 tier=1,
-                plain=None if ok else f"The part is {too} for the {prof.printer.name} bed: it is {size} mm, the printer fits {bed} mm.",
+                plain=None if ok else f"The part is {too} for the {printer} bed: it is {size} mm, the printer fits {bed} mm.",
                 fix=None if ok else "Scale it down, split it into pieces, or check a larger printer with --printer.",
             )
         if _is_multi_object_file(ctx, f) and len(targets) > 1:
@@ -586,16 +597,15 @@ def seated(ctx: Context) -> Iterator[Finding]:
     """Each mesh sits flat on Z = 0 with adequate bed contact (advises brim on slender/narrow bases)."""
     for f in ctx.meshes:
         checks = _body_checks(ctx, f)
-        if checks.unverified_support:
+        if checks.incomplete:
             yield _unverified_support("P003", f, checks)
             continue
-        for label, m in _seating_targets(ctx, f, checks.floating):
+        for label, m in _seating_targets(ctx, f, checks):
             zmin = float(m.bounds[0][2])
-            down = (m.face_normals[:, 2] < -0.99) & (m.triangles[:, :, 2].max(axis=1) < zmin + max(BED_TOL_MM, 0.15))
-            contact = float(m.area_faces[down].sum())
+            contact = _bed_contact(m)
             fp_area, fp_short, _ = min_footprint_rect(m)
             height = float(m.extents[2])
-            min_req = 50.0 if fp_area >= 100.0 else max(4.0, 0.4 * fp_area)
+            min_req = minimum_bed_contact(fp_area)
             on_bed = abs(zmin) <= BED_TOL_MM
             contact_ok = contact >= min_req
             ok = on_bed and contact_ok
@@ -624,7 +634,7 @@ def seated(ctx: Context) -> Iterator[Finding]:
                         f"{'The model' if whole else 'This object'} is saved {mm(abs(zmin))} {side} the print bed."
                         " Not every slicer corrects this."
                     )
-                    if whole and not checks.seats_together:
+                    if not checks.floating and not checks.seats_together:
                         p003_hint["seated_contact_ok"] = False
                         msg += "; a single Z translation cannot establish bed contact for all bodies"
                         plain += " Moving the lowest point to Z=0 would still leave separate pieces above the bed."

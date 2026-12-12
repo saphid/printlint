@@ -182,8 +182,8 @@ def format_hint() -> str:
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
-_SHELL_ARG = r'''(?:'(?:'"'"'|''|[^'\n])*'|"[^"\n]*"|\S+)'''
-_ORIENT_PATH = re.compile(rf"(?<=printlint orient )(?P<input>{_SHELL_ARG})(?P<flags> (?:--seat )?-o )(?P<output>{_SHELL_ARG})")
+_ORIENT_ARGS = re.compile(r"(?<=printlint orient )[^\n]+")
+_SHELL_ARG = re.compile(r'''('(?:'"'"'|''|[^'\n])*'|"[^"\n]*"|[^\s'"]+)|['"].*''')
 # An absolute path: /a/b, ~/a/b, C:\a\b, C:/a/b or \\server\share\b, not preceded by a word character (so ``g/cm^3`` and
 # ``height/width`` stay), not the ``//`` of a web URL and not ``+/-`` or a spaced `` / `` in prose. Folder names may hold
 # spaces, dots and punctuation (``Jane O'Brien``, ``Smith, John``, ``Prints v1.2 (old)``), so a folder runs to the next
@@ -236,13 +236,14 @@ def _basename(path: str) -> str:
     return name or path
 
 
-def _orient_names(match: re.Match[str]) -> str:
-    def shorten(token: str) -> str:
-        if token[0] in "'\"" and token[-1] == token[0]:
-            return token[0] + _basename(token[1:-1]) + token[0]
-        return _basename(token)
-
-    return shorten(match["input"]) + match["flags"] + shorten(match["output"])
+def _orient_arg(match: re.Match[str]) -> str:
+    """Shorten every path token independently of the options between input and output."""
+    token = match[1]
+    if token is None:
+        return "<redacted>"
+    if token[0] in "'\"":
+        return token[0] + _basename(token[1:-1]) + token[0]
+    return _basename(token)
 
 
 @lru_cache(maxsize=1)
@@ -270,7 +271,7 @@ def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
     """Remove paths and identity from free text: known paths -> file name, home -> ``~``, other absolute paths -> file
     name, then the user name and computer name -> ``<user>`` / ``<computer>``."""
     text = _CONTROL_RE.sub("", _ANSI_RE.sub("", text))
-    text = _ORIENT_PATH.sub(_orient_names, text)
+    text = _ORIENT_ARGS.sub(lambda match: _SHELL_ARG.sub(_orient_arg, match[0]), text)
     for p in sorted(known_paths or [], key=len, reverse=True):
         if _looks_like_path(p):
             try:

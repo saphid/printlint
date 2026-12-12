@@ -48,6 +48,56 @@ def test_p003_suggests_only_poses_that_fit_the_checked_bed(tmp_path):
     assert "suggested_orientation" not in impossible.hint and "printlint orient" not in impossible.fix
 
 
+@pytest.mark.parametrize("gap", [0, 0.35, 0.6])
+@pytest.mark.parametrize("single_object", [False, True])
+@pytest.mark.parametrize("elbow", [False, True])
+def test_contact_is_measured_per_physical_component(tmp_path, gap, single_object, elbow):
+    source = tmp_path / "parts.3mf"
+    sizes = [(12, 2, 2), (2, 12, 2)] if elbow else [(8, 8, 2), (1.8, 1.8, 2)]
+    first, second = [trimesh.creation.box(size) for size in sizes]
+    first.apply_translation(-first.bounds[0])
+    second.apply_translation([sizes[0][0] + gap, 0, 0] - second.bounds[0])
+    objects = [("pair", trimesh.util.concatenate([first, second]))] if single_object else [("base", first), ("foot", second)]
+    write_3mf_objects(source, objects)
+    original = source.read_bytes()
+    valid = elbow if gap else not elbow
+    report = check(source)
+    assert report.by_check["P003"] is valid
+    contacts = [row for row in report.findings if row.rule == "P003"]
+    assert len(contacts) == (2 if gap else 1)
+    if gap and not elbow:
+        failure, = [row for row in contacts if not row.ok]
+        assert failure.hint["bed_contact_mm2"] == 3.2
+        if not single_object:
+            assert failure.part == "parts.3mf::foot"
+    output = tmp_path / "seated.3mf"
+    result = orient(source, output, seat=True)
+    assert result["seat_viable"] is valid
+    assert check(output).by_check["P003"] is valid
+    inspected = inspect_target(source)["parts"][0]
+    if "suggested_orientations" in inspected:
+        assert inspected["suggested_orientations"] == result["suggestions"]
+    for index, pose in enumerate(result["suggestions"]):
+        copy = tmp_path / f"pose-{index}.3mf"
+        assert orient(source, copy, index=index)["chosen"] == pose
+        assert check(copy).by_check["P003"]
+    assert source.read_bytes() == original
+
+
+def test_incomplete_contact_graph_cannot_certify_a_pose(tmp_path, monkeypatch):
+    monkeypatch.setattr("printlint.rules._MAX_CLEARANCE_PAIRS", 0)
+    source = tmp_path / "pair.3mf"
+    base = trimesh.creation.box((8, 8, 2)).apply_translation((0, 0, 1))
+    write_3mf_objects(source, [("base", base), ("other", base.copy().apply_translation((8.1, 0, 0)))])
+    report = check(source)
+    assert not report.by_check["P003"] and not report.by_check["P009"]
+    assert not inspect_target(source)["parts"][0]["suggested_orientations"]
+    with pytest.raises(ValueError, match="cannot verify grounding"):
+        orient(source)
+    result = orient(source, seat=True)
+    assert not result["seat_viable"] and "unverified" in result["warnings"][0]
+
+
 @pytest.mark.parametrize("layout", ["touching", "disconnected", "two-shells"])
 def test_displaced_layout_advice_agrees_with_seated_copy(tmp_path, layout):
     source, output = tmp_path / "assembly.3mf", tmp_path / "seated.3mf"

@@ -14,6 +14,7 @@ from .geometry import (
     min_footprint_rect,
     suggest_print_orientations,
 )
+from .geometry.overhangs import _bed_contact
 from .plain import words
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
@@ -134,8 +135,7 @@ def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
         mass_one = estimate_mass_g(m, prof.density, wall_mm=prof.wall_mm, infill=prof.effective_infill)
         tot_mass += mass_one * qty
         zmin = float(m.bounds[0][2])
-        down = (m.face_normals[:, 2] < -0.99) & (m.triangles[:, :, 2].max(axis=1) < zmin + 0.15)
-        contact = float(m.area_faces[down].sum())
+        contact = _bed_contact(m)
         fp_area, _, _ = min_footprint_rect(m)
         objs = ctx.scene_objects.get(f)
         obj_names = [name for name, _ in objs] if objs else [Path(f).stem]

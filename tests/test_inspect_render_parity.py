@@ -68,6 +68,29 @@ def test_inspect_reports_current_and_seated_contact(tmp_path, capsys, bottom, po
     assert part["seated_bed_contact_ratio"] == 1
 
 
+@pytest.mark.parametrize("custom,bed", [("", "180 x 180 x 180"), ("bed_mm=[170,165,155]\nbed_margin_mm=5", "160 x 155 x 150")])
+def test_bed_errors_identify_the_model_not_its_nickname(tmp_path, capsys, custom, bed):
+    target = tmp_path / "panel.stl"
+    trimesh.creation.box((200, 200, 10)).apply_translation((0, 0, 5)).export(target)
+    profile = tmp_path / "machine.toml"
+    profile.write_text(f'[printer]\nbase="a1mini"\nname="p1s"\n{custom}\n')
+    for tool, code in [("check", 1), ("orient", 2)]:
+        assert main([tool, str(target), "--profile", str(profile)]) == code
+        captured = capsys.readouterr()
+        result = _mcp(tool, target, profile=str(profile))
+        if tool == "check":
+            message = next(line for line in captured.out.splitlines() if "P002" in line)
+            finding = next(row for row in result["structuredContent"]["findings"] if row["rule"] == "P002")
+            assert finding["plain"] in message
+        else:
+            message = captured.err
+            assert result["isError"] and json.loads(result["content"][0]["text"])["error"] in message
+        assert "a1mini (profile nickname: 'p1s')" in message and bed in message
+        assert main([tool, str(target), "--printer", "p1s"]) == 0
+        capsys.readouterr()
+        assert not _mcp(tool, target, printer="p1s")["isError"]
+
+
 def test_render_schema_offers_all_finding_settings():
     inputs = {tool["name"]: tool["inputSchema"]["properties"] for tool in TOOLS}
     assert inputs["printlint_check"].keys() - inputs["printlint_render"].keys() == {"strict"}
