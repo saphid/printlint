@@ -157,6 +157,7 @@ class GcodeAnalysis:
     brim_segments: tuple[tuple[float, float, float, float], ...] = ()  # first-layer brim moves (x0, y0, x1, y1)
     first_deposition: ToolpathSegment | None = None
     from_multi_plate: bool = False
+    plate_number: int = 1
 
     def _filament_g_per_mm(self) -> float:
         dens = _first_cfg_float(self.slicer_config.get("filament_density")) or 1.24
@@ -195,6 +196,7 @@ class GcodeAnalysis:
     def _plate_metrics(self) -> dict[str, Any]:
         return {
             "plate": self.plate_label or "plate_1",
+            "plate_number": self.plate_number,
             "source": self.source,
             "filament_g": round(self.filament_g, 2) if self.filament_g is not None else None,
             "print_time_s": round(self.print_time_s, 1) if self.print_time_s is not None else None,
@@ -1188,20 +1190,34 @@ def _parse_gcode_text(
     )
 
 
-def _gcode_members(names: list[str]) -> list[str]:
-    return sorted(
+def _gcode_members(names: list[str]) -> dict[str, int]:
+    """Assign the lowest free numbers to named members, then return all plates in number order."""
+    members = sorted(
         (
             n
             for n in names
             if n.lower().endswith(".gcode") and "__macosx/" not in n.lower() and not Path(n).name.startswith("._")
         ),
-        key=_plate_sort_key,
+        key=lambda name: (_plate_sort_key(name), name),
     )
-
-
-def _member_plate_numbers(members: list[str]) -> list[int]:
-    """Plate number per member: the `plate_N` index from its name, else its 1-based position."""
-    return [idx if (idx := _plate_index_from_name(m)) is not None else pos for pos, m in enumerate(members, start=1)]
+    if len(set(members)) != len(members):
+        raise ValueError("duplicate G-code member name")
+    numbers: dict[str, int] = {}
+    reserved: set[int] = set()
+    for member in members:
+        number = _plate_index_from_name(member)
+        if number is not None:
+            if number < 1:
+                raise ValueError("plate number must be positive")
+            if number in reserved:
+                raise ValueError(f"duplicate plate number {number} in G-code members")
+            reserved.add(number)
+            numbers[member] = number
+    available = (number for number in range(1, len(members) + 1) if number not in reserved)
+    for member in members:
+        if member not in numbers:
+            numbers[member] = next(available)
+    return dict(sorted(numbers.items(), key=lambda item: item[1]))
 
 
 def gcode_plate_numbers(path: str | Path) -> list[int]:
@@ -1211,7 +1227,7 @@ def gcode_plate_numbers(path: str | Path) -> list[int]:
         return [1]
     try:
         with zipfile.ZipFile(p, "r") as zf:
-            return _member_plate_numbers(_gcode_members(zf.namelist()))
+            return list(_gcode_members(zf.namelist()).values())
     except zipfile.BadZipFile as e:
         raise ValueError(f"{p.name}: invalid .gcode.3mf archive: {e}") from e
 
@@ -1248,13 +1264,10 @@ def parse_gcode_plates(
     try:
         with zipfile.ZipFile(p, "r") as zf:
             names = zf.namelist()
-            gcode_members = _gcode_members(names)
-            if not gcode_members:
+            numbers = _gcode_members(names)
+            if not numbers:
                 raise ValueError(f"{p.name}: no .gcode entry inside .gcode.3mf archive")
-            all_members = gcode_members
-            numbers = dict(zip(all_members, _member_plate_numbers(all_members), strict=True))
-            if plate is not None:
-                gcode_members = [member for member in all_members if numbers[member] == plate]
+            gcode_members = [member for member, number in numbers.items() if plate is None or number == plate]
 
             declared_total = sum(zf.getinfo(m).file_size for m in gcode_members)
             if declared_total > max_total_bytes:
@@ -1305,7 +1318,8 @@ def parse_gcode_plates(
                         max_segments=max_segments,
                     )
                 )
-                plates[-1].from_multi_plate = len(all_members) > 1
+                plates[-1].from_multi_plate = len(numbers) > 1
+                plates[-1].plate_number = numbers[member]
             return plates
     except zipfile.BadZipFile as e:
         raise ValueError(f"{p.name}: invalid .gcode.3mf archive: {e}") from e

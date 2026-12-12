@@ -273,6 +273,8 @@ def _parse_slice_info_xml(raw_bytes: bytes) -> tuple[dict[int, _SlicePlateMeta],
         )
         ordered.append(pm)
         if plate_idx is not None:
+            if plate_idx in by_index:
+                raise ValueError(f"duplicate plate number {plate_idx} in slice metadata")
             by_index[plate_idx] = pm
 
     return by_index, ordered

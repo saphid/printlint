@@ -10,6 +10,7 @@ import pytest
 
 from printlint import check, check_gcode, inspect_target, parse_gcode
 from printlint.cli import main as cli_main
+from printlint.gcode import gcode_plate_numbers
 from printlint.mcp_server import call_tool
 from printlint.profiles import PRINTER_PROFILES, resolve_profile
 
@@ -340,6 +341,46 @@ def test_ams_aware_g006_autodetect_and_flags(tmp_path):
 
 
 # --- 4. Slicer / profile drift (G008) --------------------------------------
+
+
+@pytest.mark.parametrize("indices", [(2, 1), (1, 2), (2,), ()])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_named_member_uses_a_free_plate_number(tmp_path, indices, reverse):
+    header = ["; printer_model = Bambu Lab P1S", "; nozzle_diameter = 0.6"]
+    members = [("plate_2.gcode", _make_box_gcode()), ("custom.gcode", _make_box_gcode(header_comments=header))]
+    records = []
+    for number in indices:
+        model, nozzle = ("C12", 0.6) if number == 1 else ("N1", 0.4)
+        records.append(
+            f'<plate><metadata key="index" value="{number}"/><metadata key="printer_model_id" value="{model}"/>'
+            f'<metadata key="nozzle_diameters" value="{nozzle}"/></plate>'
+        )
+    xml = "<config>" + "".join(records) + "</config>" if records else None
+    archive = _write_3mf(tmp_path / "mixed.gcode.3mf", dict(reversed(members) if reverse else members), slice_info_xml=xml)
+    assert gcode_plate_numbers(archive) == [1, 2]
+    for selection in (None, 1, 2):
+        report = check(archive, printer="a1mini", nozzle_mm=0.4, plate=selection)
+        expected = [(1, "custom"), (2, "plate_2")]
+        plates = report.metrics["gcode"]["plates"]
+        assert [(row["plate_number"], row["plate"]) for row in plates] == [pair for pair in expected if selection in (None, pair[0])]
+        assert report.passed_strict is (selection == 2)
+        errors = [row for row in report.errors if row.rule == "G008"]
+        assert len(errors) == (0 if selection == 2 else 2)
+        assert all(row.part.endswith(":custom") for row in errors)
+
+
+def test_duplicate_plate_numbers_are_ambiguous(tmp_path):
+    members = {name: _make_box_gcode() for name in ("plate_2.gcode", "Metadata/plate_02.gcode")}
+    archive = _write_3mf(tmp_path / "duplicate.gcode.3mf", members)
+    with pytest.raises(ValueError, match="duplicate plate number 2"):
+        gcode_plate_numbers(archive)
+    for selection in (None, 2):
+        with pytest.raises(ValueError, match="duplicate plate number 2"):
+            parse_gcode(archive, plate=selection)
+    record = '<plate><metadata key="index" value="2"/></plate>'
+    archive = _write_3mf(archive, {"plate_2.gcode": _make_box_gcode()}, slice_info_xml=f"<config>{record}{record}</config>")
+    with pytest.raises(ValueError, match="duplicate plate number 2"):
+        parse_gcode(archive)
 
 
 @pytest.mark.parametrize("missing", [1, 2])
