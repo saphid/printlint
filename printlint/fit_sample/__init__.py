@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import secrets
+import stat
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -212,6 +214,54 @@ def inspect(source: str | Path, trial: str | Path) -> dict[str, Any]:
     return _load(_directory(source), root, setup)[1]
 
 
+def _same_lid(target: Path, witness: Path) -> bool:
+    try:
+        actual, expected = target.lstat(), witness.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISREG(actual.st_mode) and stat.S_ISREG(expected.st_mode)
+        and actual.st_ino != 0 and actual.st_nlink >= 2 and os.path.samestat(actual, expected)
+    )
+
+
+def _updated(source: Path, root: Path, box: Box, setup: Setup, saved: dict[str, Any], letters: list[str], choice: str | None) -> dict[str, Any]:
+    state = _manifest(source, root, box, setup, saved["trial_id"], letters, choice)
+    if state["design"] != saved["design"] or not saved["sha256"].items() <= state["sha256"].items():
+        raise ValueError("Inputs changed during update. Start a separate trial.")
+    return state
+
+
+def _publish_lid(source: Path, root: Path, box: Box, setup: Setup, saved: dict[str, Any], letter: str) -> dict[str, Any]:
+    variant = _sample(box, letter)
+    target = root / _lid(letter, variant)
+    witness = root / f".{saved['trial_id']}-{letter}.retry"
+    retry = _same_lid(target, witness)
+    if not retry and any(path.exists() or path.is_symlink() for path in (target, witness)):
+        raise FileExistsError("Unrecognized lid or retry file. Keep this directory intact and start a new trial.")
+    with TemporaryDirectory(dir=root) as temp:
+        stage = Path(temp) / "design"
+        _generate(variant, stage)
+        if _load(source, root, setup)[1] != saved:
+            raise ValueError("Trial changed during generation.")
+        generated = _hashes(stage, ("body.stl", "lid.stl"))
+        if generated["body.stl"] != saved["sha256"][_BODY]:
+            raise ValueError("This variant does not share the trial body.")
+        staged = stage / "lid.stl"
+        if not retry:
+            target.hardlink_to(staged)
+        try:
+            state = _updated(source, root, box, setup, saved, [*saved["lids"], letter], None)
+            if state["sha256"][target.name] != generated["lid.stl"] or not _same_lid(target, witness if retry else staged):
+                raise ValueError("Lid changed during publication. Keep this directory intact and start a new trial.")
+            _replace(root / _RECORD, _json(state))
+            return state
+        except BaseException:
+            if not retry and _same_lid(target, staged) and _read(root / _RECORD) == saved:
+                witness.hardlink_to(staged)
+            raise
+
+
 def _update(source: str | Path, trial: str | Path, setup: Setup, *, letter: str | None = None, choice: str | None = None) -> dict[str, Any]:
     original, root = _directory(source), _directory(trial)
     _load(original, root, setup)
@@ -219,23 +269,11 @@ def _update(source: str | Path, trial: str | Path, setup: Setup, *, letter: str 
         box, saved = _load(original, root, setup)
         if saved["choice"] is not None:
             raise ValueError("Trial already recorded. Keep this evidence and start a new trial.")
-        letters = list(saved["lids"])
+        if letter in saved["lids"]:
+            raise FileExistsError("Lid already exists. Do not overwrite it.")
         if letter is not None:
-            variant = _sample(box, letter)
-            target = root / _lid(letter, variant)
-            if letter in letters or target.exists() or target.is_symlink():
-                raise FileExistsError("Lid already exists. Do not overwrite it.")
-            with TemporaryDirectory(dir=root) as temp:
-                stage = Path(temp) / "design"
-                _generate(variant, stage)
-                _load(original, root, setup)
-                if _hashes(stage, ("body.stl",))["body.stl"] != saved["sha256"][_BODY]:
-                    raise ValueError("This variant does not share the trial body.")
-                target.hardlink_to(stage / "lid.stl")
-            letters.append(letter)
-        state = _manifest(original, root, box, setup, saved["trial_id"], letters, choice)
-        if state["design"] != saved["design"] or not saved["sha256"].items() <= state["sha256"].items():
-            raise ValueError("Inputs changed during update. Start a separate trial.")
+            return _publish_lid(original, root, box, setup, saved, letter)
+        state = _updated(original, root, box, setup, saved, list(saved["lids"]), choice)
         _replace(root / _RECORD, _json(state))
         return state
 

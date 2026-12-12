@@ -6,9 +6,17 @@ from pathlib import Path
 from . import Setup, add, apply, create, inspect, record
 
 
+class _SetupOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise argparse.ArgumentError(self, "specify each setup option only once")
+        setattr(namespace, self.dest, values)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m printlint.fit_sample",
+        allow_abbrev=False,
         description="Try a fitted-box slip joint with one small body and lid C. No slicing, sending or printing.",
         epilog="Start with create --help. Use the same named setup for every change. A preference is not full-size fit proof.",
     )
@@ -20,7 +28,7 @@ def main(argv: list[str] | None = None) -> int:
         ("record", "Finish the trial with the tested preference, or none. Cannot be overwritten."),
         ("apply", "Apply only the selected gap to a new full-size sibling, without jobs or confirmations."),
     ):
-        command = commands.add_parser(action, help=description, description=description)
+        command = commands.add_parser(action, help=description, description=description, allow_abbrev=False)
         command.add_argument("source", type=Path, help="original printlint project directory containing design/design.json")
         command.add_argument("trial", type=Path, help="independent trial directory (new for create)")
         if action == "inspect":
@@ -31,11 +39,11 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("choice", choices=[*"ABCDE", "none"])
         if action == "apply":
             command.add_argument("output", type=Path, help="new directory beside the original project")
-        command.add_argument("--printer", required=True, help="source printer profile key, e.g. mk4")
-        command.add_argument("--machine", required=True, help="exact machine and variant or preset name")
-        command.add_argument("--material", required=True, help="exact material or filament preset name")
-        command.add_argument("--nozzle", required=True, type=float, help="source nozzle diameter in mm")
-        command.add_argument("--process", required=True, help="exact process preset and any overrides")
+        command.add_argument("--printer", action=_SetupOption, required=True, help="source printer profile key, e.g. mk4")
+        command.add_argument("--machine", action=_SetupOption, required=True, help="exact machine and variant or preset name")
+        command.add_argument("--material", action=_SetupOption, required=True, help="exact material or filament preset name")
+        command.add_argument("--nozzle", action=_SetupOption, required=True, type=float, help="source nozzle diameter in mm")
+        command.add_argument("--process", action=_SetupOption, required=True, help="exact process preset and any overrides")
     args = parser.parse_args(argv)
     source, trial = args.source, args.trial
     try:

@@ -14,7 +14,7 @@ python -m printlint.fit_sample create box trial "${setup[@]}"
 python -m printlint.fit_sample inspect box trial
 ```
 
-Use your exact machine variant, filament, nozzle, and process, including overrides. These names record what you intend to use. They do not verify your settings or qualify a machine. The generator uses the source printer's geometry profile, its standard nozzle, and PLA limits. It does not check other material properties. A generic bed has no machine identity.
+Use your exact machine variant, filament, nozzle, and process, including overrides. Spell out each setup option and supply it exactly once. Even identical repeats are errors. These names record what you intend to use. They do not verify your settings or qualify a machine. The generator uses the source printer's geometry profile, its standard nozzle, and PLA limits. It does not check other material properties. A generic bed has no machine identity.
 
 Open `trial/README.md` for handling instructions. For this example, prepare just these two files:
 
@@ -37,6 +37,14 @@ python -m printlint.fit_sample add box trial D "${setup[@]}"
 python -m printlint.fit_sample inspect box trial
 ```
 
+### Resume an interrupted lid addition
+
+Run `inspect` first. If it lists the new lid, the update finished. Do not add it again. Otherwise, retry the same `add` command after correcting any storage problem. Use a local filesystem that supports hard links.
+
+If the program catches an interruption or write error after linking the lid, it can keep a hidden `.retry` hard link to the generated file. Leave it in place. A retry checks file identity and regenerates the expected geometry. A matching filename or identical bytes alone are not enough.
+
+A forced exit, power loss, or storage failure can prevent that recovery link from being saved. If the tool refuses an unrecognized file, **do not use the unlisted STL**. Keep the directory intact, create a trial in a new directory, and add the lid there. Do not move an old choice into the new trial.
+
 ## Record the result once
 
 Only record a lid you tested. If no lid worked, use `none` instead of a letter and skip `apply`. Recording ends the trial. Start a new trial to change the setup or repeat the test.
@@ -52,6 +60,8 @@ printlint project revised
 Open `revised/index.html`. Check the **full-size** dimensions and geometry before preparing new jobs. Only the chosen gap changes. No jobs, counts, or fit confirmations transfer. Use the same setup again. Long walls can bow, and roof flatness, shrinkage, and friction can differ at full size. A sample preference does not confirm full-size fit.
 
 Keep both original directories in place. `trial.json` binds the result to the source design files, directory locations, trial ID, joint, setup, and generated files. These checks detect accidental edits and swaps, not deliberate forgery. If evidence is missing or changed, recover the original or start a new trial. Never edit the record to make it pass.
+
+The record is local, not a permanent history. Restoring a previous snapshot, even just an earlier `trial.json` with its matching files, can roll back a choice and reopen the trial. The tool cannot tell which copy is newest. If you are unsure which result you recorded, repeat the test in a new trial.
 
 ## Python equivalents
 

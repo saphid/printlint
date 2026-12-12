@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -268,3 +270,131 @@ def test_module_commands(original, tmp_path, capsys):
     assert main(["apply", *paths, str(tmp_path / "revised"), *setup]) == 0
     with pytest.raises(SystemExit, match="2"):
         main(["apply", *paths, str(source), *setup])
+
+
+def test_setup_flags_must_be_unique_and_unabbreviated(pair, tmp_path, capsys):
+    source, trial = pair
+    options = {
+        "--printer": ("mk4", "p1s"),
+        "--machine": (SETUP.machine, "other machine"),
+        "--material": (SETUP.material, "PETG"),
+        "--nozzle": ("0.4", "0.6"),
+        "--process": (SETUP.process, "draft"),
+    }
+    setup = [token for flag, (value, _) in options.items() for token in (flag, value)]
+    for action, directory, extra in (
+        ("create", tmp_path / "new", []),
+        ("add", trial, ["D"]),
+        ("record", trial, ["C"]),
+        ("apply", trial, [str(tmp_path / "revised")]),
+    ):
+        if action == "apply":
+            record(source, trial, SETUP, "C")
+        before = _snapshot(tmp_path)
+        for flag, (value, other) in options.items():
+            abbreviated = setup.copy()
+            abbreviated[setup.index(flag)] = flag[:-1]
+            for args in ([flag, other, *setup], [*setup, f"{flag}={other}"], [f"{flag}={value}", *setup], abbreviated):
+                with pytest.raises(SystemExit, match="2"):
+                    main([action, str(source), str(directory), *extra, *args])
+                assert flag in capsys.readouterr().err
+                assert _snapshot(tmp_path) == before
+                assert not (tmp_path / "new").exists() and not (tmp_path / "revised").exists()
+
+
+@pytest.mark.parametrize("failure", [KeyboardInterrupt, OSError])
+def test_add_retries_after_failed_publication(pair, monkeypatch, failure):
+    source, trial = pair
+    add(source, trial, SETUP, "B")
+    before = _snapshot(trial)
+    previous = inspect(source, trial)
+    replace_file = os.replace
+
+    def fail_manifest(temp, destination):
+        if Path(destination) == trial / "trial.json":
+            raise failure
+        return replace_file(temp, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_manifest)
+        with pytest.raises(failure):
+            add(source, trial, SETUP, "D")
+    assert inspect(source, trial) == previous
+    assert before.items() <= _snapshot(trial).items()
+    added = add(source, trial, SETUP, "D")
+    assert set(added["lids"]) == {"B", "C", "D"} and inspect(source, trial) == added
+    assert record(source, trial, SETUP, "D")["choice"] == "D"
+
+
+def test_error_after_commit_keeps_published_lid(pair, monkeypatch):
+    source, trial = pair
+    replace_file = os.replace
+
+    def late_interrupt(temp, destination):
+        replace_file(temp, destination)
+        if Path(destination) == trial / "trial.json":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", late_interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            add(source, trial, SETUP, "D")
+    assert set(inspect(source, trial)["lids"]) == {"C", "D"}
+    with pytest.raises(FileExistsError):
+        add(source, trial, SETUP, "D")
+    assert record(source, trial, SETUP, "D")["choice"] == "D"
+
+
+@pytest.mark.parametrize("collision", ["link", "before-replace", "before-retry"])
+def test_unrelated_identical_lid_is_never_removed_or_adopted(pair, monkeypatch, collision):
+    source, trial = pair
+    target = trial / "lid-D-0.35-per-side.stl"
+    foreign = trial.parent / "foreign.stl"
+    previous = inspect(source, trial)
+    link_file, replace_file = Path.hardlink_to, os.replace
+
+    def swap(path):
+        shutil.copyfile(path, foreign)
+        replace_file(foreign, target)
+        link_file(foreign, target)
+
+    def link(destination, staged):
+        if destination == target and collision == "link":
+            swap(staged)
+            raise FileExistsError
+        return link_file(destination, staged)
+
+    def publish(temp, destination):
+        if Path(destination) == trial / "trial.json":
+            if collision == "before-replace":
+                swap(target)
+            raise OSError
+        return replace_file(temp, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "hardlink_to", link)
+        patch.setattr(os, "replace", publish)
+        with pytest.raises(OSError):
+            add(source, trial, SETUP, "D")
+    if collision == "before-retry":
+        swap(target)
+    assert foreign.samefile(target)
+    with pytest.raises(FileExistsError):
+        add(source, trial, SETUP, "D")
+    assert foreign.samefile(target) and inspect(source, trial) == previous
+    assert record(source, trial, SETUP, "C")["choice"] == "C"
+
+
+def test_failed_link_can_be_retried(pair, monkeypatch):
+    source, trial = pair
+    previous = inspect(source, trial)
+
+    def unavailable(*args):
+        raise OSError("hard links unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "hardlink_to", unavailable)
+        with pytest.raises(OSError):
+            add(source, trial, SETUP, "D")
+    assert len(list(trial.glob("*.stl"))) == 2 and inspect(source, trial) == previous
+    assert "D" in add(source, trial, SETUP, "D")["lids"]
