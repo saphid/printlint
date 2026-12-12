@@ -247,6 +247,36 @@ def test_quantity_counts_both_instances_for_mass_and_coverage(tmp_path):
     assert pair.metrics["est_total_mass_g"] == pytest.approx(2 * single.metrics["est_total_mass_g"], abs=0.1)
 
 
+@pytest.mark.parametrize("outputs,passed", [
+    ([], False),
+    (["left/block.stl"], False),
+    (["right/block.stl"], False),
+    (["left/block.stl", "right/block.stl"], True),
+    (["block.stl"], False),
+    (["block.stl", "right/block.stl"], True),
+    (["block.stl", "extra/block.stl", "right/block.stl"], False),
+    (["block.stl", "extra/block.stl"], False),
+])
+def test_rebuild_matches_each_distinct_output_once(tmp_path, outputs, passed):
+    parts = [{"file": "left/block.stl"}, {"file": "right/block.stl", "quantity": 2}]
+    for part in parts:
+        original = tmp_path / part["file"]
+        original.parent.mkdir()
+        _block(original)
+    (tmp_path / "submission.json").write_text(json.dumps({"parts": parts}))
+    (tmp_path / "model.py").write_text(
+        "from pathlib import Path\nimport trimesh\n"
+        "block = trimesh.creation.box((20, 20, 10)).apply_translation((0, 0, 5))\n"
+        f"for path in {outputs!r}:\n    Path(path).parent.mkdir(exist_ok=True)\n    block.export(path)\n"
+    )
+    report = check(tmp_path, do_rebuild=True)
+    assert report.metrics["pieces"] == 3
+    result = next(row for row in report.findings if row.rule == "M002")
+    assert result.ok is passed
+    if len(outputs) == 1 and outputs[0] in ("left/block.stl", "right/block.stl"):
+        assert next(part["file"] for part in parts if part["file"] not in outputs) in result.message
+
+
 @pytest.mark.parametrize(
     "dims, bottom, passed",
     [((20, 16, 10), 0, True), ((20, 16, 10), 0.04, True), ((20, 16, 10), 10, False), ((16, 20, 10), 0, False)],

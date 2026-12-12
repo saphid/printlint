@@ -864,12 +864,6 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
         # (e.g. a same-named vendor/part.step) for a rebuilt output.
         copied_mtimes = {p: p.stat().st_mtime_ns for p in work.rglob("*") if p.is_file() and not p.is_symlink()}
 
-        def _rebuilt_by_name(name: str) -> Path | None:
-            for cand in work.rglob(name):
-                if cand.is_file() and copied_mtimes.get(cand) != cand.stat().st_mtime_ns:
-                    return cand
-            return None
-
         cmd = _detect_rebuild_cmd(work, ctx)
         if cmd is None:
             if not (work / "model.scad").exists() and ctx.sub.root.is_dir():
@@ -907,17 +901,32 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
             err_tail = (r.stderr or r.stdout).strip()[-200:]
             return Finding("M002", False, f"rebuild failed: {err_tail}", tier=1)
 
+        outputs = {name: work / name for name in ctx.meshes if (work / name).is_file()}
+        missing: dict[str, list[str]] = {}
+        for name in ctx.meshes:
+            if name not in outputs:
+                missing.setdefault(Path(name).name, []).append(name)
+        if missing:
+            reserved = set(outputs.values())
+            candidates: dict[str, list[Path]] = {}
+            for path in work.rglob("*"):
+                if path.name in missing and path not in reserved and path.is_file() and not path.is_symlink():
+                    if copied_mtimes.get(path) != path.stat().st_mtime_ns:
+                        candidates.setdefault(path.name, []).append(path)
+            for basename, names in missing.items():
+                matches = candidates.get(basename, [])
+                if not matches:
+                    return Finding("M002", False, f"rebuild did not produce {names[0]}", tier=1)
+                if len(names) != 1 or len(matches) != 1:
+                    return Finding("M002", False, f"ambiguous rebuild outputs for {', '.join(names)}", tier=1)
+                outputs[names[0]] = matches[0]
+
         worst_vol = 0.0
         worst_dim = 0.0
         worst_z = 0.0
         for f, m in ctx.meshes.items():
-            out = work / f
-            if not out.exists():
-                out = _rebuilt_by_name(Path(f).name)  # type: ignore[assignment]
-            if out is None or not out.exists():
-                return Finding("M002", False, f"rebuild did not produce {f}", tier=1)
             try:
-                rebuilt = load_mesh_strict(out)
+                rebuilt = load_mesh_strict(outputs[f])
             except Exception as e:
                 return Finding("M002", False, f"rebuilt {f} invalid: {e}", f, tier=1)
             v = abs(float(rebuilt.volume))
