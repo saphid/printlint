@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import platform
@@ -185,10 +186,9 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _ORIENT = re.compile(r"printlint orient ")
 _REPORT_FIELD = re.compile(r'(?P<field>"fix"\s*:\s*)(?=")|printlint orient ')
-_SHELL_PART = re.compile(r''' '(?:'"'"'|''|[^'])*+' | "[^"]*+" | (?:\\[ \t](?!-{1,2}[\w-]+(?:[=\s]|$))|[^\s'"])++ ''', re.VERBOSE)
+_WINDOWS_PATH = re.compile(r'''(?:--[\w-]+=)?(?:"?(?:[A-Za-z]:\\|\\\\)|[^\s'"\\/=]+\\(?=[\w.$]))''')
+_POWERSHELL_LITERAL = re.compile(r"(--[\w-]+=)?'((?:[^']|'')+)'([).,;]*)")
 _PATH_ROOT = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/)")
-_WORD_GAP = re.compile(r"[ \t]++(?=[^\s-])")
-_OPTION_PREFIX = re.compile(r"--[\w-]+=")
 # An absolute path: /a/b, ~/a/b, C:\a\b, C:/a/b or \\server\share\b, not preceded by a word character (so ``g/cm^3`` and
 # ``height/width`` stay), not the ``//`` of a web URL and not ``+/-`` or a spaced `` / `` in prose. Folder names may hold
 # spaces, dots and punctuation (``Jane O'Brien``, ``Smith, John``, ``Prints v1.2 (old)``), so a folder runs to the next
@@ -196,7 +196,6 @@ _OPTION_PREFIX = re.compile(r"--[\w-]+=")
 # punctuation, so ``/a/x.stl, score 9/10`` and ``['/a/x.stl', '/b/y.stl']`` keep their prose. Keeps only the last
 # component. When unsure it cuts too much, never too little: the user sees every field before submitting.
 _FILE_END = r"\.(?:stl|3mf|obj|ply|step|stp|gcode|toml|json|png|jpe?g|txt|log|zip|py|scad|md|csv)(?=[\s,;)\]'\"]|$)"
-_COMMAND_FILE = re.compile(_FILE_END + r"\Z", re.IGNORECASE)
 _DIR = rf"(?:(?!{_FILE_END})[^\n\\/:\"])*[^\s\\/:\"]"
 _ABS_PATH_RE = re.compile(
     rf"(?<![\w.~/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?=[\w~.$@]))(?:{_DIR}[\\/])*([^\s\\/:'\"()\[\],;]*)",
@@ -242,65 +241,44 @@ def _basename(path: str) -> str:
     return name or path
 
 
-def _command_word(text: str, start: int) -> tuple[str, int]:
-    """Join adjacent quoted and bare segments before interpreting any path separators."""
-    parts: list[str] = []
-    while start < len(text) and not text[start].isspace():
-        match = _SHELL_PART.match(text, start)
-        if not match or text.startswith("<redacted>", start):
-            raise ValueError("incomplete command")
-        token = match[0]
-        if token[0] == "'":
-            parts.append(token[1:-1].replace("'\"'\"'", "'").replace("''", "'"))
-        elif token[0] == '"':
-            parts.append(token[1:-1])
-        else:
-            parts.append(token.replace("\\ ", " ").replace("\\\t", "\t"))
-        start = match.end()
-    if not parts:
-        raise ValueError("missing argument")
-    return "".join(parts), start
-
-
-def _command_value(text: str, start: int) -> tuple[str, int]:
-    """Accept pasted absolute paths with spaces, never extending them across options."""
-    word, end = _command_word(text, start)
-    if not _PATH_ROOT.match(text, start):
-        return word, end
-    pieces = [word]
-    while gap := _WORD_GAP.match(text, end):
-        if _COMMAND_FILE.search(word) or _basename(word).lower() in ("printlint", "printlint.exe"):
-            break
-        word, stop = _command_word(text, gap.end())
-        if word.startswith("-"):
-            break
-        pieces.extend((gap[0], word))
-        end = stop
-    return "".join(pieces), end
-
-
-def _command_args(text: str, start: int) -> tuple[list[str], str, int]:
-    """Read complete arguments, including quoted newlines, before shortening either path."""
-    args: list[str] = []
-    display: list[str] = []
-    while start < len(text) and text[start] != "\n":
+def _command_words(text: str, stream: io.StringIO, start: int) -> tuple[list[tuple[str, str]], int]:
+    """Pair each logical argument with its spelling, up to the first unquoted newline."""
+    stream.seek(start)
+    lexer = shlex.shlex(stream, posix=True)
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    words: list[tuple[str, str]] = []
+    while start < len(text) and text[start] not in "\r\n":
         if text[start] in " \t":
-            display.append(text[start])
             start += 1
             continue
-        prefix = _OPTION_PREFIX.match(text, start)
-        option = prefix[0] if prefix else ""
-        start += len(option)
-        value, end = _command_value(text, start)
+        lexer.escape = "" if _WINDOWS_PATH.match(text, start) else "\\"
+        value = lexer.get_token()
+        if value is None or value.startswith("<redacted>"):
+            raise ValueError("incomplete command")
+        end = stream.tell()
+        if text[end - 1] in lexer.whitespace:
+            end -= 1
         token = text[start:end]
-        quoted = token.rstrip(").,;")
-        if token[0] in "'\"" and _SHELL_PART.fullmatch(quoted):
-            display.append(option + token[0] + _basename(quoted[1:-1]) + token[0] + token[len(quoted):])
-        else:
-            display.append(option + (shlex.quote(_basename(value)) if _looks_like_path(value) else token))
-        args.append(option + value)
+        if "\\" in token and "''" in token and (literal := _POWERSHELL_LITERAL.fullmatch(token)):
+            value = (literal[1] or "") + literal[2].replace("''", "'") + literal[3]
+        words.append((value, token))
         start = end
-    return args, "".join(display), start
+    return words, start
+
+
+def _remedy_word(value: str, token: str) -> str:
+    if not _looks_like_path(value):
+        return token
+    if value.startswith("--") and "=" in value:
+        flag, _, path = value.partition("=")
+        return flag + "=" + shlex.quote(_basename(path))
+    quoted = token.rstrip(").,;")
+    suffix = token[len(quoted):]
+    name = _basename(value.removesuffix(suffix))
+    if len(quoted) >= 2 and quoted[0] in "'\"" and quoted[-1] == quoted[0] and quoted[0] not in name:
+        return quoted[0] + name + quoted[0] + suffix
+    return shlex.quote(name) + suffix
 
 
 def _scrub_remedies(text: str, *, decoded: bool = False) -> str:
@@ -308,6 +286,7 @@ def _scrub_remedies(text: str, *, decoded: bool = False) -> str:
     if "printlint orient " not in text:
         return text
     pattern = _ORIENT if decoded else _REPORT_FIELD
+    stream = io.StringIO(text)
     chunks: list[str] = []
     start = 0
     while match := pattern.search(text, start):
@@ -317,25 +296,26 @@ def _scrub_remedies(text: str, *, decoded: bool = False) -> str:
                 fix, start = json.JSONDecoder().raw_decode(text, match.end())
                 chunks.append(json.dumps(_scrub_remedies(fix, decoded=True)))
             else:
-                _, display, start = _command_args(text, match.end())
-                chunks.append(display)
+                words, start = _command_words(text, stream, match.end())
+                _restore_pasted_target(words, 0)
+                chunks.append(" ".join(_remedy_word(*word) for word in words))
         except ValueError:
             return "".join(chunks) + "<redacted>"
     return "".join(chunks) + text[start:]
 
 
 @lru_cache(maxsize=1)
-def _printlint_flags() -> frozenset[str]:
-    """Every ``--option`` of the printlint CLI: kept whole even when a user or computer name is inside (``--max-faces``)."""
+def _printlint_flags() -> dict[str, bool]:
+    """Map CLI flags to whether they consume a value."""
     from .cli import build_parser
 
     parser = build_parser()
-    flags = {o for a in parser._actions for o in a.option_strings}
+    actions = list(parser._actions)
     for action in parser._actions:
         for sub in (getattr(action, "choices", None) or {}).values():
             if isinstance(sub, argparse.ArgumentParser):
-                flags.update(o for a in sub._actions for o in a.option_strings)
-    return frozenset(f for f in flags if f.startswith("--"))
+                actions.extend(sub._actions)
+    return {flag: action.nargs != 0 for action in actions for flag in action.option_strings}
 
 
 def _replace_identity(word: re.Pattern[str], repl: str, m: re.Match[str]) -> str:
@@ -391,15 +371,47 @@ def scrub_command(argv: list[str]) -> str:
     return cmd if len(cmd) <= MAX_COMMAND_CHARS else cmd[: MAX_COMMAND_CHARS - 4] + " ..."
 
 
+def _restore_pasted_target(words: list[tuple[str, str]], index: int) -> None:
+    """Only join extra positional words when they form one pasted absolute target."""
+    targets: list[int] = []
+    flags = _printlint_flags()
+    while index < len(words):
+        flag, equals, _ = words[index][0].partition("=")
+        if flag == "--":
+            targets.extend(range(index + 1, len(words)))
+            break
+        if flag in flags:
+            if flags[flag] and not equals:
+                index += 1
+                if index == len(words) or words[index][0].partition("=")[0] in flags:
+                    raise ValueError("missing option value")
+        elif flag.startswith("-"):
+            raise ValueError("unknown option")
+        else:
+            targets.append(index)
+        index += 1
+    if len(targets) > 1:
+        first, last = targets[0], targets[-1]
+        if last - first + 1 != len(targets) or not _PATH_ROOT.match(words[first][1]):
+            raise ValueError("ambiguous target")
+        if any(_PATH_ROOT.match(words[pos][0]) for pos in targets[1:]):
+            raise ValueError("ambiguous target")
+        path = " ".join(value for value, _ in words[first:last + 1])
+        words[first:last + 1] = [(path, path)]
+
+
 def scrub_external_command(raw: str) -> tuple[str, list[str]]:
     """Return a basename-only command and the original paths to remove from other fields."""
     raw = raw.strip()
     try:
-        args, _, end = _command_args(raw, 0)
+        words, end = _command_words(raw, io.StringIO(raw), 0)
+        if len(words) >= 2 and words[1][0] in {"check", "inspect", "render", "orient"}:
+            _restore_pasted_target(words, 2)
     except ValueError:
         return "<redacted>", []
     if end != len(raw):
         return "<redacted>", []
+    args = [value for value, _ in words]
     paths = [arg.partition("=")[2] if arg.startswith("--") else arg for arg in args]
     return scrub_command(args), paths
 

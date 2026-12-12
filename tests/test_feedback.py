@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -645,6 +646,19 @@ def test_mixed_quoting_in_feedback_remedies():
     assert json.loads(draft["fields"]["output"]) == json.loads(_query(draft["url"])["output"]) == {"fix": expected}
 
 
+def test_pasted_remedy_keeps_flags_and_shortens_the_whole_target():
+    report = "Fix: printlint orient /data/Test Models/piece.stl --profile=settings/custom.conf -o models/copy.stl"
+    draft = _mcp({"output": report})["structuredContent"]
+    assert draft["fields"]["output"] == _query(draft["url"])["output"] == "Fix: printlint orient piece.stl --profile=custom.conf -o copy.stl"
+
+
+def test_powershell_option_and_posix_target_keep_their_own_quoting():
+    command = r"printlint check samples/'test ''piece.stl' --profile='C:\Test''s\set''s.conf'"
+    draft = _mcp({"command": command})["structuredContent"]
+    expected = shlex.join(["printlint", "check", "test piece.stl", "--profile=set's.conf"])
+    assert draft["fields"]["command"] == _query(draft["url"])["command"] == expected
+
+
 @pytest.mark.parametrize("separator", [" ", "="])
 def test_profile_before_model_preserves_both_arguments(separator):
     command = rf"printlint check --profile{separator}/settings/setup.toml Test\ -\ Models/part.stl"
@@ -652,8 +666,51 @@ def test_profile_before_model_preserves_both_arguments(separator):
     assert draft["fields"]["command"] == _query(draft["url"])["command"] == f"printlint check --profile{separator}setup.toml part.stl"
 
 
-def test_mcp_incomplete_word_is_redacted():
-    draft = _mcp({"command": 'printlint check models/"test piece.stl'})["structuredContent"]
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        r'"samples/\"set two\"/test piece.stl"',
+        r'"samples/\"set two\""/"test piece.stl"',
+        r'--profile="settings/\"set two\"/custom.toml" samples/piece.stl',
+        r'samples/"test \"blue piece\".stl"',
+        r"samples/test\ piece\ \(3\).stl",
+        r"--profile={root}/settings/custom.conf samples/piece.stl",
+        r"samples\ set\ -2",
+        r"samples\ set\ -draft",
+        "samples/'test ''piece.stl'",
+    ],
+)
+def test_posix_feedback_matches_checked_arguments(tmp_path, monkeypatch, capsys, spelling):
+    monkeypatch.chdir(tmp_path)
+    command = "printlint check " + spelling.format(root=shlex.quote(tmp_path.as_posix())) + " --printer a1mini"
+    argv = shlex.split(command)
+    if os.name == "nt" and any('"' in arg for arg in argv):
+        pytest.skip("Windows filenames cannot contain double quotes")
+    for arg in argv[2:-2]:
+        if arg.startswith("--profile="):
+            profile = Path(arg.partition("=")[2])
+            profile.parent.mkdir(parents=True)
+            profile.write_text("", encoding="utf-8")
+        else:
+            part = Path(arg) if arg.endswith(".stl") else Path(arg) / "piece.stl"
+            part.parent.mkdir(parents=True)
+            shutil.copyfile(OWL, part)
+    assert main(argv[1:]) == 1
+    report = capsys.readouterr().out
+    cache = json.loads((feedback.cache_dir() / feedback.LAST_CHECK_FILE).read_text(encoding="utf-8"))
+    result = _mcp({"command": command, "output": report})
+    draft = result["structuredContent"]
+    assert json.loads(result["content"][0]["text"]) == draft
+    assert draft["fields"]["command"] == _query(draft["url"])["command"] == cache["command"]
+    assert draft["fields"]["output"] == _query(draft["url"])["output"] == cache["output"]
+
+
+@pytest.mark.parametrize(
+    "word",
+    ['models/"test piece.stl', "two folders/piece.stl", "folder/piece.stl\nother", "part.stl\\", "/one/item /two/item", "piece.stl --profile"],
+)
+def test_mcp_uncertain_command_is_redacted(word):
+    draft = _mcp({"command": "printlint check " + word})["structuredContent"]
     assert draft["fields"]["command"] == _query(draft["url"])["command"] == "<redacted>"
 
 
