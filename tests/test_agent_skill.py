@@ -155,15 +155,6 @@ def test_skill_printer_list_and_profile_values_match_profiles():
     assert f"`{defaults['printer']}` (default)" in m.group(1), "the '(default)' marker must sit on the real default printer"
     assert f"(default `{defaults['material']}`)" in text, "the documented default material must match a real run"
 
-    for doc in SKILL_DOCS:
-        for cmd in _printlint_commands(doc.read_text(encoding="utf-8")):
-            argv = shlex.split(cmd, comments=True)[1:]
-            ns = build_parser().parse_args(argv)
-            if getattr(ns, "printer", None):
-                assert ns.printer in PRINTER_PROFILES, f"{doc.name}: unknown printer in `{cmd}`"
-            if getattr(ns, "material", None):
-                assert ns.material in MATERIAL_PROFILES, f"{doc.name}: unknown material in `{cmd}`"
-
 
 def test_report_reference_keys_match_real_output():
     text = REPORT_MD.read_text(encoding="utf-8")
@@ -246,9 +237,32 @@ def test_skill_commands_parse_with_real_cli(doc: Path):
     for cmd in cmds:
         argv = shlex.split(cmd, comments=True)[1:]
         try:
-            parser.parse_args(argv)
-        except SystemExit as e:  # argparse exits on unknown flags or bad choices
+            ns = parser.parse_args(argv)
+        except SystemExit as e:  # Only the standalone help command should exit during parsing.
+            if argv == ["--help"] and e.code == 0:
+                continue
             pytest.fail(f"{doc.name}: `{cmd}` does not parse with the printlint CLI (exit {e.code})")
+        if getattr(ns, "printer", None):
+            assert ns.printer in PRINTER_PROFILES, f"{doc.name}: unknown printer in `{cmd}`"
+        if getattr(ns, "material", None):
+            assert ns.material in MATERIAL_PROFILES, f"{doc.name}: unknown material in `{cmd}`"
+
+
+def test_skill_separates_pinned_release_tools_from_source_projects():
+    # The published 0.7.0 inventory is fixed even though the source server reports the same version.
+    released = {
+        "printlint_check", "printlint_inspect", "printlint_render", "printlint_orient",
+        "printlint_rules", "printlint_profiles", "printlint_feedback",
+    }
+    setup, _, projects = SKILL_MD.read_text(encoding="utf-8").partition("\n## Source-only projects\n")
+    tool_name = re.compile(r"\bprintlint_\w+\b")
+    assert set(tool_name.findall(setup)) == released
+    assert set(tool_name.findall(projects.split("\n## ", 1)[0])) == {t["name"] for t in TOOLS} - released
+    assert "`mcp_printlint_printlint_check`" in setup
+    assert "`tools/list`" in setup
+    commands = _printlint_commands(setup)
+    assert "printlint --help" in commands
+    assert not {"project", "handoff", "folio-return"} & {shlex.split(cmd)[1] for cmd in commands}
 
 
 def test_skill_mcp_tool_names_and_options_match_server():
