@@ -30,7 +30,7 @@ The command prints the manifest as JSON for both retained outcomes. `--timeout-s
 | 1 | Export failed | Read stderr. Correct the input, installation, or destination. No new completed job was published. |
 | 2 | Invalid command | Check the required arguments. |
 
-On the standalone export branch, the reference base and lid return `review-required`: G007 flags the unmodified MK4 startup purge. The baseline parser also counts an extra lid layer and reports the 170 °C leveling preheat. With the [startup readback correction](https://github.com/saphid/printlint/pull/39), both jobs return `verified` with 135 and 50 model layers respectively, and 215 °C nozzle and 60 °C bed targets. The exporter preserves the installed parser's findings and metrics. It does not edit G-code or waive warnings.
+The exporter uses the integrated [startup readback correction](https://github.com/saphid/printlint/pull/39). The reference base and lid return `verified` with 135 and 50 model layers respectively, and 215 °C nozzle and 60 °C bed targets. The exporter does not edit G-code or waive warnings. For example, a startup purge outside the qualified region can still trigger G007 and require review.
 
 ## Python API
 
@@ -55,8 +55,10 @@ print(manifest["status"], manifest["estimates"])
 
 Two export checks run even if ordinary and strict readback pass. A failure raises `SliceError` (exit 1) and publishes **no job**, not even a `review-required` job:
 
-- `evidence.first_model_targets` records `nozzle_c` and `bed_c` at the first model extrusion. This single-tool MK4 check requires active commands for the preset's 215 °C nozzle and 60 °C bed. Configuration comments alone cannot supply a target. Leveling, priming, later changes, and shutdown are not the first model extrusion. These are commanded targets, not sensor readings.
-- `evidence.geometry` compares `input_extents_mm` to `model_span_and_top_mm`: X and Y centerline spans and the highest deposited model Z, in millimeters. Translation to the bed center does not affect spans. The check excludes travel, purge, brim, and support paths. It allows one line width at each lateral edge (1 mm total per axis) and one layer (0.2 mm) in Z. It catches gross losses such as a missing upright or shelf. Matching bounds do not prove that internal features, clearances, or dimensions survived slicing.
+- `evidence.first_model_targets` records `nozzle_c` and `bed_c` from the same first deposition that supplies `readback.json` → `metrics.gcode.nozzle_temp_c` and `bed_temp_c`. The parser must identify model deposition with active targets matching the qualified preset (215 °C and 60 °C). A delayed `;TYPE:` label does not move that check to a later extrusion. Missing or off targets count as unknown. Preheat, configuration comments and later corrections cannot substitute for matching commands at deposition. These are targets, not sensor readings.
+- `evidence.geometry` compares `input_extents_mm` to `model_span_and_top_mm`: bed-axis X/Y centerline spans and the highest deposited model Z. It excludes travel, purge, brim and support. Centering does not affect spans. Z may differ by one layer (0.2 mm).
+
+For the lateral check, the exporter finds the STL's minimum-area footprint rectangle and projects both the STL and the model paths onto its axes (`footprint_angle_deg`, `input_uv_mm`, `model_uv_mm`). It allows one line width per edge (0.5 mm for this preset), including the first-layer centerline inset and elephant-foot compensation. The same allowance projected onto each bed axis is `1 mm × (|cos θ| + |sin θ|)`. Both comparisons must pass: a rotated corner can recede farther along a bed axis, and a missing shelf can shorten a model axis without changing the bed-axis bounds. Matching spans do not prove that internal features, clearances, or dimensions survived slicing.
 
 ## Job files and reuse
 

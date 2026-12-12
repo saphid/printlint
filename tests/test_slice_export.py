@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -166,31 +167,43 @@ def test_warning_is_not_verified(tmp_path, source, engine):
     assert report["passed"] and not report["passed_strict"] and report["warnings"] > 0
 
 
+@pytest.mark.parametrize("delayed_label", [False, True])
 @pytest.mark.parametrize(("commands", "reason"), [
     (b"M140 S60\nM104 S215\nM109 S260", "nozzle target mismatch"),
     (b"M140 S60\nM104 S215\nM190 S75", "bed target mismatch"),
-    (b"M140 S60\nM104 S215\nM109 S0", "nozzle target mismatch"),
-    (b"M140 S60\nM104 S215\nM190 S0", "bed target mismatch"),
+    (b"M140 S60\nM104 S215\nM109 S0", "Unknown first model nozzle"),
+    (b"M140 S60\nM104 S215\nM190 S0", "Unknown first model bed"),
+    (b"M109 S260\nM190 S75", "nozzle target mismatch"),
     (b"M140 S60\nM104 T0 S170", "nozzle target mismatch"),
     (b"M140 S60", "Unknown first model nozzle"),
     (b"M104 S215", "Unknown first model bed"),
     (b"", "Unknown first model nozzle"),
     (b"M140 S60\nM104 T1 S215", "Unknown heater target"),
 ])
-def test_active_targets_required_even_with_correct_preset(tmp_path, source, engine, commands, reason):
+def test_active_targets_required_even_with_correct_preset(tmp_path, source, engine, commands, reason, delayed_label):
     data = engine["output"].replace(b"M140 S60\nM104 S215", commands)
-    engine["output"] = data.replace(b"G1 X50 Y50 E1", b"M104 S215\nM140 S60\nG1 X50 Y50 E1", 1)
+    correction = b"M104 S215\nM140 S60\n"
+    if delayed_label:
+        data = data.replace(b";TYPE:Perimeter\n", b"", 1)
+        correction += b";TYPE:Perimeter\n"
+    engine["output"] = data.replace(b"G1 X50 Y50 E1", correction + b"G1 X50 Y50 E1", 1)
     with pytest.raises(SliceError, match=reason):
         export_stl(source, tmp_path / "job", **SELECTION)
     assert not (tmp_path / "job").exists()
 
 
-def test_wait_targets_supersede_preheat_before_first_model_move(tmp_path, source, engine):
+@pytest.mark.parametrize("delayed_label", [False, True])
+def test_wait_targets_supersede_preheat_before_first_model_move(tmp_path, source, engine, delayed_label):
     data = engine["output"].replace(b"M140 S60\nM104 S215", b"M140 S40\nM104 T0 S170\nM109 T0 R170")
     first = b"G1 X50 Y30 E1 F300"
-    engine["output"] = data.replace(first, b"G1 E1\nG1 X30 Y30 E1\nM109 T0 R215\nM190 R60\n" + first + b"\nM104 S220\nM140 S65", 1)
+    data = data.replace(first, b"G1 E1\nG1 X30 Y30 E1\nM109 T0 R215\nM190 R60\n" + first + b"\nM104 S220\nM140 S65", 1)
+    if delayed_label:
+        data = data.replace(b";TYPE:Perimeter\n", b"", 1).replace(b"M140 S65", b"M140 S65\n;TYPE:Perimeter", 1)
+    engine["output"] = data
     manifest = export_stl(source, tmp_path / "job", **SELECTION)
-    assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": 215, "bed_c": 60}
+    metrics = json.loads((tmp_path / "job" / "readback.json").read_bytes())["metrics"]["gcode"]
+    assert metrics["nozzle_temp_c"] == 215 and metrics["bed_temp_c"] == 60
+    assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": metrics["nozzle_temp_c"], "bed_c": metrics["bed_temp_c"]}
 
 
 @pytest.mark.parametrize(("old", "new", "axis"), [(b"X50", b"X35", "X"), (b"Y50", b"Y35", "Y")])
@@ -228,6 +241,12 @@ def test_lost_top_layers_do_not_publish(tmp_path, source, engine):
     (b"M862.1 P0.4", b"", "missing M862.1"),
     (b"; prusaslicer_config = end\n", b"", "incomplete"),
     (b"G90", b"G90\x00", "ASCII"),
+    (b"M83", b"", "Unknown extrusion mode"),
+    (b"M83", b"M82", "Unsupported tool or motion mode"),
+    (b"G90", b"G91", "Unsupported tool or motion mode"),
+    (b"G90", b"T1", "Unsupported tool or motion mode"),
+    (b"M104 S215", b"M104 S215 S260", "Unknown heater target"),
+    (b"M140 S60", b"M140 S60\nM140 R75", "Unknown heater target"),
     (b"G1 X50", b"G1 X350", "G001"),
 ])
 def test_wrong_output_is_not_published(tmp_path, source, engine, old, new, reason):
@@ -383,3 +402,37 @@ def test_real_thick_fin_and_quantized_height(tmp_path, source, local_prusaslicer
     geometry = manifest["evidence"]["geometry"]
     assert geometry["input_extents_mm"] == pytest.approx([20, 20, 20.09])
     assert geometry["model_span_and_top_mm"] == pytest.approx([19.55, 19.55, 20], abs=0.02)
+
+
+@pytest.mark.parametrize("angle", [0, 15, 30, 45])
+def test_real_rotated_first_layer_foot(tmp_path, source, local_prusaslicer, angle):
+    foot = trimesh.creation.box(extents=[30, 30, 0.2]).apply_translation([0, 0, 0.1])
+    core = trimesh.creation.box(extents=[25, 25, 2]).apply_translation([0, 0, 1])
+    rotation = trimesh.transformations.rotation_matrix(math.radians(angle), [0, 0, 1])
+    foot.union(core).apply_transform(rotation).export(source)
+    manifest = export_stl(source, tmp_path / "job", **SELECTION)
+    assert manifest["status"] == "verified"
+    geometry = manifest["evidence"]["geometry"]
+    assert geometry["input_uv_mm"] == pytest.approx([30, 30], abs=0.001)
+    assert geometry["model_uv_mm"] == pytest.approx([29.1, 29.1], abs=0.01)
+
+
+@pytest.mark.parametrize("angle", [0, 45])
+def test_real_missing_shelf_blocks_publication(tmp_path, source, local_prusaslicer, angle):
+    block = trimesh.creation.box(extents=[20, 20, 2]).apply_translation([0, 0, 1])
+    shelf = trimesh.creation.box(extents=[20, 10, 0.06]).apply_translation([18, 0, 1])
+    rotation = trimesh.transformations.rotation_matrix(math.radians(angle), [0, 0, 1])
+    block.union(shelf).apply_transform(rotation).export(source)
+    with pytest.raises(SliceError, match="Model [XYUV] mismatch"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
+
+
+def test_rotated_loss_hidden_inside_bed_axis_bounds(tmp_path, source, local_prusaslicer):
+    block = trimesh.creation.box(extents=[20, 20, 2]).apply_translation([0, 0, 1])
+    shelf = trimesh.creation.box(extents=[26, 2, 0.06]).apply_translation([0, 0, 1])
+    rotation = trimesh.transformations.rotation_matrix(math.pi / 4, [0, 0, 1])
+    block.union(shelf).apply_transform(rotation).export(source)
+    with pytest.raises(SliceError, match="Model [UV] mismatch"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()

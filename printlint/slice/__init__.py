@@ -9,13 +9,15 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+import trimesh
+
 from ..check import Report
 from ..gcode import check_gcode
 from ..geometry import MAX_MESH_BYTES, MAX_MESH_FACES, load_mesh_strict, trimesh_to_manifold
 from ..profiles import resolve_profile
 from ..render import render
 from . import _prusa
-from ._evidence import verify_model, verify_output
+from ._evidence import verify_model, verify_output, verify_targets
 from ._prusa import SliceError, require
 
 __all__ = ["SliceError", "export_stl"]
@@ -26,7 +28,7 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def _prepare_model(source: Path, work: Path) -> tuple[Path, tuple[float, float, float]]:
+def _prepare_model(source: Path, work: Path) -> tuple[Path, trimesh.Trimesh]:
     if source.suffix.lower() != ".stl" or not source.is_file():
         raise SliceError("Provide one local geometry-only STL, not a project or settings file")
     with source.open("rb") as stream:
@@ -54,7 +56,7 @@ def _prepare_model(source: Path, work: Path) -> tuple[Path, tuple[float, float, 
         raise SliceError("Expected one closed solid STL")
     model = work / f"{hashlib.sha256(data).hexdigest()}.stl"
     mesh.export(model, file_type="stl")
-    return model, (float(mesh.extents[0]), float(mesh.extents[1]), float(mesh.extents[2]))
+    return model, mesh
 
 
 def _publish(work: Path, destination: Path, names: list[str]) -> None:
@@ -97,7 +99,7 @@ def export_stl(
         preset = _prusa.resolve_preset(printer, machine, process, filament)
         with tempfile.TemporaryDirectory(dir=output.parent, prefix=".printlint-") as temp:
             work = Path(temp)
-            model, extents = _prepare_model(Path(source), work)
+            model, mesh = _prepare_model(Path(source), work)
             (work / "preset.ini").write_bytes(preset)
             version = _prusa.run_slicer(work, model, timeout_s)
             gcode = work / "job.gcode"
@@ -109,7 +111,8 @@ def export_stl(
             if not report.passed:
                 errors = "; ".join(f"{item.rule}: {item.message}" for item in report.errors if not item.ok)
                 raise SliceError(f"G-code readback failed: {errors}")
-            evidence["geometry"] = verify_model(analysis, extents)
+            evidence["first_model_targets"] = verify_targets(analysis, evidence["settings"])
+            evidence["geometry"] = verify_model(analysis, mesh)
             require("readback printer", metrics["printer_model"], "MK4")
             require("readback nozzle", metrics["nozzle_diameter_mm"], 0.4)
             require("readback layer height", metrics["layer_height_mm"], 0.2)
