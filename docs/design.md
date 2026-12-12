@@ -68,14 +68,33 @@ wall sections. `brief.toml` requests the full cavity, zero seated surface gap
 (the roof rests on the rim), and a vertical removal sweep with zero permitted
 overlap and the requested clearance. The sweep samples 20 positions after
 seating, starting at a lift of at least the requested gap so the roof can clear
-the rim. It is not a continuous-motion proof. The native cavity probe samples
-depth and can underreport it, particularly with fractional floor heights.
+the rim. It is not a continuous-motion proof.
 
 ```sh
 printlint inspect first --printer mk4 --json
 printlint check first --brief first/brief.toml --strict
 printlint render first --explode -o exploded.png
 ```
+
+### Cavity measurement
+
+For a straight tray, `cavity` measures the exported mesh from the inner floor
+to the rim. It checks one rectangle in a fixed position and orientation through
+the whole depth. A shelf between two openings can reduce the usable space even
+if each opening is large enough on its own. The default `tol_mm = 0.15` applies
+once to each requested dimension. The comparison uses the unrounded depth.
+
+The probe checks pockets enclosed on the sides between consecutive mesh
+vertex heights. It excludes sealed voids and material swept by sloping faces.
+It tests both orientations along the edges of the common opening's minimum
+rotated bounding rectangle. On irregular shapes it can miss a fit at another
+angle or one that starts partway between vertex heights. The reported depth
+describes a verified space, which may be smaller than the largest possible one.
+
+The search covers up to 128 height intervals and 4,096 edges per section.
+It also limits total work across intersections. If it reaches a limit or
+cannot verify a rectangle, the check fails with no measured depth. Check
+access, assembly motion and physical fit separately.
 
 ## Python API
 
