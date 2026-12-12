@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,11 +17,13 @@ from typing import Any
 
 import numpy as np
 import trimesh
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
-from .gcode import parse_gcode
+from .gcode import GcodeAnalysis, parse_gcode
 from .geometry import load_mesh_objects_strict
 from .spec import Instance, is_gcode_path, load_submission
+
+_Font = ImageFont.ImageFont | ImageFont.FreeTypeFont
 
 PALETTE: list[tuple[float, float, float]] = [
     (0.24, 0.72, 0.94),  # sky blue
@@ -142,7 +145,9 @@ def _draw_markers(
         draw.text((tx, ty), text, fill=col)
 
 
-def _draw_header(draw: ImageDraw.ImageDraw, header: str, markers: list[Marker], pad: int, blind: bool) -> None:
+def _draw_header(
+    draw: ImageDraw.ImageDraw, header: str, markers: list[Marker], pad: int, blind: bool, *, top: int = 14, font: _Font | None = None
+) -> None:
     color = (226, 232, 240)
     counts: dict[str, int] = {}
     for mk in markers:
@@ -157,7 +162,7 @@ def _draw_header(draw: ImageDraw.ImageDraw, header: str, markers: list[Marker], 
             header += "  |  " + key
         else:
             draw.text((pad, 31), key, fill=color)
-    draw.text((pad, 14), header, fill=color)
+    draw.text((pad, top), header, fill=color, font=font)
 
 
 def _front_views(*, blind: bool, gcode: bool) -> list[tuple[str, tuple[float, float, float], tuple[float, float, float]]]:
@@ -517,6 +522,58 @@ def _build_assembled(
     return meshes, center, half_extent
 
 
+def _caption_field(value: str) -> str:
+    """Bound untrusted metadata before normalization or font measurement."""
+    text = "".join(c if c.isprintable() else " " for c in value[:160]).strip()
+    return unicodedata.normalize("NFC", text) + ("..." if len(value) > 160 else "")
+
+
+def _caption_font(text: str, size: int) -> _Font:
+    # Pillow's bundled bitmap font includes Latin-1 accents absent from its scalable font.
+    if any("\x80" <= char <= "\xff" for char in text):
+        return getattr(ImageFont, "load_default_imagefont", ImageFont.load_default)()
+    try:
+        return ImageFont.load_default(size=size)
+    except (TypeError, ImportError):  # Pillow 10.0 or a build without FreeType
+        return ImageFont.load_default()
+
+
+def _fit_label(font: _Font, text: str, width: float) -> str:
+    """Fit a sanitized field without shrinking the other text on the sheet."""
+    if isinstance(font, ImageFont.ImageFont):
+        text = text.encode("latin-1", "replace").decode("latin-1")
+    if font.getlength(text) <= width:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.getlength(text[:mid] + "...") <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + "..."
+
+
+def _draw_plate_title(draw: ImageDraw.ImageDraw, plate: GcodeAnalysis, pad: int, width: int) -> None:
+    names = [_caption_field(name) for name in plate.object_names[:4]]
+    font = _caption_font("".join(names), 14)
+    title = _fit_label(font, _caption_field(f"Plate {plate.plate_number}"), width / 3)
+    if names:
+        more = ", ..." if len(plate.object_names) > len(names) else ""
+        prefix = title + "  |  "
+        separators = ", " * (len(names) - 1) + more
+        remaining = width - font.getlength(prefix + separators)
+        # Fit short names first so longer ones can use spare room. Keep the original display order.
+        labels = [""] * len(names)
+        for count, index in enumerate(sorted(range(len(names)), key=lambda i: len(names[i]))):
+            labels[index] = _fit_label(font, names[index], remaining / (len(names) - count))
+            remaining -= font.getlength(labels[index])
+        objects = ", ".join(filter(None, labels))
+        if objects:
+            title = prefix + objects + more
+    draw.text((pad, 1), title, fill=(226, 232, 240), font=font)
+
+
 def _render_gcode(
     gcode_path: Path,
     out: Path,
@@ -560,15 +617,29 @@ def _render_gcode(
     draw = ImageDraw.Draw(canvas)
     ex = render_plate.extents_mm
     wt = f"{render_plate.filament_g:.1f} g" if render_plate.filament_g is not None else "? g"
-    title = "Blind G-code Toolpath" if blind else gcode_path.name
-    if analysis.plate_count > 1:
-        pl_name = render_plate.plate_label or f"plate_{plate_idx}"
-        title = f"{title} ({pl_name}, {plate_idx}/{analysis.plate_count})"
-    _draw_header(
-        draw,
-        f"{title}  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {render_plate.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support",
-        markers, pad, blind,
-    )
+    metrics = f"  |  {ex[0]:.1f}x{ex[1]:.1f}x{ex[2]:.1f} mm  |  {render_plate.layer_count} layers  |  {wt}  |  Blue=Model  Amber=Support"
+    title = "Blind G-code Toolpath"
+    top = 14
+    font = None
+    if not blind:
+        width = canvas.width - 2 * pad
+        filename = _caption_field(gcode_path.name)
+        label = _caption_field(render_plate.plate_label or "")
+        font = _caption_font(filename + label, 10)
+        available = width - font.getlength(metrics)
+        if render_plate.plate_label is None:
+            title = _fit_label(font, filename, available)
+        else:
+            _draw_plate_title(draw, render_plate, pad, width)
+            top = 19  # Between the plate title and the existing marker key.
+            label = _fit_label(font, label, available / 3)
+            # Only an unfiltered analysis knows the position and total, independent of the plate ID.
+            position = f"{plate_idx}/{analysis.plate_count}" if analysis.plate_count > 1 else ""
+            detail = ", ".join(filter(None, (label, position)))
+            member = f" ({detail})" if detail else ""
+            filename = _fit_label(font, filename, available - font.getlength("File " + member))
+            title = f"File {filename}{member}"
+    _draw_header(draw, title + metrics, markers, pad, blind, top=top, font=font)
 
     # Subsample evenly if huge so rendering stays snappy
     stride = max(1, len(segs) // 60_000)
