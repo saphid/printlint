@@ -19,6 +19,48 @@ def wait(root, condition):
         root.after(10)
 
 
+def test_cancel_while_the_native_folder_picker_takes_focus(monkeypatch):
+    import tkinter as tk
+    from tkinter import filedialog
+
+    from printlint.editor.dialogs import Prompt
+
+    root = tk.Tk()
+    try:
+        root.update()
+        prompt = Prompt(root, "Save project", "Choose a folder.")
+        name = prompt.entry("Name", "Field kit")
+        location = prompt.entry("Save in", "Original", browse=True)
+        saves = []
+        prompt.present("Save", lambda: saves.append(name.get()))
+        browse = prompt.controls[2]
+
+        def cancel_picker(**kwargs):
+            prompt.close()  # Escape can reach the parent before the nested picker takes focus.
+            prompt.controls[-1].invoke()
+            return ""
+
+        monkeypatch.setattr(filedialog, "askdirectory", cancel_picker)
+        browse.invoke()
+        assert prompt.window.winfo_exists() and not saves
+        assert name.get() == "Field kit" and location.get() == "Original"
+
+        def unavailable(**kwargs):
+            raise tk.TclError("Cannot show picker")
+
+        monkeypatch.setattr(filedialog, "askdirectory", unavailable)
+        browse.invoke()
+        assert "Type the folder path" in prompt.feedback.cget("text")
+        assert location.get() == "Original" and not location.instate(["disabled"])
+        monkeypatch.setattr(filedialog, "askdirectory", lambda **kwargs: "New")
+        browse.invoke()
+        assert location.get() == "New"
+        prompt.close()
+        assert not prompt.window.winfo_exists()
+    finally:
+        root.destroy()
+
+
 def test_cancel_description_and_retire_out_of_order_results(monkeypatch):
     import tkinter as tk
 

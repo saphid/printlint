@@ -72,8 +72,17 @@ class Prompt:
         self.controls.append(field)
         if browse:
             def choose() -> None:
-                folder = filedialog.askdirectory(parent=self.window, title=label, initialdir=field.get() or str(Path.home()),
-                                                 mustexist=True)
+                # The picker runs a nested event loop. Escape can still reach this prompt as focus changes.
+                self._set_busy(True)
+                self.feedback.configure(text="")
+                try:
+                    folder = filedialog.askdirectory(parent=self.window, title=label, initialdir=field.get() or str(Path.home()),
+                                                     mustexist=True)
+                except (tk.TclError, OSError, RuntimeError):
+                    self.feedback.configure(text="Could not open the folder picker. Type the folder path here.", foreground=RUST)
+                    folder = ""
+                finally:
+                    self._set_busy(False)
                 if folder:
                     field.delete(0, "end")
                     field.insert(0, folder)
@@ -108,18 +117,19 @@ class Prompt:
             if self.cancel:
                 self.cancel()
 
-    def error(self, message: str) -> None:
-        self.busy = False
+    def _set_busy(self, busy: bool) -> None:
+        self.busy = busy
         for control in self.controls:
-            control.state(["!disabled"])
+            control.state(["disabled" if busy else "!disabled"])
+
+    def error(self, message: str) -> None:
+        self._set_busy(False)
         self.feedback.configure(text=message, foreground=RUST)
         self.controls[0].focus_set()
 
     def wait(self, message: str, job: Future[T], done: Callable[[T], None]) -> None:
-        self.busy = True
+        self._set_busy(True)
         self.feedback.configure(text=message, foreground=GREEN)
-        for control in self.controls:
-            control.state(["disabled"])
 
         def finish(result: T) -> None:
             self.window.destroy()
