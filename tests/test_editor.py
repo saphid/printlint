@@ -351,11 +351,31 @@ def test_changed_after_publication_is_never_rolled_back(preview, tmp_path, monke
             newer.replace(guide)
 
     monkeypatch.setattr(model, "_rename_exclusive", edit)
-    with pytest.raises(ValueError, match="created but changed"):
+    with pytest.raises(ValueError, match="created.*verify.*Check the folder.*new name"):
         publish(preview, tmp_path, "Box")
     expected = preview.files["design/assembly.md"] + note if update == "append" else note
     assert (tmp_path / "Box/design/assembly.md").read_bytes() == expected
     assert (tmp_path / "Box/project.json").is_file()
+
+
+def test_temporary_read_error_after_publication_does_not_imply_a_change(preview, tmp_path, monkeypatch):
+    destination = tmp_path / "Box"
+    lstat = Path.lstat
+
+    def fail_once(path):
+        if path == destination and path.is_dir():
+            monkeypatch.setattr(Path, "lstat", lstat)
+            raise OSError("temporary read error")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_once)
+    with pytest.raises(ValueError, match="created.*verify.*Check the folder.*new name") as error:
+        publish(preview, tmp_path, destination.name)
+    assert "changed" not in str(error.value)
+    assert _hashes(destination) == {Path(k): hashlib.sha256(v).digest() for k, v in preview.files.items()}
+    assert reopen(destination)[1].box == preview.box
+    with pytest.raises(FileExistsError):
+        publish(preview, tmp_path, destination.name)
 
 
 def test_source_changes_mid_revision(preview, tmp_path, monkeypatch):

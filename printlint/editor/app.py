@@ -173,16 +173,43 @@ class Editor:
         bottom.pack(side="bottom", fill="x")
         status = ttk.Frame(bottom)
         status.pack(fill="x")
+        status.columnconfigure(0, weight=1)
         self.verdict = ttk.Label(status, style="Heading.TLabel")
-        self.verdict.pack(side="left")
-        self.overall = ttk.Label(status, style="Bold.TLabel", justify="right", anchor="e", wraplength=360)
-        self.overall.pack(side="right", expand=True, fill="x", padx=(12, 0))
-        self.overall.bind("<Configure>", lambda event: self.overall.configure(wraplength=event.width))
+        self.verdict.grid(row=0, column=0, sticky="w")
+        self.outside = ttk.Label(status, text="Outside with lid", style="Note.TLabel")
+        self.overall = ttk.Label(status, style="Bold.TLabel", justify="right")
+        status.bind("<Configure>", self._layout_status)
         self.next_step = _note(bottom)
         ttk.Separator(workspace).pack(side="bottom", fill="x")
         self.caption = self.drawing.caption
         self.drawing.pack(fill="both", expand=True)
         return bar
+
+    def _layout_status(self, _event: tk.Event | None = None) -> None:
+        if not self.preview:
+            return
+        available = self.overall.master.winfo_width()
+        size = dimensions(self.preview.summary["outside_mm"])
+        self.overall.configure(text=size)
+        header = self.verdict.winfo_reqwidth() + 12 + self.outside.winfo_reqwidth()
+        if header <= available:
+            self.outside.grid(row=0, column=1, sticky="e")
+            if header + 12 + self.overall.winfo_reqwidth() <= available:
+                self.overall.grid(row=0, column=2, columnspan=1, padx=(12, 0), sticky="e")
+                return
+            row = 1
+        else:
+            self.outside.grid(row=1, column=0, sticky="e")
+            row = 2
+
+        # Give the measurements the full row. Tk's automatic wrapping can split
+        # a number or even the two letters of "mm" despite nonbreaking spaces.
+        if self.overall.winfo_reqwidth() > available:
+            length, width, height = size.split(" × ")
+            self.overall.configure(text=f"{length} × {width}\n× {height}")
+            if self.overall.winfo_reqwidth() > available:
+                self.overall.configure(text=f"{length}\n× {width}\n× {height}")
+        self.overall.grid(row=row, column=0, columnspan=2, padx=0, sticky="e")
 
     def _focus(self) -> None:
         self.entries[0].focus_set()
@@ -252,6 +279,8 @@ class Editor:
         self.save_button.state(["disabled"])
         self.details.state(["disabled"])
         self.caption.configure(text="")
+        self.outside.grid_remove()
+        self.overall.grid_remove()
         self.overall.configure(text="")
         self.next_step.configure(text="")
 
@@ -321,8 +350,6 @@ class Editor:
         self.preview = result
         self.details.state(["!disabled"])
         self._view()
-        size = dimensions(result.summary["outside_mm"]).replace(" ", "\N{NO-BREAK SPACE}")
-        self.overall.configure(text=f"Outside with lid   {size}")
         if result.passed:
             edit = changes(self.source.box, result.box) if self.source else ""
             if not self.source or edit:
@@ -335,6 +362,7 @@ class Editor:
             self.verdict.configure(text="Geometry failed", foreground=RUST)
             action = "Try a wider base or a shorter box." if failure["rule"] == "P003" else "Review the checks and revise."
             self.next_step.configure(text=f"{failure['rule']}  ·  {failure['message']}  {action}".replace("—", "-"))
+        self._layout_status()
 
     def _view(self) -> None:
         if self.preview:

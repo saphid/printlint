@@ -219,3 +219,50 @@ def test_inside_dimensions_stay_complete_when_space_or_font_changes():
         ]
     finally:
         root.destroy()
+
+
+def test_outside_dimensions_keep_digits_and_units_together_when_resizing():
+    import tkinter as tk
+    from tkinter import font, ttk
+
+    from printlint.editor import model
+    from printlint.editor.app import Editor
+
+    root = tk.Tk()
+    editor = Editor(root)
+    try:
+        # Match a scaled laptop heading independently of the test display's DPI.
+        family = font.nametofont("TkDefaultFont").actual("family")
+        ttk.Style(root).configure("Bold.TLabel", font=(family, -22, "bold"))
+        unwrapped = ttk.Label(root, style="Bold.TLabel")
+        editor.drawing.mode.set("Inside")
+        for inside in (
+            ("127.0625", "107.0625", "25"), ("157.75", "107.75", "25"),
+            ("127.125", "107.875", "26.125"), ("127.123456789", "107.123456789", "25.123456789"),
+        ):
+            preview = model.build(model.parse((*inside, "2", "8", ".3"), "generic"))
+            editor._load(preview.box, preview=preview)
+            expected = model.dimensions(preview.summary["outside_mm"])
+            for width in (840, 995, 1024, 1220, 995):
+                root.geometry(f"{width}x590")
+                root.update()
+                size = editor.overall
+                text = size.cget("text")
+                assert text.replace("\n× ", " × ") == expected
+                unwrapped.configure(text=expected)
+                if unwrapped.winfo_reqwidth() <= size.master.winfo_width():
+                    assert text == expected
+                unwrapped.configure(text=text)
+                assert size.winfo_width() >= unwrapped.winfo_reqwidth()
+                assert size.winfo_height() >= unwrapped.winfo_reqheight()
+                for label in (editor.verdict, editor.outside, size):
+                    assert label.winfo_ismapped() and label.winfo_width() >= label.winfo_reqwidth()
+                    assert label.winfo_height() >= label.winfo_reqheight()
+                    assert label.winfo_y() + label.winfo_height() <= label.master.winfo_height()
+                assert editor.drawing.photo and editor.caption.winfo_ismapped()
+        editor.values[1].set("")
+        root.update()
+        assert not editor.outside.winfo_ismapped() and not editor.overall.winfo_ismapped()
+    finally:
+        editor.workers.shutdown(cancel_futures=True)
+        root.destroy()

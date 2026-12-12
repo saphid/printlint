@@ -74,15 +74,21 @@ Choose **Revert** to discard unsaved measurements after confirmation.
   choose another name. If the drive cannot make this move safely, try a local
   drive. For a revision, reopen a copy of the original there first. An abrupt
   shutdown can leave a temporary folder with a name starting with `.printlint-`.
-- If the new folder changes before the editor confirms the save, check that
-  folder before retrying. The editor leaves it intact. You can still save
-  the draft under another name.
+- If the editor creates a folder but cannot verify it, check the folder
+  before retrying. The editor leaves it intact. You can still save the
+  draft under another name.
 - If the source moves or changes, reopen the intact folder at its current
   location. Choose **Keep as new** to check the measurements as a fresh design.
 - Use a trusted local folder. Opening a fitted box checks the recorded file
   hashes and reproduces the design with this build. A different generator or
   renderer can produce different files. If the evidence differs, restore the
   intact project and use the matching build. The hashes cannot prove authorship.
+- To run fresh checks on an older project whose measurements you trust,
+  run `printlint project Rechecked --from Original` from its parent folder.
+  Replace `Original` with the saved folder name and choose an unused name for
+  `Rechecked`. Open the new folder and review the regenerated parts and checks.
+  The [project command](project.md#revise-without-overwriting) leaves the
+  original intact. Jobs and fit confirmations stay with the original.
 - Use the [project workflow](project.md) for Folio or a project with jobs.
   The editor leaves those folders alone. The read-only Python entry point is
   `printlint.project.inspection.inspect_design(path)`. It returns the box and

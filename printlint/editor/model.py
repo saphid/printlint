@@ -229,5 +229,5 @@ def publish(preview: Preview, parent: Path, name: str, source: SavedDesign | Non
         )
         published.verify()
     except (OSError, ValueError) as error:
-        raise ValueError(f"'{name}' was created but changed before confirmation. Check the folder or save under a new name.") from error
+        raise ValueError(f"'{name}' was created, but the editor could not verify it. Check the folder or save under a new name.") from error
     return published
