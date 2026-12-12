@@ -185,7 +185,10 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _ORIENT = re.compile(r"printlint orient ")
 _REPORT_FIELD = re.compile(r'(?P<field>"fix"\s*:\s*)(?=")|printlint orient ')
-_SHELL_ARG = re.compile(r'''(?P<option>--[\w-]+=)?(?P<arg>'(?:'"'"'|''|[^'])*+'|"[^"]*+"|(?:\\[ \t]|[^\s'"])++)''')
+_SHELL_PART = re.compile(r''' '(?:'"'"'|''|[^'])*+' | "[^"]*+" | (?:\\[ \t](?!-{1,2}[\w-]+(?:[=\s]|$))|[^\s'"])++ ''', re.VERBOSE)
+_PATH_ROOT = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/)")
+_WORD_GAP = re.compile(r"[ \t]++(?=[^\s-])")
+_OPTION_PREFIX = re.compile(r"--[\w-]+=")
 # An absolute path: /a/b, ~/a/b, C:\a\b, C:/a/b or \\server\share\b, not preceded by a word character (so ``g/cm^3`` and
 # ``height/width`` stay), not the ``//`` of a web URL and not ``+/-`` or a spaced `` / `` in prose. Folder names may hold
 # spaces, dots and punctuation (``Jane O'Brien``, ``Smith, John``, ``Prints v1.2 (old)``), so a folder runs to the next
@@ -193,6 +196,7 @@ _SHELL_ARG = re.compile(r'''(?P<option>--[\w-]+=)?(?P<arg>'(?:'"'"'|''|[^'])*+'|
 # punctuation, so ``/a/x.stl, score 9/10`` and ``['/a/x.stl', '/b/y.stl']`` keep their prose. Keeps only the last
 # component. When unsure it cuts too much, never too little: the user sees every field before submitting.
 _FILE_END = r"\.(?:stl|3mf|obj|ply|step|stp|gcode|toml|json|png|jpe?g|txt|log|zip|py|scad|md|csv)(?=[\s,;)\]'\"]|$)"
+_COMMAND_FILE = re.compile(_FILE_END + r"\Z", re.IGNORECASE)
 _DIR = rf"(?:(?!{_FILE_END})[^\n\\/:\"])*[^\s\\/:\"]"
 _ABS_PATH_RE = re.compile(
     rf"(?<![\w.~/\\])(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?=[\w~.$@]))(?:{_DIR}[\\/])*([^\s\\/:'\"()\[\],;]*)",
@@ -238,6 +242,43 @@ def _basename(path: str) -> str:
     return name or path
 
 
+def _command_word(text: str, start: int) -> tuple[str, int]:
+    """Join adjacent quoted and bare segments before interpreting any path separators."""
+    parts: list[str] = []
+    while start < len(text) and not text[start].isspace():
+        match = _SHELL_PART.match(text, start)
+        if not match or text.startswith("<redacted>", start):
+            raise ValueError("incomplete command")
+        token = match[0]
+        if token[0] == "'":
+            parts.append(token[1:-1].replace("'\"'\"'", "'").replace("''", "'"))
+        elif token[0] == '"':
+            parts.append(token[1:-1])
+        else:
+            parts.append(token.replace("\\ ", " ").replace("\\\t", "\t"))
+        start = match.end()
+    if not parts:
+        raise ValueError("missing argument")
+    return "".join(parts), start
+
+
+def _command_value(text: str, start: int) -> tuple[str, int]:
+    """Accept pasted absolute paths with spaces, never extending them across options."""
+    word, end = _command_word(text, start)
+    if not _PATH_ROOT.match(text, start):
+        return word, end
+    pieces = [word]
+    while gap := _WORD_GAP.match(text, end):
+        if _COMMAND_FILE.search(word) or _basename(word).lower() in ("printlint", "printlint.exe"):
+            break
+        word, stop = _command_word(text, gap.end())
+        if word.startswith("-"):
+            break
+        pieces.extend((gap[0], word))
+        end = stop
+    return "".join(pieces), end
+
+
 def _command_args(text: str, start: int) -> tuple[list[str], str, int]:
     """Read complete arguments, including quoted newlines, before shortening either path."""
     args: list[str] = []
@@ -247,25 +288,16 @@ def _command_args(text: str, start: int) -> tuple[list[str], str, int]:
             display.append(text[start])
             start += 1
             continue
-        match = _SHELL_ARG.match(text, start)
-        if not match or text.startswith("<redacted>", start):
-            raise ValueError("incomplete command")
-        option = match["option"] or ""
-        token = match["arg"]
-        end = match.end()
-        if token[0] in "'\"":
-            if end < len(text) and not text[end].isspace() and text[end] not in ").,;":
-                raise ValueError("ambiguous quoted argument")
-            body = token[1:-1]
-            value = body.replace("'\"'\"'", "'").replace("''", "'") if token[0] == "'" else body
-            display.append(option + token[0] + _basename(body) + token[0])
+        prefix = _OPTION_PREFIX.match(text, start)
+        option = prefix[0] if prefix else ""
+        start += len(option)
+        value, end = _command_value(text, start)
+        token = text[start:end]
+        quoted = token.rstrip(").,;")
+        if token[0] in "'\"" and _SHELL_PART.fullmatch(quoted):
+            display.append(option + token[0] + _basename(quoted[1:-1]) + token[0] + token[len(quoted):])
         else:
-            absolute = _ABS_PATH_RE.match(text, match.start("arg"))
-            if absolute and absolute.end() > end:
-                token = absolute[0]
-                end = absolute.end()
-            value = token.replace("\\ ", " ")
-            display.append(option + _basename(token))
+            display.append(option + (shlex.quote(_basename(value)) if _looks_like_path(value) else token))
         args.append(option + value)
         start = end
     return args, "".join(display), start

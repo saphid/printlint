@@ -600,6 +600,63 @@ def test_mcp_command_paths_with_spaces_are_cut_exactly_everywhere(monkeypatch: p
     assert sc["fields"]["description"] == "my part.stl is fine"
 
 
+@pytest.mark.parametrize("directory", [False, True])
+def test_mcp_command_words_match_the_cli_cache(tmp_path, monkeypatch, capsys, directory):
+    monkeypatch.chdir(tmp_path)
+    folder = Path("models")
+    folder.mkdir()
+    part = folder / "test piece.stl"
+    shutil.copyfile(OWL, part)
+    flags = ["--printer", "a1mini"]
+    if directory:
+        Path("settings").mkdir()
+        Path("settings/setup.toml").write_text("", encoding="utf-8")
+        flags.extend(["--profile", "settings/setup.toml"])
+        target = folder.resolve().as_posix()
+        spellings = [target.replace(" ", "\\ "), f'"{target}"', "./models"]
+        expected = "printlint check models --printer a1mini --profile setup.toml"
+    else:
+        target = part.as_posix()
+        spellings = ['models/"test piece.stl"', "models/'test piece.stl'", '"models"/test\\ piece.stl', 'models/test" piece".stl']
+        expected = "printlint check 'test piece.stl' --printer a1mini"
+    assert main(["check", target, *flags]) == 1
+    report = capsys.readouterr().out
+    cached = json.loads((feedback.cache_dir() / feedback.LAST_CHECK_FILE).read_text(encoding="utf-8"))
+    assert cached["command"] == expected
+    for spelling in spellings:
+        command = " ".join(["printlint", "check", spelling, *flags])
+        result = _mcp({"command": command, "output": report})
+        draft = result["structuredContent"]
+        assert json.loads(result["content"][0]["text"]) == draft
+        assert draft["fields"]["command"] == _query(draft["url"])["command"] == cached["command"], spelling
+
+
+@pytest.mark.parametrize("folder", ["C:\\Test Models\\batch\\", r"\\share\job\Test Models\batch", "/data/Test Models/batch"])
+def test_unquoted_folder_stops_before_flags(folder):
+    command = f"printlint check {folder} --printer a1 --profile settings/setup.toml"
+    draft = _mcp({"command": command})["structuredContent"]
+    assert draft["fields"]["command"] == _query(draft["url"])["command"] == "printlint check batch --printer a1 --profile setup.toml"
+
+
+def test_mixed_quoting_in_feedback_remedies():
+    fix = '''printlint orient models/"test piece.stl" --printer a1 -o 'new models'/copy.stl'''
+    draft = _mcp({"output": json.dumps({"fix": fix})})["structuredContent"]
+    expected = "printlint orient 'test piece.stl' --printer a1 -o copy.stl"
+    assert json.loads(draft["fields"]["output"]) == json.loads(_query(draft["url"])["output"]) == {"fix": expected}
+
+
+@pytest.mark.parametrize("separator", [" ", "="])
+def test_profile_before_model_preserves_both_arguments(separator):
+    command = rf"printlint check --profile{separator}/settings/setup.toml Test\ -\ Models/part.stl"
+    draft = _mcp({"command": command})["structuredContent"]
+    assert draft["fields"]["command"] == _query(draft["url"])["command"] == f"printlint check --profile{separator}setup.toml part.stl"
+
+
+def test_mcp_incomplete_word_is_redacted():
+    draft = _mcp({"command": 'printlint check models/"test piece.stl'})["structuredContent"]
+    assert draft["fields"]["command"] == _query(draft["url"])["command"] == "<redacted>"
+
+
 @pytest.mark.parametrize(
     "command",
     [r"printlint check C:\Clients\AcmeCorp\Secret\bracket.stl", r"printlint check \\fileserver\acme-share\bracket.stl",
