@@ -3,6 +3,7 @@
 import math
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 from ..gcode import _NUM_RE, _PRINTING_OBJ_RE, _classify_feature
 from ..gcode.parser import _LABEL_ID_RE, _LAYER_Z_MARKER_RE
@@ -28,6 +29,7 @@ class ModelTargets:
     relative_e: bool = False
     in_model: bool = False
     deposited: bool = False
+    _declaration: Literal["selected", "named"] | None = None
 
     def marker(self, line: str) -> None:
         # Once a layer or object starts, even the first feature label can be
@@ -50,6 +52,17 @@ class ModelTargets:
         return f"{where}, line {number}"
 
     def command(self, opcode: str, command: str, number: int) -> None:
+        if not self.in_model:
+            # A closed S0 / A<file> / S-1 just names the object, even after M83.
+            # Any other command inside the selection starts the model immediately.
+            if self._declaration == "selected" and command.startswith("M486 A"):
+                self._declaration = "named"
+            elif self._declaration == "named" and command == "M486 S-1":
+                self._declaration = None
+            elif self._declaration is not None:
+                self.in_model = True
+            elif command == "M486 S0":
+                self._declaration = "selected"
         if opcode.startswith(("M104", "M109", "M140", "M190")):
             self._heater(command, number)
         elif not _OPCODE.fullmatch(opcode) or _SECOND_COMMAND.search(command, len(opcode)):
@@ -58,7 +71,7 @@ class ModelTargets:
             self.relative_e = True
         elif opcode in ("M82", "G91") or (opcode.startswith("T") and opcode != "T0"):
             raise SliceError(f"Unsupported tool or motion mode at {self._location(number)}")
-        elif opcode == "M624" or (command == "M486 S0" and self.relative_e):
+        elif opcode == "M624":
             self.in_model = True
         elif opcode in ("G0", "G1", "G2", "G3", "G28", "G92"):
             self._motion(opcode, command[len(opcode):], number)

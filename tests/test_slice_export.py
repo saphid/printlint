@@ -249,14 +249,28 @@ def test_active_targets_before_first_feature_label(tmp_path, source, engine, mar
     assert not (tmp_path / "job").exists()
 
 
-@pytest.mark.parametrize("move", [b"G1 X30.2 E.01", b"G2 X30.2 I.05 E.01", b"G3 I.05 E.01"])
-def test_deposition_before_all_model_markers(tmp_path, source, engine, move):
+@pytest.mark.parametrize("prior_deposit", [False, True])
+@pytest.mark.parametrize("move", [b"G0 X30.2 E.01", b"G1 X30.2 E.01", b"G2 X30.2 I.05 E.01", b"G3 I.05 E.01"])
+def test_deposition_before_all_model_markers(tmp_path, source, engine, move, prior_deposit):
     first = b";Z:0.2\n;TYPE:Perimeter"
-    early = [b";TYPE:Custom", b"G0 X30 Y30 Z0.2 F6000", b"G1 X30.1 E.01", b"M140 S45", move, b"M140 S60"]
+    approach = b"G1 X30.1 E.01" if prior_deposit else b"G0 X30.1"
+    early = [b";TYPE:Custom", b"G0 X30 Y30 Z0.2 F6000", approach, b"M140 S45", move, b"M140 S60"]
     engine["output"] = engine["output"].replace(first, b"\n".join([*early, first]), 1)
-    with pytest.raises(SliceError, match="bed target mismatch.*layer 1"):
+    with pytest.raises(SliceError, match="bed target mismatch.*layer 1") as exc:
         export_stl(source, tmp_path / "job", **SELECTION)
+    assert ("first model" in str(exc.value)) == (not prior_deposit)
     assert not (tmp_path / "job").exists()
+
+
+@pytest.mark.parametrize("delayed", [b";TYPE:Perimeter\n", b";Z:0.2\n;TYPE:Perimeter\n"])
+def test_correct_first_moves_can_precede_their_labels(tmp_path, source, engine, delayed):
+    # Keep the MK4 startup label and split the first edge into three strokes.
+    data = engine["output"].replace(b"G90\n", b";TYPE:Custom\nG90\n", 1)
+    strokes = b"G1 X30.1 E.005 F300\nG1 X30.2 E.005\n" + delayed + b"G1 X50 Y30 E.99"
+    engine["output"] = data.replace(delayed, b"", 1).replace(b"G1 X50 Y30 E1 F300", strokes, 1)
+    manifest = export_stl(source, tmp_path / "job", **SELECTION)
+    assert manifest["status"] == "verified"
+    assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": 215, "bed_c": 60}
 
 
 def test_startup_purge_in_front_of_the_bed_is_not_model_deposition(tmp_path, source, engine):
@@ -265,6 +279,39 @@ def test_startup_purge_in_front_of_the_bed_is_not_model_deposition(tmp_path, sou
     engine["output"] = engine["output"].replace(first, purge + first, 1)
     manifest = export_stl(source, tmp_path / "job", **SELECTION)
     assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": 215, "bed_c": 60}
+
+
+@pytest.mark.parametrize("after_m83", [False, True])
+@pytest.mark.parametrize("lower_during", ["purge", "first deposit"])
+def test_closed_declaration_does_not_start_the_model(tmp_path, source, engine, after_m83, lower_during):
+    data = engine["output"]
+    name = next(line for line in data.splitlines(keepends=True) if line.startswith(b"M486 A"))
+    declaration = b"M486 S0\n" + name + b"M486 S-1\n"
+    before = b"G28\n" if after_m83 else b"M862.3"
+    data = data.replace(name, b"").replace(before, declaration + before, 1)
+    purge = b"G0 E7 X15 Z0.2 F500"
+    data = data.replace(b";Z:0.2", b";TYPE:Custom\nG0 X0 Y-4 Z15 F4800\n" + purge + b"\n;Z:0.2", 1)
+    move = purge if lower_during == "purge" else b"G1 X50 Y30 E1 F300"
+    engine["output"] = data.replace(move, b"M104 S170\n" + move + b"\nM109 S215", 1)
+    if lower_during == "purge":
+        manifest = export_stl(source, tmp_path / "job", **SELECTION)
+        assert manifest["status"] == "verified"
+        assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": 215, "bed_c": 60}
+    else:
+        with pytest.raises(SliceError, match="first model nozzle target mismatch.*layer 1"):
+            export_stl(source, tmp_path / "job", **SELECTION)
+        assert not (tmp_path / "job").exists()
+
+
+@pytest.mark.parametrize("boundary", [
+    b"M486 S0", b"M486 S0\nG0 X1\nM486 S-1", b";LAYER_CHANGE", b";TYPE:Perimeter", b"M486 S0\n;LAYER_CHANGE\nM486 S-1",
+])
+def test_off_bed_extrusion_after_model_start_still_counts(tmp_path, source, engine, boundary):
+    moves = b"G0 X0 Y-4 Z0.2\nM104 S170\n" + boundary + b"\nG0 X15 E7 F500\nM109 S215\n"
+    engine["output"] = engine["output"].replace(b";Z:0.2", moves + b";Z:0.2", 1)
+    with pytest.raises(SliceError, match="first model nozzle target mismatch.*layer 1"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
 
 
 def test_heater_changes_during_travel_prime_and_wipe(tmp_path, source, engine):
