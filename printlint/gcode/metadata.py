@@ -230,10 +230,8 @@ def _parse_slice_info_xml(raw_bytes: bytes) -> tuple[dict[int, _SlicePlateMeta],
             except ValueError:
                 plate_idx = None
 
-        has_model_id_key = "printer_model_id" in meta_map
         model_id = _clean_meta_str(meta_map.get("printer_model_id"))
         model_name = _clean_meta_str(meta_map.get("printer_model"))
-        dropped_id = (has_model_id_key and model_id is None) or (not has_model_id_key and model_name is None)
 
         nozzle = _parse_first_float(meta_map.get("nozzle_diameters") or meta_map.get("nozzle_diameter"))
         pred_s = _try_float(meta_map.get("prediction"))
@@ -270,7 +268,7 @@ def _parse_slice_info_xml(raw_bytes: bytes) -> tuple[dict[int, _SlicePlateMeta],
             prediction_s=pred_s if (pred_s is not None and pred_s > 0) else None,
             weight_g=weight_g if (weight_g is not None and weight_g >= 0) else None,
             filaments=tuple(fils),
-            dropped_printer_model_id=dropped_id,
+            dropped_printer_model_id=model_id is None,
             object_names_by_id=tuple(objs),
         )
         ordered.append(pm)

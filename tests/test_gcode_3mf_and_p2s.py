@@ -376,6 +376,29 @@ def test_slice_records_follow_indices_before_positional_fallback(tmp_path, metad
     assert [parse_gcode(archive, plate=number).printer_model_id for number in (1, 2)] == ["N1", "C12"]
 
 
+@pytest.mark.parametrize("model_id", [None, "", "  ", "N1"])
+def test_named_slice_record_requires_a_printer_id(tmp_path, model_id):
+    header = _make_box_gcode(header_comments=["; printer_model = Bambu Lab A1 mini"])
+    plain = tmp_path / "single.gcode"
+    plain.write_text(header)
+    assert check(plain, printer="a1mini").passed_strict
+    record = '<metadata key="printer_model" value="Bambu Lab A1 mini"/>'
+    if model_id is not None:
+        record += f'<metadata key="printer_model_id" value="{model_id}"/>'
+    archive = _write_3mf(
+        tmp_path / "named.gcode.3mf", {"Metadata/plate_1.gcode": header}, slice_info_xml=f"<config><plate>{record}</plate></config>"
+    )
+    report = check(archive, printer="a1mini")
+    assert report.passed and report.passed_strict is (model_id == "N1")
+    warnings = [row for row in report.warnings if not row.ok]
+    if model_id != "N1":
+        warning, = warnings
+        assert warning.rule == "G008" and "printer_model_id" in warning.message
+        assert "A1 mini" in warning.plain
+    else:
+        assert not warnings
+
+
 def test_g008_printer_mismatch_dropped_id_nozzle_and_material_drift(tmp_path):
     # 1. Printer mismatch: sliced for P1S (C12), checked against explicit --printer p2s -> error!
     p1s_xml = """<?xml version="1.0" encoding="UTF-8"?>
