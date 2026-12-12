@@ -370,6 +370,66 @@ def test_orient_report_paths(folder: str, quote: str, seat: bool, monkeypatch: p
     assert "Kit" not in json.dumps(draft) and expected in _query(draft["url"])["output"]
 
 
+@pytest.mark.parametrize("seat", [False, True])
+@pytest.mark.parametrize("encoding", ["plain", "json", "line"])
+def test_feedback_report_formats(tmp_path, monkeypatch, capsys, seat, encoding):
+    folder = "Sample\nFolder/" if encoding == "plain" else "Team O'Clock/Folder/"
+    target = folder + "part.stl"
+    output = folder + ("part_on_bed.stl" if seat else "part_oriented.stl")
+    flags = (" --seat" if seat else "") + " --printer a1mini"
+    quoted = ["'" + path.replace("'", "'\"'\"'") + "'" for path in (target, output)]
+    fix = f"printlint orient {quoted[0]}{flags} -o {quoted[1]}"
+    report = f"FAIL P003 part.stl: contact\n     Fix: {fix}\n"
+    if encoding != "plain":
+        report = json.dumps({"findings": [{"fix": fix}]}, indent=2)
+        if encoding == "line":
+            report = next(line for line in report.splitlines() if "orient" in line)
+    feedback.save_last_check(["check", target], report)
+    cache = feedback.cache_dir() / feedback.LAST_CHECK_FILE
+    saved = json.loads(cache.read_text(encoding="utf-8"))
+    texts = [saved["output"]]
+    cache.write_text(json.dumps(dict(saved, output=report)), encoding="utf-8")
+    for index, (options, piped) in enumerate([(["--last"], ""), ([], report), ([], report + "\nmore")]):
+        monkeypatch.setattr(feedback, "_read_stdin", lambda text=piped: text)
+        destination = tmp_path / f"report-{index}.txt"
+        assert main(["feedback", "--no-open", "--save-output", str(destination), *options]) == 0
+        preview = capsys.readouterr().out
+        fields = _query(preview.splitlines()[-1])
+        assert bool(fields.get("command")) == (bool(options) or piped == report)
+        texts.extend([preview, fields["output"], destination.read_text(encoding="utf-8")])
+    draft = _mcp({"output": report})["structuredContent"]
+    texts.extend([draft["fields"]["output"], _query(draft["url"])["output"]])
+    for text in texts:
+        assert not any(word in text for word in ("Sample", "Folder", "Team", "Clock"))
+        assert "part.stl" in text and output.split("/")[-1] in text and flags in text
+
+
+def test_saved_output_scrubs_fixes_beyond_the_preview(tmp_path, monkeypatch, capsys):
+    fix = "printlint orient 'Team O'\"'\"'Clock/part.stl' -o 'Team O'\"'\"'Clock/copy.stl'"
+    report = json.dumps({"summary": "x" * feedback.MAX_URL_CHARS, "findings": [{"fix": fix}]}, indent=2)
+    monkeypatch.setattr(feedback, "_read_stdin", lambda: report)
+    destination = tmp_path / "report.txt"
+    assert main(["feedback", "--no-open", "--save-output", str(destination)]) == 0
+    preview = capsys.readouterr().out
+    assert "copy.stl" not in _query(preview.splitlines()[-1])["output"]
+    saved = json.loads(destination.read_text(encoding="utf-8"))
+    assert saved["findings"][0]["fix"] == "printlint orient 'part.stl' -o 'copy.stl'"
+
+
+@pytest.mark.parametrize("root", ["C:\\", "\\\\server\\share\\", ""])
+def test_feedback_quoted_command_arguments(root):
+    target = root + "Team O''Clock\\$Build\\part.stl"
+    command = f"printlint check '{target}' --printer a1mini"
+    draft = _mcp({"command": command})["structuredContent"]
+    assert draft["fields"]["command"] == _query(draft["url"])["command"] == "printlint check part.stl --printer a1mini"
+
+
+@pytest.mark.parametrize("fragment", ["<redacted>", "'incomplete"])
+def test_feedback_drops_ambiguous_command_tails(fragment):
+    text = f"FAIL P003 part.stl\nFix: printlint orient {fragment}\nFolder/part.stl' -o 'Folder/out.stl'"
+    assert "Folder" not in feedback.scrub_text(text)
+
+
 def test_cache_scrubs_before_writing_and_rejects_legacy_data(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("USERNAME", "testmaker")
     monkeypatch.setenv("COMPUTERNAME", "deskbox")

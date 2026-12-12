@@ -159,7 +159,8 @@ def load_last_check(max_age: int = MAX_CACHE_AGE) -> SavedCheck | None:
         if not all(isinstance(value, str) for value in (check.output, check.command, check.digest)):
             return None
         if len(check.output) <= MAX_STORED_OUTPUT_CHARS and len(check.command) <= MAX_COMMAND_CHARS:
-            return check
+            command, paths = scrub_external_command(check.command)
+            return SavedCheck(command, scrub_text(check.output, paths), check.digest, check.created)
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
     return None
@@ -182,8 +183,9 @@ def format_hint() -> str:
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
-_ORIENT_ARGS = re.compile(r"(?<=printlint orient )[^\n]+")
-_SHELL_ARG = re.compile(r'''('(?:'"'"'|''|[^'\n])*'|"[^"\n]*"|[^\s'"]+)|['"].*''')
+_ORIENT = re.compile(r"printlint orient ")
+_REPORT_FIELD = re.compile(r'(?P<field>"fix"\s*:\s*)(?=")|printlint orient ')
+_SHELL_ARG = re.compile(r'''(?P<option>--[\w-]+=)?(?P<arg>'(?:'"'"'|''|[^'])*+'|"[^"]*+"|(?:\\[ \t]|[^\s'"])++)''')
 # An absolute path: /a/b, ~/a/b, C:\a\b, C:/a/b or \\server\share\b, not preceded by a word character (so ``g/cm^3`` and
 # ``height/width`` stay), not the ``//`` of a web URL and not ``+/-`` or a spaced `` / `` in prose. Folder names may hold
 # spaces, dots and punctuation (``Jane O'Brien``, ``Smith, John``, ``Prints v1.2 (old)``), so a folder runs to the next
@@ -236,14 +238,58 @@ def _basename(path: str) -> str:
     return name or path
 
 
-def _orient_arg(match: re.Match[str]) -> str:
-    """Shorten every path token independently of the options between input and output."""
-    token = match[1]
-    if token is None:
-        return "<redacted>"
-    if token[0] in "'\"":
-        return token[0] + _basename(token[1:-1]) + token[0]
-    return _basename(token)
+def _command_args(text: str, start: int) -> tuple[list[str], str, int]:
+    """Read complete arguments, including quoted newlines, before shortening either path."""
+    args: list[str] = []
+    display: list[str] = []
+    while start < len(text) and text[start] != "\n":
+        if text[start] in " \t":
+            display.append(text[start])
+            start += 1
+            continue
+        match = _SHELL_ARG.match(text, start)
+        if not match or text.startswith("<redacted>", start):
+            raise ValueError("incomplete command")
+        option = match["option"] or ""
+        token = match["arg"]
+        end = match.end()
+        if token[0] in "'\"":
+            if end < len(text) and not text[end].isspace() and text[end] not in ").,;":
+                raise ValueError("ambiguous quoted argument")
+            body = token[1:-1]
+            value = body.replace("'\"'\"'", "'").replace("''", "'") if token[0] == "'" else body
+            display.append(option + token[0] + _basename(body) + token[0])
+        else:
+            absolute = _ABS_PATH_RE.match(text, match.start("arg"))
+            if absolute and absolute.end() > end:
+                token = absolute[0]
+                end = absolute.end()
+            value = token.replace("\\ ", " ")
+            display.append(option + _basename(token))
+        args.append(option + value)
+        start = end
+    return args, "".join(display), start
+
+
+def _scrub_remedies(text: str, *, decoded: bool = False) -> str:
+    """Decode JSON fix fields (including standalone lines) before reading their commands."""
+    if "printlint orient " not in text:
+        return text
+    pattern = _ORIENT if decoded else _REPORT_FIELD
+    chunks: list[str] = []
+    start = 0
+    while match := pattern.search(text, start):
+        chunks.append(text[start:match.end()])
+        try:
+            if match.lastgroup == "field":
+                fix, start = json.JSONDecoder().raw_decode(text, match.end())
+                chunks.append(json.dumps(_scrub_remedies(fix, decoded=True)))
+            else:
+                _, display, start = _command_args(text, match.end())
+                chunks.append(display)
+        except ValueError:
+            return "".join(chunks) + "<redacted>"
+    return "".join(chunks) + text[start:]
 
 
 @lru_cache(maxsize=1)
@@ -271,7 +317,7 @@ def scrub_text(text: str, known_paths: list[str] | None = None) -> str:
     """Remove paths and identity from free text: known paths -> file name, home -> ``~``, other absolute paths -> file
     name, then the user name and computer name -> ``<user>`` / ``<computer>``."""
     text = _CONTROL_RE.sub("", _ANSI_RE.sub("", text))
-    text = _ORIENT_ARGS.sub(lambda match: _SHELL_ARG.sub(_orient_arg, match[0]), text)
+    text = _scrub_remedies(text)
     for p in sorted(known_paths or [], key=len, reverse=True):
         if _looks_like_path(p):
             try:
@@ -311,6 +357,19 @@ def scrub_command(argv: list[str]) -> str:
         out[0] = "printlint"
     cmd = scrub_text(shlex.join(out), [])
     return cmd if len(cmd) <= MAX_COMMAND_CHARS else cmd[: MAX_COMMAND_CHARS - 4] + " ..."
+
+
+def scrub_external_command(raw: str) -> tuple[str, list[str]]:
+    """Return a basename-only command and the original paths to remove from other fields."""
+    raw = raw.strip()
+    try:
+        args, _, end = _command_args(raw, 0)
+    except ValueError:
+        return "<redacted>", []
+    if end != len(raw):
+        return "<redacted>", []
+    paths = [arg.partition("=")[2] if arg.startswith("--") else arg for arg in args]
+    return scrub_command(args), paths
 
 
 def strip_hint(text: str) -> str:
