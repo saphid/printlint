@@ -264,7 +264,7 @@ def check(
     # allow zero-manifest auto-discovery for single mesh files or zero-brief ad-hoc checks.
     require_manifest = (brief is not None) and target.is_dir()
     try:
-        sub = load_submission(target, require_manifest=require_manifest)
+        sub = load_submission(target, require_manifest=require_manifest, require_assembly=eff_brief.requires_assembly)
     except (SpecError, ValueError) as e:
         return Report([Finding("M000", False, str(e), tier=1)])
 
@@ -307,7 +307,7 @@ def check(
                 return Report([Finding("S000", False, f"requested slicer '{slicer}' failed to slice submission", tier=2)])
 
     findings = run_rules(ctx)
-    if ctx.meshes:
+    if ctx.meshes or eff_brief.requires_assembly:
         findings += run_probes(ctx)
     if do_rebuild:
         findings.append(rebuild(ctx))

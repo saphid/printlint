@@ -1,0 +1,17 @@
+{
+  "parts": [
+    {"file": "rail.obj", "role": "rail", "quantity": 2},
+    {"file": "jamb.obj", "role": "jamb", "quantity": 2},
+    {"file": "ledge.obj", "role": "ledge", "quantity": 2},
+    {"file": "corner.obj", "role": "corner"}
+  ],
+  "assembly_instances": [
+    {"file": "rail.obj", "translate_mm": [-6, -6, 0]},
+    {"file": "rail.obj", "translate_mm": [-6, 50, 0]},
+    {"file": "jamb.obj", "rotate_deg": [0, 0, 90], "translate_mm": [0, 0, 0]},
+    {"file": "jamb.obj", "rotate_deg": [0, 0, 90], "translate_mm": [86, 0, 0]},
+    {"file": "ledge.obj", "translate_mm": [0, 0, 0]},
+    {"file": "ledge.obj", "translate_mm": [0, 45, 0]},
+    {"file": "corner.obj", "translate_mm": [-6, -6, 11]}
+  ]
+}

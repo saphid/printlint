@@ -8,26 +8,40 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from decimal import Context as DecimalContext
+from decimal import Decimal, localcontext
+from fractions import Fraction
+from functools import lru_cache, total_ordering, wraps
+from itertools import chain
 from pathlib import Path
 
+import manifold3d as m3d
 import numpy as np
 import shapely
 import trimesh
 from shapely.geometry import MultiPoint, Point, Polygon
 
-from .geometry import load_mesh_strict, min_surface_distance, trimesh_to_manifold
+from .geometry import MAX_MESH_FACES, count_degenerate_faces, load_mesh_strict, min_surface_distance, trimesh_to_manifold
 from .geometry._spatial import section_polygons
+from .plain import plural
 from .rules import BED_TOL_MM, Context, Finding, _gap_tolerance, placed_instances
 from .spec import DEFAULT_CAVITY_TOL_MM, DEFAULT_CLEARANCE_MAX_MM, MAX_SWEEP_STEPS, MESH_SUFFIXES, Probe, SpecError, validate_probe
 
 ProbeFn = Callable[[Context, Probe, trimesh.Trimesh, str], Iterator[Finding]]
-PROBES: dict[str, ProbeFn] = {}
+PROBES: dict[str, Callable[[Context, Probe, str], Iterator[Finding]]] = {}
 
 
 def probe(name: str) -> Callable[[ProbeFn], ProbeFn]:
+    """Adapt a probe of one printed part to the shared brief dispatcher."""
     def deco(fn: ProbeFn) -> ProbeFn:
-        PROBES[name] = fn
+        @wraps(fn)
+        def run(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
+            yield from _part_probe(ctx, pr, where, fn)
+
+        PROBES[name] = run
         return fn
 
     return deco
@@ -900,32 +914,566 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         )
 
 
+# --- Straight insertion of a held item ------------------------------------
+
+_Rational = int | Fraction
+
+
+def _sign_sqrt2(a: int, b: int) -> int:
+    """Sign of a + b√2. Only compare squares when the terms oppose."""
+    if a * b < 0:
+        dominant = a if a * a > 2 * b * b else b
+    else:
+        dominant = a + b
+    return (dominant > 0) - (dominant < 0)
+
+
+def _norm_sqrt3(a: int, b: int, c: int, d: int) -> tuple[int, int]:
+    """Coefficients of (a + b√2)² − 3(c + d√2)²."""
+    return a * a + 2 * b * b - 3 * c * c - 6 * d * d, 2 * a * b - 6 * c * d
+
+
+@lru_cache(maxsize=16)
+def _scaled_roots(bits: int) -> tuple[int, ...]:
+    return tuple(math.isqrt(n << (2 * bits)) for n in (2, 3, 6))
+
+
+@total_ordering
+@dataclass(slots=True, eq=False)
+class _Surd:
+    """Exact (a + b√2 + c√3 + d√6) / q, closed under projection and clipping.
+
+    Approximating even one root before projection can turn face contact
+    into penetration. Keep integer coefficients and a positive denominator.
+    """
+
+    a: int = 0
+    b: int = 0
+    c: int = 0
+    d: int = 0
+    q: int = 1
+
+    def __post_init__(self) -> None:
+        if self.q == 1:
+            return
+        if not self.q:
+            raise ZeroDivisionError("zero projection denominator")
+        # Reduce after division so clipping cannot repeatedly square common factors.
+        g = math.gcd(self.a, self.b, self.c, self.d, self.q)
+        if self.q < 0:
+            g = -g
+        if g != 1:
+            self.a //= g
+            self.b //= g
+            self.c //= g
+            self.d //= g
+            self.q //= g
+
+    def __bool__(self) -> bool:
+        return bool(self.a or self.b or self.c or self.d)
+
+    def _combine(self, other: _Scalar, sign: int) -> tuple[int, int, int, int, int]:
+        """Add or subtract over a common denominator, without reducing for comparisons."""
+        m = sign * self.q
+        if isinstance(other, _Surd):
+            n = other.q
+            return (
+                self.a * n + other.a * m, self.b * n + other.b * m,
+                self.c * n + other.c * m, self.d * n + other.d * m, self.q * n,
+            )
+        n = other.denominator
+        return self.a * n + other.numerator * m, self.b * n, self.c * n, self.d * n, self.q * n
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _Surd):
+            return (self.a, self.b, self.c, self.d, self.q) == (other.a, other.b, other.c, other.d, other.q)
+        return isinstance(other, (int, Fraction)) and not (self.b or self.c or self.d) and self.a == other * self.q
+
+    def __lt__(self, other: _Scalar) -> bool:
+        a, b, c, d, _ = self._combine(other, -1)
+        # Compare r + s√3 by the signs of r, s and, if needed, r² − 3s².
+        r, s = _sign_sqrt2(a, b), _sign_sqrt2(c, d)
+        if not r or not s or r == s:
+            return (r or s) < 0
+        return r * _sign_sqrt2(*_norm_sqrt3(a, b, c, d)) < 0
+
+    def __neg__(self) -> _Surd:
+        return _Surd(-self.a, -self.b, -self.c, -self.d, self.q)
+
+    def __abs__(self) -> _Surd:
+        return -self if self < 0 else self
+
+    def __add__(self, other: _Scalar) -> _Surd:
+        return _Surd(*self._combine(other, 1))
+
+    __radd__ = __add__
+
+    def __sub__(self, other: _Scalar) -> _Surd:
+        return _Surd(*self._combine(other, -1))
+
+    def __rsub__(self, other: _Rational) -> _Surd:
+        return -(self - other)
+
+    def __mul__(self, other: _Scalar) -> _Surd:
+        a, b, c, d = self.a, self.b, self.c, self.d
+        if not isinstance(other, _Surd):
+            k = other.numerator
+            return _Surd(a * k, b * k, c * k, d * k, self.q * other.denominator)
+        e, f, g, h = other.a, other.b, other.c, other.d
+        return _Surd(
+            a * e + 2 * b * f + 3 * c * g + 6 * d * h,
+            a * f + b * e + 3 * (c * h + d * g),
+            a * g + c * e + 2 * (b * h + d * f),
+            a * h + d * e + b * g + c * f,
+            self.q * other.q,
+        )
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, other: _Scalar) -> _Surd:
+        if isinstance(other, _Surd):
+            return self * other._inverse()
+        return self * Fraction(1, other)
+
+    def __rtruediv__(self, other: _Scalar) -> _Surd:
+        return self._inverse() * other
+
+    def _inverse(self) -> _Surd:
+        # Rationalize the denominator with the √3 and then the √2 conjugate.
+        p, r = _norm_sqrt3(self.a, self.b, self.c, self.d)
+        conjugate = _Surd(self.a, self.b, -self.c, -self.d)
+        return conjugate * _Surd(p * self.q, -r * self.q, q=p * p - 2 * r * r)
+
+    def __float__(self) -> float:
+        if not (self.b or self.c or self.d):
+            return self.a / self.q
+        # Only for reporting. A nonzero numerator times its three conjugates
+        # is a nonzero integer. Each conjugate is < 7 times the largest
+        # coefficient, so four times its bit length covers cancellation.
+        bits = 4 * max(self.a.bit_length(), self.b.bit_length(), self.c.bit_length(), self.d.bit_length()) + 72
+        x, y, z = _scaled_roots(bits)
+        return ((self.a << bits) + self.b * x + self.c * y + self.d * z) / (self.q << bits)
+
+
+_Scalar = _Rational | _Surd
+_Time = Fraction | _Surd
+_Vec = tuple[_Scalar, _Scalar, _Scalar]
+_AXES = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+
+
+def _cross(a: _Vec, b: _Vec) -> _Vec:
+    x, y, z = a
+    u, v, w = b
+    return y * w - z * v, z * u - x * w, x * v - y * u
+
+
+def _dot(a: _Vec, b: _Vec) -> _Scalar:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _triangle_interval(tri: list[_Vec], half: _Vec, offset: _Vec) -> tuple[_Time, _Time] | None:
+    """Open interval when the triangle meets the interior of the translating box.
+
+    Separating axes for a triangle and a box are their face normals and all
+    edge cross products. Translation changes only the projected center, so
+    each nonzero axis gives one linear inequality pair in time.
+    """
+    a, b, c = tri
+    edges = [(u[0] - v[0], u[1] - v[1], u[2] - v[2]) for u, v in ((b, a), (c, b), (a, c))]
+    normal = _cross(edges[0], edges[1])
+    if not any(normal):
+        raise ValueError("a triangle collapsed in assembly coordinates")
+    low: _Time = Fraction(0)
+    high: _Time = Fraction(1)
+    for axis in chain(_AXES, (normal,), (_cross(e, n) for e in edges for n in _AXES)):
+        if not any(axis):
+            continue
+        radius = sum(h * (v if v >= 0 else -v) for h, v in zip(half, axis, strict=True))
+        projected = _dot(a, axis), _dot(b, axis), _dot(c, axis)
+        lo, hi = min(projected) - radius, max(projected) + radius
+        # lo < remaining_fraction * speed < hi. Equality is only contact.
+        speed = _dot(offset, axis)
+        if speed == 0:
+            if not lo < 0 < hi:
+                return None
+            continue
+        if speed < 0:
+            lo, hi, speed = -hi, -lo, -speed
+        inverse = Fraction(1) / speed
+        low = max(low, lo * inverse)
+        high = min(high, hi * inverse)
+        if low >= high:
+            return None
+    return 1 - high, 1 - low
+
+
+def _surface_point(triangle: np.ndarray, half: np.ndarray) -> np.ndarray:
+    """Clip a known intersecting triangle to the box and take a point on that patch."""
+    polygon = list(triangle)
+    for axis in range(3):
+        for sign in (-1, 1):
+            clipped = []
+            a = polygon[-1]
+            da = half[axis] - sign * a[axis]
+            for b in polygon:
+                db = half[axis] - sign * b[axis]
+                if (da < 0) != (db < 0):
+                    clipped.append(a + (b - a) * (da / (da - db)))
+                if db >= 0:
+                    clipped.append(b)
+                a, da = b, db
+            if not clipped:
+                raise ValueError("could not locate the interfering surface")
+            polygon = clipped
+    return np.mean(polygon, axis=0)
+
+
+@dataclass(frozen=True)
+class _Interference:
+    enter: _Time
+    leave: _Time
+    point: np.ndarray
+
+    @property
+    def witness(self) -> _Time:
+        return (self.enter + self.leave) / 2
+
+
+def _integer_grid(values: np.ndarray) -> tuple[np.ndarray, int]:
+    """Lift binary coordinates to a common power-of-two denominator before arithmetic."""
+    scale = max(value.as_integer_ratio()[1] for value in values.flat)
+    return np.frompyfunc(int, 1, 1)(values * scale), scale
+
+
+def _insertion_turn(angle: Fraction, scale: int) -> tuple[int, int]:
+    """Resolve nonstandard angles without losing a one-ULP turn near 30° or 45°.
+
+    On [0, π/4] the first omitted cosine term is at most (π/4)^38 / 38!
+    < 2e-49. This leaves guard digits for the 128 fractional bits.
+    """
+    with localcontext(DecimalContext(prec=50)):
+        pi = Decimal("3.1415926535897932384626433832795028841971693993751")
+        radians = Decimal(angle.numerator) * pi / (180 * angle.denominator)
+        cosine, sine = Decimal(1), radians
+        term = cosine
+        for power in range(2, 37, 2):
+            term *= -radians * radians / (power * (power - 1))
+            cosine += term
+            sine += term * radians / (power + 1)
+        adjacent = round(cosine * scale)
+        if adjacent == scale:
+            raise ValueError(f"the {float(angle):g}° rotation is too small to resolve for insertion")
+        return adjacent, round(sine * scale)
+
+
+def _insertion_angles(angles: tuple[float, float, float]) -> tuple[Fraction, Fraction, Fraction]:
+    """Canonical static XYZ turns. At vertical pitch only one outer angle remains."""
+    # Use the exact binary inputs so a small difference survives a full turn.
+    roll, pitch, yaw = (Fraction(angle) % 360 for angle in angles)
+    if 90 < pitch < 270:
+        roll, pitch, yaw = roll + 180, 180 - pitch, yaw + 180
+    if pitch in (90, 270):
+        yaw = yaw - roll if pitch == 90 else yaw + roll
+        roll = Fraction(0)
+    return roll % 360, pitch % 360, yaw % 360
+
+
+def _insertion_rotation(angles: tuple[float, float, float]) -> tuple[np.ndarray, int]:
+    """Compose rotations with a common power-of-two scale and exact standard turns."""
+    unit = 1 << 128
+    matrix = np.eye(3, dtype=int).astype(object)
+    scale = 1
+    for axis, degrees in enumerate(_insertion_angles(angles)):
+        if not degrees:
+            continue
+        turns = round(degrees / 90)
+        angle = degrees - 90 * turns
+        first, second = (axis + 1) % 3, (axis + 2) % 3
+        cosine: _Scalar
+        sine: _Scalar
+        if abs(angle) == 45:
+            cosine, sine, denominator = _Surd(b=1), _Surd(b=1), 2
+        elif abs(angle) == 30:
+            cosine, sine, denominator = _Surd(c=1), 1, 2
+        elif abs(angle) == 15:
+            cosine, sine, denominator = _Surd(b=1, d=1), _Surd(b=-1, d=1), 4
+        elif angle:
+            cosine, sine = _insertion_turn(abs(angle), unit)
+            denominator = unit
+        else:
+            cosine, sine, denominator = 1, 0, 1
+        if angle < 0:
+            sine = -sine
+        x, y = matrix[:, first], matrix[:, second]
+        left, right = x * cosine - y * sine, y * cosine + x * sine
+        for _ in range(turns % 4):
+            left, right = -right, left
+        matrix[:, first], matrix[:, second] = left, right
+        matrix[:, axis] *= denominator
+        scale *= denominator
+    return matrix, scale
+
+
+@dataclass(frozen=True)
+class _InsertionMember:
+    """Rotated local vertices in units of 1/scale mm. Translation is still separate."""
+
+    index: int
+    role: str
+    vertices: np.ndarray
+    scale: int
+
+
+def _insertion_hits(
+    member: _InsertionMember, faces: np.ndarray, shift: np.ndarray, seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
+) -> _Interference | None:
+    """Find a witness in the first continuous run of surface interference."""
+    path, path_scale = _integer_grid(np.vstack((shift, seat, half, offset)))
+    scale = max(path_scale, member.scale)
+    delta, center, extent, motion = path * (scale // path_scale)
+    points = member.vertices * (scale // member.scale) + (delta - center)
+    minimum, maximum = np.minimum(0, motion) - extent, np.maximum(0, motion) + extent
+    # Compare each vertex once per supporting plane. A triangle can only
+    # enter the swept bounds if some vertex is strictly inside each plane.
+    above, below = points > minimum, points < maximum
+    intervals = []
+    for start in range(0, len(faces), 4096):
+        block = faces[start:start + 4096]
+        possible = (above[block].any(axis=1) & below[block].any(axis=1)).all(axis=1)
+        for i in np.flatnonzero(possible):
+            interval = _triangle_interval(points[block[i]].tolist(), extent, motion)
+            if interval is not None:
+                intervals.append((*interval, start + int(i)))
+    if not intervals:
+        return None
+    # A concavity can create disjoint intervals. Never put the witness
+    # between two obstructions or exactly at an isolated contact.
+    intervals.sort()
+    first, last, _ = intervals[0]
+    for enter, leave, _ in intervals:
+        if enter >= last:
+            break
+        last = max(last, leave)
+    witness = (first + last) / 2
+    face = next(i for begin, end, i in intervals if begin < witness < end)
+    displacement = motion * (1 - witness)
+    local = _surface_point(points[faces[face]] - displacement, extent)
+    point = np.asarray((local + displacement + center) / scale, dtype=float)
+    return _Interference(first, last, point)
+
+
+def _insertion_members(ctx: Context, roles: set[str]) -> list[_InsertionMember]:
+    if not ctx.sub.manifest_present or not ctx.sub.instances:
+        raise ValueError("the probe needs a submission.json with assembly_instances")
+    counts = Counter(inst.file for inst in ctx.sub.instances)
+    unknown = counts.keys() - {part.file for part in ctx.sub.parts}
+    if unknown:
+        raise ValueError(f"assembly_instances contains undeclared files {sorted(unknown)}")
+    selected = {}
+    faces = 0
+    for part in ctx.sub.parts:
+        if not isinstance(part.role, str) or not part.role or part.role != part.role.strip():
+            raise ValueError(f"{part.file} needs an unambiguous role in submission.json")
+        if part.role not in roles:
+            continue
+        if not counts[part.file] or counts[part.file] != part.quantity:
+            raise ValueError(f"{part.role!r} needs {part.quantity} placements of {part.file}, found {counts[part.file]}")
+        mesh = ctx.meshes.get(part.file)
+        if mesh is None or part.file in ctx.load_errors:
+            raise ValueError(f"the check could not load {part.file} for role {part.role!r}")
+        faces += len(mesh.faces) * part.quantity
+        if faces > MAX_MESH_FACES:
+            raise ValueError(f"the selected instances exceed the insertion limit of {MAX_MESH_FACES} placed triangles")
+        if not mesh.is_volume or not math.isfinite(mesh.volume) or count_degenerate_faces(mesh) or not trimesh_to_manifold(mesh)[1]:
+            raise ValueError(f"{part.file} ({part.role}) must be a closed manifold solid")
+        selected[part.file] = part.role
+
+    missing = roles - set(selected.values())
+    if missing:
+        raise ValueError(f"submission.json is missing these assembled roles: {', '.join(sorted(missing))}")
+    result = []
+    seen = set()
+    for index, instance in enumerate(ctx.sub.instances):
+        if instance.file not in selected:
+            continue
+        pose = (instance.file, tuple(instance.translate_mm), _insertion_angles(instance.rotate_deg))
+        if pose in seen:
+            raise ValueError(f"instance {index} duplicates a placement of {instance.file}")
+        seen.add(pose)
+        vertices, scale = _integer_grid(np.asarray(ctx.meshes[instance.file].vertices))
+        if any(instance.rotate_deg):
+            rotation, unit = _insertion_rotation(instance.rotate_deg)
+            vertices = vertices @ rotation
+            scale *= unit
+        result.append(_InsertionMember(index, selected[instance.file], vertices, scale))
+    return result
+
+
+def _check_insertion_poses(
+    ctx: Context, members: list[_InsertionMember], seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
+) -> None:
+    """Verify an outside start and plausible coordinates, independently of collision.
+
+    A real gap beside an angled edge can miss the entire group box. In that
+    case check the path bounds in the local axes of each rotated member.
+    """
+    def reaches(ends: np.ndarray, extent: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> bool:
+        return bool(np.all((ends.max(axis=0) + extent >= lower) & (ends.min(axis=0) - extent <= upper)))
+
+    exact = np.frompyfunc(Fraction, 1, 1)
+    center, radius, travel = np.asarray(exact(np.vstack((seat, half, offset))))
+    start = center + travel
+    bounds = np.array([
+        np.stack((member.vertices.min(axis=0), member.vertices.max(axis=0))) * Fraction(1, member.scale)
+        + exact(ctx.sub.instances[member.index].translate_mm)
+        for member in members
+    ])
+    lo, hi = bounds[:, 0].min(axis=0), bounds[:, 1].max(axis=0)
+    if not np.any((start - radius >= hi) | (start + radius <= lo)):
+        raise ValueError("the entire item must start outside the assembled bounds. Increase incoming_offset_mm")
+    path = np.vstack((start, center))
+    if reaches(path, radius, lo, hi):
+        return
+    for member in members:
+        instance = ctx.sub.instances[member.index]
+        if all(degrees % 90 == 0 for degrees in _insertion_angles(instance.rotate_deg)):
+            continue
+        axes, scale = _insertion_rotation(instance.rotate_deg)
+        local = (path - exact(instance.translate_mm)) @ axes.T
+        lower, upper = exact(ctx.meshes[instance.file].bounds) * scale
+        if reaches(local, abs(axes) @ radius, lower, upper):
+            return
+    raise ValueError("the path misses the assembled bounds. Check seated_center_mm and incoming_offset_mm in assembly XYZ")
+
+
+def _insertion_witness(
+    vertices: np.ndarray, faces: np.ndarray, shift: np.ndarray, half: np.ndarray, center: np.ndarray, hit: _Interference,
+) -> tuple[float | None, tuple[float, float, float]]:
+    """Measure just the witness pose. A rounded-away Boolean cannot overrule the continuous test."""
+    point = hit.point
+    if hasattr(m3d, "Mesh64"):
+        member = m3d.Manifold(m3d.Mesh64(vertices, np.ascontiguousarray(faces, dtype=np.uint64)))
+    else:
+        member = m3d.Manifold(m3d.Mesh(vertices.astype(np.float32), np.ascontiguousarray(faces, dtype=np.uint32)))
+    overlap = member.translate(shift) ^ m3d.Manifold.cube(2 * half, center=True)
+    measured = float(overlap.volume()) if overlap.status() == m3d.Error.NoError else math.nan
+    volume = measured if math.isfinite(measured) and measured > 0 else None
+    if volume is not None:
+        bounds = np.asarray(overlap.bounding_box()).reshape(2, 3)
+        # Use the center for rectangular overlaps. In a concave part the
+        # same marker could land in a hole, so keep the surface point.
+        if math.isclose(volume, float(np.prod(bounds[1] - bounds[0])), rel_tol=1e-12):
+            point = center + bounds.mean(axis=0)
+    return volume, (float(point[0]), float(point[1]), float(point[2]))
+
+
+def insertion_path(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
+    """Check an axis-aligned held box (size_mm) from seated_center_mm + incoming_offset_mm to its seat against all roles already_in_place."""
+    seat = np.array(pr.params["seated_center_mm"], dtype=float)
+    half = np.array(pr.params["size_mm"], dtype=float) / 2
+    offset = np.array(pr.params["incoming_offset_mm"], dtype=float)
+    roles = set(pr.params["already_in_place"])
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            members = _insertion_members(ctx, roles)
+            _check_insertion_poses(ctx, members, seat, half, offset)
+            # From outside, any positive solid overlap must cross a boundary
+            # triangle through the box interior, even if the seat is enclosed.
+            hits = []
+            for member in members:
+                inst = ctx.sub.instances[member.index]
+                shift = np.asarray(inst.translate_mm, dtype=float)
+                faces = ctx.meshes[inst.file].faces
+                hit = _insertion_hits(member, faces, shift, seat, half, offset)
+                if hit is not None:
+                    delta = offset * float(1 - hit.witness)
+                    vertices = np.asarray(member.vertices / member.scale, dtype=float, order="C")
+                    volume, location = _insertion_witness(vertices, faces, shift - seat - delta, half, seat + delta, hit)
+                    hits.append((member.index, member.role, hit, volume, location))
+    except (ArithmeticError, ValueError, RuntimeError) as exc:
+        message = f"Could not verify insertion because {exc}"
+        yield Finding(
+            pr.type,
+            False,
+            f"{where}: {message}",
+            plain=message + ".",
+            fix="Check the part meshes, roles and placements, then give the full size and both poses in assembly coordinates.",
+        )
+        return
+
+    checked = [member.index for member in members]
+    if not hits:
+        yield Finding(
+            pr.type,
+            True,
+            f"The declared envelope clears {plural(len(checked), 'selected instance')} along the straight path, including both endpoints.",
+            hint={"checked_instances": checked},
+        )
+        return
+    length = math.hypot(*offset)
+    for i, role, hit, volume, location in hits:
+        first, last = float(hit.enter) * length, float(hit.leave) * length
+        travel = float(hit.witness) * length
+        position = ", ".join(f"{x:.12g}" for x in location)
+        message = f"Instance {i} ({role}) blocks the held item after {first:.15g} mm of travel"
+        amount = f"by {volume:.12g} mm^3 " if volume is not None else ""
+        details = f"At {travel:.15g} mm, the solids overlap {amount}near ({position}) mm"
+        if volume is None:
+            details += ". The overlap volume could not be measured reliably"
+        yield Finding(
+            pr.type,
+            False,
+            f"{message}. {details}.",
+            ctx.sub.instances[i].file,
+            volume,
+            0.0,
+            location=location,
+            hint={
+                "checked_instances": checked,
+                "instance": i,
+                "role": role,
+                "surface_interval_mm": [first, last],
+                "witness_travel_mm": travel,
+            },
+            plain=f"{message} near ({position}) mm.",
+            fix=(
+                f"Make room at the seat and along the path. If the seat clears, insert the item before fitting {role!r} "
+                "and check that later step separately."
+            ),
+        )
+
+
+PROBES["insertion_path"] = insertion_path
+
+
+def _part_probe(ctx: Context, pr: Probe, where: str, fn: ProbeFn) -> Iterator[Finding]:
+    roles = [part.role for part in ctx.sub.parts]
+    if pr.role is None and len(ctx.sub.parts) > 1:
+        raise SpecError(f"{where} ({pr.type}).role is required to select a part in a multi-part submission")
+    if pr.type != "sweep_clearance":
+        for key, role in (("role", pr.role), ("other_role", pr.params.get("other_role"))):
+            if role is not None and roles.count(role) > 1:
+                raise SpecError(f"{where} ({pr.type}).{key} '{role}' matches multiple parts; use a unique role")
+    part = ctx.sub.part_for_role(pr.role)
+    mesh = ctx.meshes.get(part.file) if part is not None else None
+    if part is None or mesh is None:
+        yield Finding(
+            pr.type, False, f"{where}: no loaded part with role '{pr.role}'", tier=1,
+            plain=(f"The brief's {pr.type} check is for the part with role '{pr.role}', but no part has that role."
+                   if part is None else f"The brief's {pr.type} check could not load {part.file}."),
+            fix=(f"Give a part role '{pr.role}' in submission.json, or change the role in the brief."
+                 if part is None else "Fix the mesh load error and check again."),
+        )
+        return
+    yield from fn(ctx, pr, mesh, part.file)
+
+
 def run_probes(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
-    roles = [part.role for part in ctx.sub.parts]
     for index, pr in enumerate(ctx.brief.probes):
         where = f"probes[{index}]"
         validate_probe(pr, where, min_clearance_mm=ctx.profile.min_clearance_mm)
-        if pr.role is None and len(ctx.sub.parts) > 1:
-            raise SpecError(f"{where} ({pr.type}).role is required to select a part in a multi-part submission")
-        if pr.type != "sweep_clearance":
-            for key, role in (("role", pr.role), ("other_role", pr.params.get("other_role"))):
-                if role is not None and roles.count(role) > 1:
-                    raise SpecError(f"{where} ({pr.type}).{key} '{role}' matches multiple parts; use a unique role")
-        part = ctx.sub.part_for_role(pr.role)
-        mesh = ctx.meshes.get(part.file) if part is not None else None
-        if part is None or mesh is None:
-            out.append(
-                Finding(
-                    pr.type, False, f"{where}: no loaded part with role '{pr.role}'", tier=1,
-                    plain=(f"The brief's {pr.type} check is for the part with role '{pr.role}', but no part has that role."
-                           if part is None else f"The brief's {pr.type} check could not load {part.file}."),
-                    fix=(f"Give a part role '{pr.role}' in submission.json, or change the role in the brief."
-                         if part is None else "Fix the mesh load error and check again."),
-                )
-            )
-            continue
-        out.extend(PROBES[pr.type](ctx, pr, mesh, part.file))
+        out.extend(PROBES[pr.type](ctx, pr, where))
     return out
 
 
