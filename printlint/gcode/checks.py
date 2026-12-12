@@ -611,12 +611,10 @@ def _check_single_plate(
             analysis.printer_settings_id,
         )
         if detected_printer is not None and detected_printer != active_printer and active_printer != "generic":
-            id_norm = _normalize_printer_model(analysis.printer_model_id, None, None)
-            if id_norm == detected_printer and analysis.printer_model_id:
-                name_norm = _normalize_printer_model(None, analysis.printer_model, None)
-                raw_label = analysis.printer_model if name_norm == detected_printer else analysis.printer_model_id
-            else:
-                raw_label = analysis.printer_model or analysis.printer_model_id or analysis.printer_settings_id
+            raw_label = next(
+                label for label in (analysis.printer_model, analysis.printer_model_id, analysis.printer_settings_id)
+                if label and _normalize_printer_model(None, label) == detected_printer
+            )
             sev = "error" if explicit_printer else "warning"
             configured = printer_label(active_printer, profile.printer.name)
             findings.append(
@@ -708,7 +706,9 @@ def _check_single_plate(
                 Finding(
                     "G008",
                     True,
-                    "slicer metadata matches active printer/nozzle/material profile",
+                    "slicer metadata matches active printer/nozzle/material profile"
+                    if detected_printer is not None
+                    else "no slicer metadata conflict detected; printer model not identified",
                     src,
                     severity="warning",
                     tier=2,

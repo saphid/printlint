@@ -23,6 +23,10 @@ _EXCLUDE_OBJ_NAME_RE = re.compile(r"\bNAME=([^\s]+)", re.IGNORECASE)
 _PRINTER_MODEL_RE = re.compile(r"^;\s*printer_model\s*[:=]\s*(.+)$", re.IGNORECASE)
 _PRINTER_MODEL_ID_RE = re.compile(r"^;\s*printer_model_id\s*[:=]\s*(.+)$", re.IGNORECASE)
 _PRINTER_SETTINGS_ID_RE = re.compile(r"^;\s*printer_settings_id\s*[:=]\s*(.+)$", re.IGNORECASE)
+_ENDER3_RE = re.compile(
+    r"(?:creality )?ender[ _-]?3(?:[ _-]?(bltouch|pro|neo|v2|v2 ?neo|s1|s1 ?pro|s1 ?plus|max|max ?neo))?"
+    r"(?: \(\d+(?:\.\d+)? mm nozzle\))?"
+)
 _NOZZLE_DIAM_RE = re.compile(r"^;\s*nozzle_diameter\s*[:=]\s*(.+)$", re.IGNORECASE)
 _FILAMENT_TYPE_RE = re.compile(r"^;\s*filament_type\s*[:=]\s*(.+)$", re.IGNORECASE)
 _PLATE_NUM_RE = re.compile(r"plate[_\-]?(\d+)", re.IGNORECASE)
@@ -132,15 +136,13 @@ def _normalize_printer_model(
     model_name: str | None,
     settings_id: str | None = None,
 ) -> str | None:
-    """Normalize Bambu/Prusa/Creality/Voron printer model codes & names to printlint profile keys."""
+    """Identify known printer models, including variants without a printlint profile."""
     if model_id:
         low_id = model_id.strip().lower()
         if low_id in _PRINTER_MODEL_ID_MAP:
             return _PRINTER_MODEL_ID_MAP[low_id]
-    for raw in (model_name, settings_id, model_id):
-        if not raw:
-            continue
-        low = raw.strip().lower()
+    labels = [raw.strip().lower() for raw in (model_name, settings_id, model_id) if raw]
+    for low in labels:
         if low in _PRINTER_MODEL_ID_MAP:
             return _PRINTER_MODEL_ID_MAP[low]
         if re.search(r"\ba1[\s_-]*mini\b", low):
@@ -159,7 +161,11 @@ def _normalize_printer_model(
             return "a1"
         if re.search(r"\bmk4s?\b", low):
             return "mk4"
-        if re.search(r"\bender[\s_-]*3\b", low):
+        if _ENDER3_RE.fullmatch(low):
+            for label in labels:
+                match = _ENDER3_RE.fullmatch(label)
+                if match and match[1]:
+                    return "ender3" + match[1].replace(" ", "")
             return "ender3"
         if re.search(r"\bvoron[\s_-]*2\.?4\b", low):
             return "voron24_350"
