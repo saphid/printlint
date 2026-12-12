@@ -275,6 +275,8 @@ printlint feedback --last --kind wrong -m "P003 flags a part that printed fine" 
 
 For each G-code plate, `print_time_s` uses the first valid source in this order: `total estimated time`, PrusaSlicer's normal-mode or unqualified `estimated printing time`, the plate's `slice_info.config` prediction, then `model printing time`. Multi-plate reports sum available estimates and return `null` if none are available.
 
+The layer count, estimated layer height, and G005 cooling check exclude labelled startup primes once printing begins. The prime paths stay visible even when they share a height with a printed layer. Skirt, brim, and support moves count toward their layers. Empty object declarations preserve names, and unlabelled extrusion before a late layer marker still counts.
+
 ### Epistemic Tiers
 
 Every check declares *how* we know it is true so exact physical laws aren't mixed up with folk wisdom:

@@ -53,6 +53,7 @@ _LAYER_Z_MARKER_RE = re.compile(r"^;\s*(?:Z|Z_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+
 _LAYER_H_MARKER_RE = re.compile(r"^;\s*(?:HEIGHT|LAYER_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
 # Bambu/Orca per-object label ids ("; start printing object, unique label id: 16") and CONFIG_BLOCK settings
 _LABEL_ID_RE = re.compile(r"^;\s*start printing object, unique label id:\s*(\d+)", re.IGNORECASE)
+_STOP_PRINTING_OBJ_RE = re.compile(r"^;\s*stop\s+printing\s+object\b", re.IGNORECASE)
 _FLUSH_MARKER_RE = re.compile(r"^;\s*FLUSH_(START|END)\s*$", re.IGNORECASE)
 _CONFIG_KV_RE = re.compile(r"^;\s*([a-z_][a-z0-9_]*)\s*=\s*(.*?)\s*$")
 SLICER_CONFIG_KEYS = frozenset(
@@ -571,6 +572,8 @@ def _parse_gcode_text(
     spiral_vase = False
     in_start_block = False
     saw_model_marker = False
+    saw_preamble = False
+    pending_object = False
     named_objects: list[str] = []
     named_objects_seen: set[str] = set()
     m624_objects: list[str] = []
@@ -597,6 +600,9 @@ def _parse_gcode_text(
     layer_zs: list[float] = []
     layer_times: dict[float, float] = {}
     level_len: dict[float, float] = {}  # extruded XY length per raw layer Z, for the marker-less scarf fallback
+    startup_only = True
+    had_startup = False
+    startup_np_end = 0
     # Non-planar moves seen before any layer marker, re-judged after the fallback. Flat rows of
     # (z, nz, |dz|, angle_deg, x, y, run); a run is a back-to-back chain of such moves, np_run_lo/hi hold its Z span.
     np_candidates = array("d")
@@ -726,8 +732,14 @@ def _parse_gcode_text(
                     if obj_label and obj_label not in named_objects_seen:
                         named_objects_seen.add(obj_label)
                         named_objects.append(obj_label)
+                    # Keep the machine-block boundary for tool and hazard checks. PrusaSlicer's
+                    # empty declarations name objects before startup, so wait for deposition.
                     in_start_block = False
-                    saw_model_marker = True
+                    saw_preamble = True
+                    pending_object = True
+                    continue
+                if pending_object and _STOP_PRINTING_OBJ_RE.match(line):
+                    pending_object = False
                     continue
             up = line.upper()
             marker = up[1:].strip()
@@ -775,8 +787,12 @@ def _parse_gcode_text(
                 marker_h = h_val if h_val > 0.0 else None
             elif marker in ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END"):
                 has_start = True
+                if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_label:
+                    saw_model_marker = True
+                else:
+                    # Bambu's executable block may begin with a Custom nozzle-load line.
+                    saw_preamble = True
                 in_start_block = False
-                saw_model_marker = True
             elif marker in ("START_GCODE", "MACHINE_START", "MACHINE_START_GCODE"):
                 has_start = True
                 in_start_block = True
@@ -917,10 +933,6 @@ def _parse_gcode_text(
 
         is_candidate = False
         if extruding:
-            if startup_label and saw_model_marker:
-                feature, role = "model", "perimeter"
-                feature_label_low = ""
-                startup_label = False
             dz = nz - z
             if nz < 0.0:
                 # Record negative-Z bed-crash extrusion bounds so G001 flags it
@@ -942,10 +954,35 @@ def _parse_gcode_text(
                 segs = [(x, y, nx, ny)]
                 xy_dist = math.hypot(nx - x, ny - y)
 
+            if pending_object and xy_dist > 0.0:
+                in_start_block = False
+                saw_model_marker = True
+                pending_object = False
+            if startup_label and saw_model_marker:
+                feature, role = "model", "perimeter"
+                feature_label_low = ""
+                startup_label = False
+
+            depositing = (nz > 0.0 or nz < -0.5) and (xy_dist > 0.0 or dz != 0.0)
+            if depositing and not (startup_label or in_start_block):
+                # Unlabelled deposition after the preamble still belongs to the print.
+                if saw_preamble:
+                    saw_model_marker = True
+                if startup_only:
+                    # Only the initial run of explicit startup moves is provisional. If its
+                    # end is missing, keep the raw layers. Never reset at a late marker.
+                    startup_only = False
+                    had_startup = bool(layer_zs)
+                    startup_np_end = len(np_candidates)
+                    np_run_open = False
+                    layer_zs.clear()
+                    layer_times.clear()
+                    level_len.clear()
+
             # Ramps that stay inside the current marker layer (scarf seams) are planar-layer moves.
             in_layer_ramp = _in_marker_layer(z) and _in_marker_layer(nz)
             mk4_startup_purge = (
-                not saw_model_marker
+                not (saw_model_marker or saw_preamble)
                 and seg_seen == 0
                 and (in_start_block or startup_label)
                 and cmd in ("G0", "G1")
@@ -975,7 +1012,7 @@ def _parse_gcode_text(
                     else:
                         np_overflow = True
 
-            if (nz > 0.0 or nz < -0.5) and (xy_dist > 0.0 or dz != 0.0):
+            if depositing:
                 if not in_start_block:
                     depositing_tools.add(current_tool)
                 if cmd in ("G2", "G3"):
@@ -1053,7 +1090,11 @@ def _parse_gcode_text(
                 key = zmap.get(lz, lz)
                 merged_times[key] = merged_times.get(key, 0.0) + t
             layer_times = merged_times
-            segments = [replace(s, z=zmap[s.z]) if s.z in zmap else s for s in segments]
+            # A startup stroke can share a Z with a scarf step. Keep its actual height and slope.
+            segments = [
+                replace(s, z=zmap[s.z]) if s.z in zmap and (not had_startup or s.in_model_block) else s
+                for s in segments
+            ]
             support_interface_zs = {zmap.get(sz, sz) for sz in support_interface_zs}
             if not np_overflow:
                 non_planar_moves = 0
@@ -1067,7 +1108,8 @@ def _parse_gcode_text(
                     top = zmap.get(rz1, rz1)
                     band = ramp_bands.get(top, 0.0)
                     if (
-                        (rz0 in zmap or rz1 in zmap)
+                        k >= startup_np_end
+                        and (rz0 in zmap or rz1 in zmap)
                         and run_hi - run_lo <= band + _LAYER_BAND_TOL_MM
                         and abs(run_hi - top) <= _LAYER_BAND_TOL_MM
                     ):
