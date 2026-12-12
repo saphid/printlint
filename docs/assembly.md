@@ -20,6 +20,10 @@ joint details, hardware placement and any unspecified assembly order.
 
 ## Record what happened
 
+Record **one action per invocation**. To correct two files, run `--counts`
+separately for each one. Repeating an action or combining actions exits 2
+without changing the record or sheet.
+
 Use `--counts FILE USABLE FAILED` with the exact file name in the manifest.
 Both numbers are **totals**, not increments. In this example the project needs
 one body and one lid. The first lid failed and its replacement was usable:
@@ -56,8 +60,9 @@ part and instance file before applying saved counts. Even a manifest formatting
 change makes the whole record stale. Keep the old directory and choose a new
 one for revised files, or use `--restart` to discard all confirmations.
 Do not edit inputs during a run. Missing files and malformed records fail
-without silently starting over. For an unreadable record, keep it for recovery
-and choose a new directory.
+without silently starting over. Even `--restart` refuses a malformed record
+or duplicate JSON keys at any level. Keep the original for recovery and
+choose a new directory.
 
 The tool locks the local build directory across processes. It atomically replaces
 `progress.json` first, then `sheet.html`. If interrupted, rerun without an action

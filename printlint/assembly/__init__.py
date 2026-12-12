@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -115,23 +116,46 @@ def _validate(sheet: BuildSheet) -> None:
         raise ValueError("Confirm all required pieces and hardware before recording fit")
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate key in assembly record")
+    return fields
+
+
 def _resume(path: Path, fingerprint: str, submission: Submission, restart: bool) -> BuildSheet | None:
     if path.stat().st_size > _MAX_JSON:
         raise ValueError("Oversized assembly record")
     try:
-        saved = json.loads(path.read_bytes())
-        if not isinstance(saved, dict) or saved.get("format") != "printlint-assembly-1":
-            raise ValueError("Unknown assembly record format")
+        saved = json.loads(path.read_bytes(), object_pairs_hook=_unique_fields)
+    except RecursionError as error:
+        raise ValueError("Malformed assembly record") from error
+    if (
+        not isinstance(saved, dict)
+        or saved.keys() != {"format", "fingerprint", "counts", "hardware_ready", "fit"}
+        or saved["format"] != "printlint-assembly-1"
+        or not isinstance(saved["fingerprint"], str)
+        or not re.fullmatch("[0-9a-f]{64}", saved["fingerprint"])
+        or not isinstance(saved["counts"], dict)
+        or not saved["counts"]
+        or type(saved["hardware_ready"]) is not bool
+        or saved["fit"] not in ("pending", "failed", "assembled")
+    ):
+        raise ValueError("Malformed assembly record")
+    counts = {}
+    for name, pair in saved["counts"].items():
+        if not name or not isinstance(pair, list) or len(pair) != 2 or any(type(value) is not int or value < 0 for value in pair):
+            raise ValueError("Malformed print counts in assembly record")
+        if saved["fit"] != "pending" and pair[0] == 0:
+            raise ValueError("Fit recorded without all required pieces")
+        counts[name] = (pair[0], pair[1])
+    if saved["fingerprint"] != fingerprint:
         if restart:
             return None
-        if saved["fingerprint"] != fingerprint:
-            raise ChangedInputs("Inputs changed. Use a new build directory or --restart to discard old confirmations.")
-        counts = {name: (good, failed) for name, (good, failed) in saved["counts"].items()}
-        sheet = BuildSheet(path.with_name("sheet.html"), submission, fingerprint, counts, saved["hardware_ready"], saved["fit"])
-    except (AttributeError, KeyError, TypeError, RecursionError) as error:
-        raise ValueError("Malformed assembly record") from error
+        raise ChangedInputs("Inputs changed. Use a new build directory or --restart to discard old confirmations.")
+    sheet = BuildSheet(path.with_name("sheet.html"), submission, fingerprint, counts, saved["hardware_ready"], saved["fit"])
     _validate(sheet)
-    return sheet
+    return None if restart else sheet
 
 
 def build_sheet(

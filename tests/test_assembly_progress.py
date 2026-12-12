@@ -15,6 +15,7 @@ from PIL import Image
 
 import printlint.assembly as assembly
 from printlint.assembly import ChangedInputs, build_sheet
+from printlint.assembly.__main__ import main
 
 
 @pytest.fixture
@@ -97,7 +98,7 @@ def test_changed_inputs_never_reuse_completion(project, change):
         os.utime(target, ns=(timestamp, timestamp))
     else:
         if change == "quantity":
-            manifest["parts"][0]["quantity"] = 3
+            manifest["parts"][0]["quantity"] = 1
         elif change == "pose":
             manifest["assembly_instances"][1]["translate_mm"][2] += 1
         else:
@@ -134,7 +135,52 @@ def test_no_invented_instructions_or_active_markup(project):
     assert build_sheet(*project, fit="assembled").fit == "assembled"
 
 
-def test_bad_updates_and_corrupt_records_do_not_overwrite_progress(project):
+def _reject_cli(project, monkeypatch, capsys, *args):
+    monkeypatch.setattr(sys, "argv", ["printlint.assembly", *map(str, project), *args])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
+    diagnostic = capsys.readouterr().err
+    assert "error:" in diagnostic and "Traceback" not in diagnostic
+
+
+def test_repeated_and_mixed_actions_preserve_assembled_build(project, monkeypatch, capsys):
+    root, work = project
+    manifest = root / "submission.json"
+    inputs = json.loads(manifest.read_bytes())
+    inputs["parts"][0]["quantity"] = 1
+    manifest.write_text(json.dumps(inputs))
+    build_sheet(*project, counts=("body.stl", 1, 0))
+    build_sheet(*project, counts=("lid.stl", 1, 1))
+    build_sheet(*project, hardware=True)
+    sheet = build_sheet(*project, fit="assembled").path
+    record = work / "progress.json"
+    before = record.read_bytes()
+    sheet.write_bytes(sheet.read_bytes() + b"operator notes")
+    original = sheet.read_bytes()
+    for args in [
+        ("--counts", "lid.stl", "0", "2", "--counts", "body.stl", "1", "0"),
+        ("--fit", "failed", "--fit", "assembled"),
+        ("--hardware", "pending", "--hardware", "ready"),
+        ("--restart", "--restart"),
+        ("--restart", "--fit", "pending"),
+        ("--counts", "lid.stl", "0", "2", "--hardware", "ready"),
+    ]:
+        _reject_cli(project, monkeypatch, capsys, *args)
+        assert record.read_bytes() == before and sheet.read_bytes() == original
+    ambiguous = before.replace(b'"lid.stl":', b'"lid.stl": [0, 2], "lid.stl":')
+    record.write_bytes(ambiguous)
+    _reject_cli(project, monkeypatch, capsys)
+    assert record.read_bytes() == ambiguous and sheet.read_bytes() == original
+    record.write_bytes(before)
+    assert build_sheet(*project).fit == "assembled"
+    build_sheet(*project, counts=("lid.stl", 0, 2))
+    build_sheet(*project, counts=("body.stl", 1, 0))
+    resumed = build_sheet(*project)
+    assert resumed.fit == "pending" and resumed.counts["lid.stl"] == (0, 2)
+
+
+def test_bad_updates_and_corrupt_records_do_not_overwrite_progress(project, monkeypatch, capsys):
     root, work = project
     build_sheet(*project, counts=("body.stl", 1, 0))
     record = work / "progress.json"
@@ -149,16 +195,26 @@ def test_bad_updates_and_corrupt_records_do_not_overwrite_progress(project):
     with pytest.raises(ValueError):
         build_sheet(root, root / "build")
     assert record.read_bytes() == before
+    sheet = work / "sheet.html"
+    sheet.write_bytes(b"operator notes")
     for damage in [
         b"{",
         b"[]",
+        b'{"format":"printlint-assembly-1"}',
+        before.replace(b'"lid.stl":', b'"lid.stl": [0, 2], "lid.stl":'),
+        before.replace(b'"fit":', b'"fit": "assembled", "fit":'),
+        before.replace(b'"body.stl":', rb'"body\u002estl": [0, 1], "body.stl":'),
+        json.dumps(dict(json.loads(before), fingerprint="bad")).encode(),
         json.dumps(dict(json.loads(before), fit="assembled")).encode(),
         json.dumps(dict(json.loads(before), counts={"body.stl": None})).encode(),
     ]:
         record.write_bytes(damage)
-        with pytest.raises(ValueError):
-            build_sheet(*project)
-        assert record.read_bytes() == damage
+        for restart in (False, True):
+            with pytest.raises(ValueError):
+                build_sheet(*project, restart=restart)
+            assert record.read_bytes() == damage and sheet.read_bytes() == b"operator notes"
+            _reject_cli(project, monkeypatch, capsys, *(["--restart"] if restart else []))
+            assert record.read_bytes() == damage and sheet.read_bytes() == b"operator notes"
 
 
 @pytest.mark.parametrize("interrupted", ["progress.json", "sheet.html"])
