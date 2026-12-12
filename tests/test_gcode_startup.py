@@ -36,6 +36,31 @@ def test_startup_and_equivalent_split_purge(tmp_path, start):
     assert check(path, printer="mk4").passed_strict
 
 
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ((0, -4, 15), (315, -4, 0.2)),
+        ((0, -100, 15), (15, -100, 0.2)),
+        ((-300, -4, 15), (15, -4, 0.2)),
+        ((1, -4, 15), (15, -4, 0.2)),
+        ((0, -5, 15), (15, -4, 0.2)),
+        ((0, -4, 14), (15, -4, 0.2)),
+        ((0, -4, 15), (16, -4, 0.2)),
+        ((0, -4, 15), (15, -5, 0.2)),
+        ((0, -4, 15), (15, -4, 0.3)),
+        ((15, -4, 15), (0, -4, 0.2)),
+        ((0, -4, 0.2), (15, -4, 15)),
+    ],
+)
+def test_custom_first_ramp_outside_mk4_purge_stroke_still_warns(tmp_path, start, end):
+    approach = "G0 X{} Y{} Z{}\n".format(*start)
+    ramp = "G0 X{} Y{} Z{} E7 ; purge\n".format(*end)
+    path = _job(tmp_path, "G28\nM83\n;TYPE:Custom\n" + approach + ramp + LAYER + LINE)
+    report = check(path, printer="mk4")
+    assert not report.passed_strict
+    assert [warning.location for warning in report.warnings if warning.rule == "G007"] == [end]
+
+
 @pytest.mark.parametrize(("start_z", "end_z"), [(0.2, 0.4), (0.4, 0.2)])
 def test_first_real_ramp_after_startup(tmp_path, start_z, end_z):
     path = _job(tmp_path, START + LAYER + f"G0 X40 Y40 Z{start_z}\nG1 X50 Z{end_z} E1 ; purge\n")
