@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TextIO
 
 from ._version import __version__
+from .plain import _SAFE_ARG_WIN
 
 REPO_URL = "https://github.com/saphid/printlint"
 NEW_ISSUE_URL = f"{REPO_URL}/issues/new"
@@ -186,7 +187,7 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 _ORIENT = re.compile(r"printlint orient ")
 _REPORT_FIELD = re.compile(r'(?P<field>"fix"\s*:\s*)(?=")|printlint orient ')
-_WINDOWS_PATH = re.compile(r'''(?:--[\w-]+=)?(?:"?(?:[A-Za-z]:\\|\\\\)|[^\s'"\\/=]+\\(?=[\w.$]))''')
+_WINDOWS_ROOT = re.compile(r'(?:--[\w-]+=)?"?(?:[A-Za-z]:\\|\\\\)')
 _POWERSHELL_LITERAL = re.compile(r"(--[\w-]+=)?'((?:[^']|'')+)'([).,;]*)")
 _PATH_ROOT = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/)")
 # An absolute path: /a/b, ~/a/b, C:\a\b, C:/a/b or \\server\share\b, not preceded by a word character (so ``g/cm^3`` and
@@ -241,6 +242,14 @@ def _basename(path: str) -> str:
     return name or path
 
 
+def _windows_separators(text: str, start: int) -> bool:
+    """Preserve drive and UNC roots and bare relative paths emitted by the Windows renderer."""
+    if _WINDOWS_ROOT.match(text, start):
+        return True
+    bare = _SAFE_ARG_WIN.match(text, start)
+    return bool(bare and "/" not in bare[0] and "\\" in bare[0].rstrip("\\"))
+
+
 def _command_words(text: str, stream: io.StringIO, start: int) -> tuple[list[tuple[str, str]], int]:
     """Pair each logical argument with its spelling, up to the first unquoted newline."""
     stream.seek(start)
@@ -252,7 +261,7 @@ def _command_words(text: str, stream: io.StringIO, start: int) -> tuple[list[tup
         if text[start] in " \t":
             start += 1
             continue
-        lexer.escape = "" if _WINDOWS_PATH.match(text, start) else "\\"
+        lexer.escape = "" if _windows_separators(text, start) else "\\"
         value = lexer.get_token()
         if value is None or value.startswith("<redacted>"):
             raise ValueError("incomplete command")
@@ -262,14 +271,14 @@ def _command_words(text: str, stream: io.StringIO, start: int) -> tuple[list[tup
         token = text[start:end]
         if "\\" in token and "''" in token and (literal := _POWERSHELL_LITERAL.fullmatch(token)):
             value = (literal[1] or "") + literal[2].replace("''", "'") + literal[3]
+        if "\\" in token and not _looks_like_path(value) and any(_SAFE_ARG_WIN.match(part) for part in token.split("\\")[1:]):
+            raise ValueError("ambiguous path separators")
         words.append((value, token))
         start = end
     return words, start
 
 
 def _remedy_word(value: str, token: str) -> str:
-    if not _looks_like_path(value):
-        return token
     if value.startswith("--") and "=" in value:
         flag, _, path = value.partition("=")
         return flag + "=" + shlex.quote(_basename(path))

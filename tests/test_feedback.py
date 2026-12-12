@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -11,12 +12,14 @@ import shutil
 import subprocess
 import sys
 import urllib.parse
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import trimesh
 
-from printlint import feedback
+from printlint import feedback, plain
 from printlint.cli import main
 from printlint.mcp_server import TOOLS, handle_message
 
@@ -423,6 +426,57 @@ def test_feedback_quoted_command_arguments(root):
     command = f"printlint check '{target}' --printer a1mini"
     draft = _mcp({"command": command})["structuredContent"]
     assert draft["fields"]["command"] == _query(draft["url"])["command"] == "printlint check part.stl --printer a1mini"
+
+
+@pytest.mark.parametrize("prefix", ["-", "+", "=", ".", "_", "@", "$"])
+def test_windows_relative_paths_in_feedback(prefix, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    target = Path("samples", prefix + "series", "tile.stl")
+    target.parent.mkdir(parents=True)
+    trimesh.creation.box((20, 20, 8)).apply_translation((0, 0, 8)).export(target)
+    with monkeypatch.context() as renderer:
+        if os.name != "nt":
+            renderer.setattr(plain, "Path", PureWindowsPath)
+            renderer.setattr(plain, "os", SimpleNamespace(name="nt", curdir=".", path=ntpath))
+        command = f"printlint check {plain._shell_arg(plain.Path(target))} --printer a1mini"
+        assert main(["check", str(target), "--printer", "a1mini"]) == 1
+    report = capsys.readouterr().out
+    folder = str(PureWindowsPath(target.parent)) + "\\"
+    assert "FAIL P003" in report and "--seat --printer a1mini -o" in report and report.count(folder) == 2
+    expected = report.replace(folder, "").strip()
+    cached = json.loads((feedback.cache_dir() / feedback.LAST_CHECK_FILE).read_text(encoding="utf-8"))
+    assert cached["command"] == "printlint check tile.stl --printer a1mini"
+    for options in ({"command": command}, {}):
+        result = _mcp({"output": report, **options})
+        draft = result["structuredContent"]
+        assert json.loads(result["content"][0]["text"]) == draft
+        fields = _query(draft["url"])
+        assert fields.get("command") == draft["fields"].get("command") == (cached["command"] if options else None)
+        assert fields["output"] == draft["fields"]["output"] == expected
+    assert cached["output"] == expected
+    for index, (args, piped) in enumerate([(["--last"], ""), ([], report), ([], report + "other\n")]):
+        monkeypatch.setattr(feedback, "_read_stdin", lambda text=piped: text)
+        saved = tmp_path / f"report-{index}.txt"
+        assert main(["feedback", "--no-open", "--save-output", str(saved), *args]) == 0
+        preview = capsys.readouterr().out
+        fields = _query(preview.splitlines()[-1])
+        assert fields.get("command") == (cached["command"] if args or piped == report else None)
+        assert "samples" not in preview and "series" not in preview
+        assert fields["output"] == saved.read_text(encoding="utf-8").strip() == (piped or report).replace(folder, "").strip()
+
+
+def test_feedback_keeps_posix_escapes_without_reusing_raw_remedy_words():
+    target = r"tile\ \(2\).stl"
+    draft = _mcp({"command": f"printlint check {target}", "output": f"Fix: printlint orient {target} -o copy.stl"})["structuredContent"]
+    assert draft["fields"]["command"] == "printlint check 'tile (2).stl'"
+    assert draft["fields"]["output"] == "Fix: printlint orient 'tile (2).stl' -o copy.stl"
+
+
+def test_feedback_rejects_ambiguous_unquoted_separators():
+    target = r"samples(2)\-series\tile.stl"
+    draft = _mcp({"command": f"printlint check {target}", "output": f"Fix: printlint orient {target} -o copy.stl"})["structuredContent"]
+    assert draft["fields"]["command"] == "<redacted>"
+    assert draft["fields"]["output"] == "Fix: printlint orient <redacted>"
 
 
 @pytest.mark.parametrize("fragment", ["<redacted>", "'incomplete"])
