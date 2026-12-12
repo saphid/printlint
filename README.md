@@ -339,7 +339,7 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `S002` | T2 | brief | Estimated mass (slicer's estimate with `--slicer` when available, otherwise shell+infill model) `<= max_mass_g` |
 | `S003` | T1 | brief | Fastener count `<= max_fasteners` (counts primary screws/bolts/pins by default; `fastener_mode = "all"` counts nuts/washers/inserts too) |
 | `A001` | T1 | universal | Assembled `assembly_instances` overlap `<= 1 mm^3` pairwise and match declared part counts (static pose; use `sweep_clearance` for trajectories) |
-| `A002` | T3 | universal | Assembled instances are physically engaged (`surface gap <= 3 mm`) |
+| `A002` | T3 | universal | Assembly instances form one group through neighbors with surface gaps of at most 3 mm. The ends of a chain can be farther apart. Proximity does not prove contact, attachment or retention. |
 | `C001` | T1/T3 | brief | Free-standing CoM inside footprint (supports `use_rotate_deg` and `load_point_mm`) + static tip-over angle check |
 | `G001–G013` | T1–T3 | gcode | Sliced `.gcode` / multi-plate `.gcode.3mf` bounds & exclusion zones, start/end sequences, G2/G3 arc layer connectivity (layers follow slicer `; Z_HEIGHT:` / `;Z:` markers, so scarf-seam ramps stay in one layer), enclosed heat-creep (active chamber cooling aware), min layer time, AMS-aware tool changes (`--multicolor`), non-planar XYZ extrusion, slicer/profile drift (printer ID/nozzle/material), aux-fan proximity, and AMS/plate preflight: incompatible mixed materials (G010), flush + prime-tower waste (G011), bed plate type vs material and bed temperature (G012), and missing brims (G013) |
 
