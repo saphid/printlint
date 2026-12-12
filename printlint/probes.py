@@ -571,9 +571,15 @@ def clearance_probe(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
     yield Finding("clearance", ok, f"inter-body gap {gap:.2f} mm (want {lo:g}..{hi:g})", name, round(gap, 3), lo, tier=1)
 
 
+def _sweep_center(bounds: tuple[float, ...], origin: np.ndarray) -> tuple[float, float, float]:
+    """Return a local bounding box midpoint in assembly coordinates."""
+    center = origin + (np.asarray(bounds[:3]) + bounds[3:]) * 0.5
+    return round(float(center[0]), 1), round(float(center[1]), 1), round(float(center[2]), 1)
+
+
 @probe("sweep_clearance")
 def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Insertion/removal trajectory clearance: translates/rotates `role` over `steps` from its assembled pose and verifies zero collisions (and optional min_clearance_mm) against stationary obstacle roles."""
+    """Check overlap and optional clearance at sampled poses after leaving the assembled pose."""
     placed = placed_instances(ctx)
     if not placed:
         yield Finding("sweep_clearance", False, "no assembly_instances available for sweep_clearance", name, tier=1)
@@ -642,27 +648,30 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         )
         return
 
-    moving_mans: list[tuple[str, object, np.ndarray]] = []
-    for idx_str, fname, inst_role, inst_mesh in moving_entries:
+    moving_mans = []
+    for idx_str, fname, _, inst_mesh in moving_entries:
+        origin = inst_mesh.bounds.mean(axis=0)
+        inst_mesh.apply_translation(-origin)
         man, ok_m, msg_m = trimesh_to_manifold(inst_mesh)
         if not ok_m or man is None:
             yield Finding("sweep_clearance", False, f"cannot sweep non-manifold {idx_str}:{fname}: {msg_m}", name, tier=1)
             return
         if pivot_override is not None:
-            piv = np.asarray(pivot_override, dtype=np.float64)
+            piv = np.asarray(pivot_override, dtype=np.float64) - origin
         else:
             cm = inst_mesh.center_mass if (inst_mesh.is_watertight and np.all(np.isfinite(inst_mesh.center_mass))) else inst_mesh.centroid
             piv = np.asarray(cm, dtype=np.float64)
-        moving_mans.append((inst_role, man, piv))
+        moving_mans.append((man, inst_mesh, origin, piv))
 
-    obs_mans: list[tuple[str, object, tuple[float, float, float, float, float, float]]] = []
+    obs_mans = []
     for idx_str, fname, inst_role, inst_mesh in obstacle_entries:
+        origin = inst_mesh.bounds.mean(axis=0)
+        inst_mesh.apply_translation(-origin)
         man, ok_m, msg_m = trimesh_to_manifold(inst_mesh)
         if not ok_m or man is None:
             yield Finding("sweep_clearance", False, f"cannot check sweep against non-manifold {idx_str}:{fname}: {msg_m}", name, tier=1)
             return
-        bb_raw = [float(v) for v in man.bounding_box()]
-        obs_mans.append((inst_role, man, (bb_raw[0], bb_raw[1], bb_raw[2], bb_raw[3], bb_raw[4], bb_raw[5])))
+        obs_mans.append((inst_role, man, inst_mesh, origin, man.bounding_box()))
 
     dx, dy, dz = trans_vec
     rx_d, ry_d, rz_d = rot_vec
@@ -671,7 +680,9 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
     worst_overlap = 0.0
     worst_overlap_info: tuple[float, list[float], list[float], str, tuple[float, float, float]] | None = None
     worst_gap = float("inf")
-    worst_gap_info: tuple[float, list[float], list[float], str, tuple[float, float, float]] | None = None
+    worst_gap_tolerance = 0.0
+    failed_gap = float("inf")
+    failed_gap_info: tuple[float, list[float], list[float], str, tuple[float, float, float]] | None = None
 
     for step_i in range(1, steps + 1):
         t = step_i / float(steps)
@@ -687,14 +698,15 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         off_disp = [round(float(step_trans[0]), 2), round(float(step_trans[1]), 2), round(float(step_trans[2]), 2)]
         rot_disp = [round(step_rot[0], 2), round(step_rot[1], 2), round(step_rot[2], 2)]
 
-        for _, mov_man, piv in moving_mans:
+        for mov_man, mov_mesh, mov_origin, piv in moving_mans:
             mat34 = np.zeros((3, 4), dtype=np.float64)
             mat34[:, :3] = r33
-            mat34[:, 3] = piv - r33 @ piv + step_trans
-            moving_t = mov_man.transform(mat34)  # type: ignore[attr-defined]
-            mb = tuple(float(v) for v in moving_t.bounding_box())
+            offset = piv - r33 @ piv + step_trans
 
-            for obs_role, obs_man, ob in obs_mans:
+            for obs_role, obs_man, obs_mesh, obs_origin, ob in obs_mans:
+                mat34[:, 3] = (mov_origin - obs_origin) + offset
+                moving_t = mov_man.transform(mat34)
+                mb = moving_t.bounding_box()
                 aabb_overlap = (
                     mb[0] <= ob[3] + 1e-4
                     and mb[3] >= ob[0] - 1e-4
@@ -710,70 +722,70 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
                         vol = max(0.0, float(ix.volume()))
                         if vol > worst_overlap:
                             ib = tuple(float(v) for v in ix.bounding_box())
-                            if all(math.isfinite(v) for v in ib):
-                                loc = (
-                                    round(0.5 * (ib[0] + ib[3]), 1),
-                                    round(0.5 * (ib[1] + ib[4]), 1),
-                                    round(0.5 * (ib[2] + ib[5]), 1),
-                                )
-                            else:
-                                loc = (
-                                    round(0.5 * (mb[0] + mb[3]), 1),
-                                    round(0.5 * (mb[1] + mb[4]), 1),
-                                    round(0.5 * (mb[2] + mb[5]), 1),
-                                )
+                            loc = _sweep_center(ib if all(math.isfinite(v) for v in ib) else mb, obs_origin)
                             worst_overlap = vol
                             worst_overlap_info = (t, off_disp, rot_disp, obs_role, loc)
 
                 if min_clearance is not None:
-                    gap = 0.0 if vol > 1e-6 else float(moving_t.min_gap(obs_man, search_limit))
+                    gap = 0.0 if vol > 0 else float(moving_t.min_gap(obs_man, search_limit))
+                    tolerance = _gap_tolerance(mov_mesh, obs_mesh) if gap > 0 else 0.0
                     if gap < worst_gap:
-                        # Approximate location midway between moving & obstacle bounds overlap
-                        gx = round(0.5 * (max(mb[0], ob[0]) + min(mb[3], ob[3])) if mb[0] <= ob[3] and ob[0] <= mb[3] else 0.5 * (mb[0] + mb[3]), 1)
-                        gy = round(0.5 * (max(mb[1], ob[1]) + min(mb[4], ob[4])) if mb[1] <= ob[4] and ob[1] <= mb[4] else 0.5 * (mb[1] + mb[4]), 1)
-                        gz = round(0.5 * (max(mb[2], ob[2]) + min(mb[5], ob[5])) if mb[2] <= ob[5] and ob[2] <= mb[5] else 0.5 * (mb[2] + mb[5]), 1)
                         worst_gap = gap
-                        worst_gap_info = (t, off_disp, rot_disp, obs_role, (gx, gy, gz))
+                        worst_gap_tolerance = tolerance
+                    if gap < min_clearance - tolerance and gap < failed_gap:
+                        low = np.maximum(mb[:3], ob[:3])
+                        high = np.minimum(mb[3:], ob[3:])
+                        loc = _sweep_center((*low, *high), obs_origin)
+                        failed_gap = gap
+                        failed_gap_info = (t, off_disp, rot_disp, obs_role, loc)
 
     if worst_overlap > max_overlap and worst_overlap_info is not None:
         t_w, off_w, rot_w, obs_w, loc_w = worst_overlap_info
         yield Finding(
             "sweep_clearance",
             False,
-            f"collision along sweep at t={t_w:.2f} (offset {off_w} mm, rot {rot_w} deg) against '{obs_w}': "
-            f"overlap {worst_overlap:.2f} mm^3 > {max_overlap:g} mm^3 at {list(loc_w)}",
+            f"collision at sweep sample t={t_w:.2f} (offset {off_w} mm, rot {rot_w} deg) against '{obs_w}': "
+            f"overlap {worst_overlap} mm^3 > {max_overlap} mm^3 at {list(loc_w)}",
             name,
-            round(worst_overlap, 3),
+            worst_overlap,
             max_overlap,
             tier=1,
             location=loc_w,
         )
         return
 
-    if min_clearance is not None and worst_gap < min_clearance and worst_gap_info is not None:
-        t_g, off_g, rot_g, obs_g, loc_g = worst_gap_info
+    if min_clearance is not None and failed_gap_info is not None:
+        t_g, off_g, rot_g, obs_g, loc_g = failed_gap_info
+        gap_text = f"{failed_gap:.9g}"
+        if float(gap_text) >= min_clearance:
+            gap_text = str(failed_gap)
         yield Finding(
             "sweep_clearance",
             False,
-            f"clearance violation along sweep at t={t_g:.2f} (offset {off_g} mm, rot {rot_g} deg) against '{obs_g}': "
-            f"min gap {worst_gap:.2f} mm < {min_clearance:g} mm at {list(loc_g)}",
+            f"insufficient clearance at sweep sample t={t_g:.2f} (offset {off_g} mm, rot {rot_g} deg) against '{obs_g}': "
+            f"min gap {failed_gap} mm < {min_clearance} mm at {list(loc_g)}",
             name,
-            round(worst_gap, 3),
+            failed_gap,
             min_clearance,
             tier=1,
             location=loc_g,
+            plain=f"At sample {round(t_g * steps)} of {steps}, the gap to '{obs_g}' is {gap_text} mm. The brief requires {min_clearance} mm.",
+            fix="Increase the clearance between the parts at this position.",
         )
         return
 
     n_obs = len(obs_mans)
     if min_clearance is not None:
+        qualifier = "at least " if worst_gap == search_limit else ""
+        comparison = f"min gap {qualifier}{worst_gap} mm, required {min_clearance} mm"
+        if worst_gap < min_clearance:
+            comparison += f", within coordinate roundoff ({worst_gap_tolerance:.3g} mm)"
         yield Finding(
             "sweep_clearance",
             True,
-            f"clear across {steps} steps vs {n_obs} obstacle(s) (max overlap {worst_overlap:.2f} mm^3, "
-            f"min gap {worst_gap:.2f} mm >= {min_clearance:g} mm)",
+            f"{steps} sampled poses vs {n_obs} obstacle(s): max overlap {worst_overlap} mm^3, {comparison}",
             name,
-            round(worst_gap, 3),
+            worst_gap,
             min_clearance,
             tier=1,
         )
@@ -781,9 +793,9 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         yield Finding(
             "sweep_clearance",
             True,
-            f"clear across {steps} steps vs {n_obs} obstacle(s) (max overlap {worst_overlap:.2f} mm^3 <= {max_overlap:g} mm^3)",
+            f"{steps} sampled poses vs {n_obs} obstacle(s): max overlap {worst_overlap} mm^3 <= {max_overlap} mm^3",
             name,
-            round(worst_overlap, 3),
+            worst_overlap,
             max_overlap,
             tier=1,
         )
