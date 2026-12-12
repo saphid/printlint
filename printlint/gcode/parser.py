@@ -537,7 +537,9 @@ def _parse_gcode_text(
     header_printer_settings_id: str | None = None
     header_nozzle_mm: float | None = None
 
-    print_time_s: float | None = None
+    total_time_s: float | None = None
+    normal_time_s: float | None = None
+    model_time_s: float | None = None
     nozzle_targets: dict[int, float | None] = {}
     bed_target: float | None = None
     nozzle_temp: float | None = None
@@ -648,12 +650,18 @@ def _parse_gcode_text(
                         ]
                         if vals:
                             header_filament_weights = vals
-                if print_time_s is None:
-                    m_t = _TIME_RE.search(line)
-                    if m_t:
-                        parsed_t = _parse_duration_s(m_t.group(1))
-                        if parsed_t is not None:
-                            print_time_s = parsed_t
+                if total_time_s is None:
+                    for estimate in _TIME_RE.finditer(line):
+                        duration = _parse_duration_s(estimate["duration"])
+                        if duration is None:
+                            continue
+                        if estimate["total"]:
+                            total_time_s = duration
+                            break
+                        if estimate["model"]:
+                            model_time_s = model_time_s or duration
+                        else:
+                            normal_time_s = normal_time_s or duration
                 if header_printer_model is None:
                     m_pm = _PRINTER_MODEL_RE.match(line)
                     if m_pm:
@@ -1069,8 +1077,8 @@ def _parse_gcode_text(
     if filament_g is None and total_e > 0:
         filament_g = round((total_e * 2.4053 / 1000.0) * 1.24, 2)
 
-    if print_time_s is None and plate_meta is not None and plate_meta.prediction_s is not None:
-        print_time_s = plate_meta.prediction_s
+    prediction_s = plate_meta.prediction_s if plate_meta else None
+    print_time_s = total_time_s or normal_time_s or prediction_s or model_time_s
 
     # Resolve structured slicer/AMS metadata
     eff_printer_model_id = (plate_meta.printer_model_id if plate_meta else None) or header_printer_model_id

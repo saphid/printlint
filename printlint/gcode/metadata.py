@@ -15,7 +15,12 @@ if TYPE_CHECKING:
 _TOTAL_FILAMENT_G_RE = re.compile(r"total filament weight \[g\]\s*[:=]\s*([\d.,;\s]+)", re.IGNORECASE)
 _FILAMENT_USED_G_RE = re.compile(r"(?:filament used \[g\]|filament weight \[g\])\s*[:=]\s*([\d.,;\s]+)", re.IGNORECASE)
 _TIME_RE = re.compile(
-    r"(?:estimated printing time[^:=]*|model printing time|total estimated time)\s*[:=]\s*(.+)", re.IGNORECASE
+    r";\s*(?:(?P<total>total estimated time)|(?P<model>model printing time)|estimated printing time(?:\s*\(normal mode\))?)"
+    r"\s*[:=](?P<duration>[^;]{1,128})(?=;|$)",
+    re.IGNORECASE,
+)
+_DURATION_RE = re.compile(
+    "".join(rf"(?:([0-9]+(?:\.[0-9]+)?)\s*{unit}\s*)?" for unit in "dhms"), re.IGNORECASE | re.ASCII
 )
 _SPIRAL_VASE_RE = re.compile(r"^;\s*spiral_vase\s*[:=]\s*(1|true)\b", re.IGNORECASE)
 _PRINTING_OBJ_RE = re.compile(r"^;\s*printing\s+object\s+(.+)$", re.IGNORECASE)
@@ -319,12 +324,9 @@ def _aggregate_filaments(plates: list[GcodeAnalysis]) -> tuple[dict[str, Any], .
 
 
 def _parse_duration_s(raw: str) -> float | None:
-    s = raw.strip()
-    total = 0.0
-    matched = False
-    for unit, mult in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
-        m = re.search(rf"(\d+(?:\.\d+)?)\s*{unit}\b", s)
-        if m:
-            total += float(m.group(1)) * mult
-            matched = True
-    return total if matched else None
+    match = _DURATION_RE.fullmatch(raw.strip())
+    if not match:
+        return None
+    days, hours, minutes, seconds = (float(value or 0) for value in match.groups())
+    total = days * 86400 + hours * 3600 + minutes * 60 + seconds
+    return total if total > 0 else None
