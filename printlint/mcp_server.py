@@ -113,6 +113,27 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "printlint_folio_return",
+        "description": "Compare two single-plate Studio archives to a labeled Folio handoff offline. Writes a separate review. Cannot prove origin.",
+        "inputSchema": {
+            "type": "object", "required": ["target", "pair", "tray", "lid", "out"], "additionalProperties": False,
+            "properties": {
+                "target": {"type": "string", "description": "Original Folio project folder"},
+                "pair": {"type": "string", "description": "Issued pair folder with manifest and labeled STLs"},
+                "tray": {"type": "string", "description": "Tray .gcode.3mf"},
+                "lid": {"type": "string", "description": "Lid .gcode.3mf"},
+                "out": {"type": "string", "description": "New independent folder for the report and toolpath previews"},
+            },
+        },
+        "outputSchema": {
+            "type": "object", "required": ["status", "page", "report", "previews", "jobs", "next", "limits"], "additionalProperties": True,
+            "properties": {
+                "status": {"type": "string", "enum": ["consistent", "stop"]}, "page": {"type": "string"}, "report": {"type": "string"},
+                "previews": {"type": "object"}, "jobs": {"type": "object"}, "next": {"type": "string"}, "limits": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "printlint_check",
         "description": (
             "Lint a 3D-printable mesh (.stl/.3mf/.obj, or optional .step/.stp via printlint[cad]), "
@@ -341,6 +362,10 @@ def _run_check(args: dict[str, Any]) -> Report:
 
 
 def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "printlint_folio_return":
+        from .project.folio_return import folio_return
+
+        return folio_return(**args)
     if name == "printlint_handoff":
         return handoff(**args)
     if name == "printlint_project":

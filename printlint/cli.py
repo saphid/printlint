@@ -1,4 +1,4 @@
-"""printlint check | inspect | render | orient | rules | profiles | project | handoff | mcp"""
+"""printlint check | inspect | render | orient | rules | profiles | project | handoff | folio-return | mcp"""
 
 from __future__ import annotations
 
@@ -172,6 +172,15 @@ def build_parser() -> argparse.ArgumentParser:
     pair.add_argument("directory", help="new folder outside the project, or the existing pair with --verify")
     pair.add_argument("--verify", action="store_true", help="check both copies and manifest against the original without writing")
     pair.add_argument("--json", action="store_true", help="return the manifest and import instructions as JSON")
+
+    review = sp.add_parser("folio-return", help="compare two returned Studio plates to an issued Folio pair offline",
+                           allow_abbrev=False, description="Review separately sliced P1S/PETG Folio files. Labels cannot prove origin.")
+    review.add_argument("target", help="original Folio project folder")
+    review.add_argument("pair", help="issued handoff folder with manifest and labeled STLs")
+    review.add_argument("--tray", required=True, action=_ProjectOption, help="Studio single-plate tray archive (.gcode.3mf)")
+    review.add_argument("--lid", required=True, action=_ProjectOption, help="Studio single-plate lid archive (.gcode.3mf)")
+    review.add_argument("--out", required=True, action=_ProjectOption, help="new independent folder for the report and toolpaths")
+    review.add_argument("--json", action="store_true", help="emit the structured review")
 
     c = sp.add_parser("check", help="lint a mesh/STEP file, submission directory, or .gcode/.gcode.3mf")
     c.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad]), submission directory, or .gcode/.gcode.3mf")
@@ -377,6 +386,33 @@ def _cmd_project(args: argparse.Namespace) -> int:
 
 def _main(a: argparse.Namespace) -> int:
 
+    if a.cmd == "folio-return":
+        from .project.folio_return import describe as describe_plate
+        from .project.folio_return import folio_return
+
+        try:
+            review = folio_return(a.target, a.pair, tray=a.tray, lid=a.lid, out=a.out)
+        except (ValueError, OSError) as error:
+            if a.json:
+                print(json.dumps({"error": str(error)}))
+            else:
+                print(f"Folio return error: {error}", file=sys.stderr)
+            return 2
+        if a.json:
+            print(json.dumps(review, indent=2, allow_nan=False))
+        else:
+            print(f"Folio returns · {review['status']} · open {review['page']}")
+            for role, job in review["jobs"].items():
+                print(f"{role.title()} · {describe_plate(job)}")
+                if job["preview"]:
+                    print(f"  Toolpaths · {review['previews'][role]}")
+                for reason in job["reasons"]:
+                    print(f"  Stop. {reason}")
+            if review["status"] == "consistent":
+                print(f"Total estimate · {estimates(review['estimates'])}")
+            print(f"Detailed report · {review['report']}")
+            print(review["next"], review["limits"])
+        return int(review["status"] == "stop")
     if a.cmd == "handoff":
         try:
             pair = handoff(a.target, a.directory, verify=a.verify)

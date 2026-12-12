@@ -37,6 +37,8 @@ For a fitted box, call `printlint_project` with a new `target` directory, `reque
 
 For a strict Folio P1S/PETG project, use `printlint_handoff` with the original `target` and a new `directory` outside it. Add `verify: true` to recheck an existing pair. Return both labeled filenames and the manual import instructions. This verifies copies, not job provenance, printing, or fit.
 
+When available, call `printlint_folio_return` with the original `target`, issued `pair` folder, separate `tray` and `lid` Studio archives and a new `out` folder. Return the review page and any reasons to stop. A `consistent` result is a best-effort comparison only. Never infer origin, available filament, printing or fit from it.
+
 ## How to Run
 
 Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` to `check` and `inspect` and parse stdout. Exit codes: `0` pass, `1` lint failure or incomplete inspection, `2` bad arguments, brief or config. Exit `2` prints no JSON: read the error on stderr and fix the command or input. If `inspect` reports `load_errors`, fix those files first. The measurements cover only the files that loaded.
