@@ -126,7 +126,7 @@ def _rail(start: float, end: float, profile: list[tuple[float, float]]) -> md.Ma
 
 
 def _port(across: float, along: float, diameter: float) -> md.Manifold:
-    return md.Manifold.cylinder(_grid(3.5), _grid(diameter/2), -1, 64).translate((_grid(across), _grid(along), _grid(-1)))
+    return md.Manifold.cylinder(_grid(3.5), _grid(diameter) / 2, -1, 64).translate((_grid(across), _grid(along), _grid(-1)))
 
 
 def _tray(design: Folio) -> md.Manifold:

@@ -10,13 +10,15 @@ from io import BytesIO, StringIO
 from pathlib import Path
 
 import manifold3d as md
+import numpy as np
 import pytest
 from PIL import Image, UnidentifiedImageError
 
 from printlint.check import check
 from printlint.cli import main
+from printlint.design.folio import Folio, write_parts
 from printlint.design.folio_fit import GAUGES, measure
-from printlint.geometry import load_mesh_strict, manifold_to_trimesh, trimesh_to_manifold
+from printlint.geometry import load_mesh_strict, manifold_to_trimesh, slice_xy_polygon, trimesh_to_manifold
 from printlint.mcp_server import serve_stdio
 from printlint.project import PRESET, project
 
@@ -114,6 +116,18 @@ def test_folio_project(folio, tmp_path):
         assert (folio / link).resolve().is_relative_to(folio.resolve()) and (folio / link).is_file()
     alternate = _mcp(tmp_path / "alternate", design="folio")["structuredContent"]
     assert alternate == {**result, "page": alternate["page"]}
+
+
+@pytest.mark.parametrize("diameter", [15, 15.0001, 15.9999, 16, 16.0001, 16.0002, 16.0003, 17.9999, 18])
+def test_exported_sd_push_diameters(tmp_path, diameter):
+    write_parts(Folio(sd_push_mm=diameter), tmp_path)
+    tray = load_mesh_strict(tmp_path / "tray.stl")
+    floor = slice_xy_polygon(tray, 0.75)
+    ports = [ring.bounds for ring in floor.interiors if ring.bounds[1] < 3.5 < ring.bounds[3]]
+    assert len(ports) == 4
+    stl_precision = float(np.spacing(np.float32(tray.bounds[1, 0])))
+    for left, front, right, back in ports:
+        assert (right - left, back - front) == pytest.approx((diameter, diameter), abs=stl_precision)
 
 
 def test_edit_and_resume(folio, tmp_path):
