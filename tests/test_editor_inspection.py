@@ -66,6 +66,18 @@ def test_intact_project_from_a_different_newline_platform(saved):
     assert snapshot(saved) == before
 
 
+def test_malformed_field_name_does_not_reach_the_open_dialog(saved):
+    path = saved / "design/design.json"
+    data = json.loads(path.read_bytes())
+    data["broken\ud83d"] = False  # JSON can contain an incomplete surrogate pair.
+    path.write_text(json.dumps(data))
+    before = snapshot(saved)
+    with pytest.raises(ValueError, match="design.json") as error:
+        inspect_design(saved)
+    assert str(error.value).isprintable() and "broken" not in str(error.value)
+    assert snapshot(saved) == before
+
+
 @pytest.mark.parametrize("change", ["jobs", "missing", "wrong type", "duplicate", "extra", "bad mesh", "link"])
 def test_rejects_bad_sources_without_recovery_writes(saved, change, tmp_path):
     record = saved / "project.json"

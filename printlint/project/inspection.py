@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,7 +81,13 @@ def inspect_design(target: str | Path) -> SavedDesign:
         if _read(root / "design/design.json").get("schema") == "printlint.folio":
             raise ValueError("Folio is supported in printlint project. This editor opens fitted boxes only.")
         identity = _identity(root)
-        state, box, report = _validated_design(root)
+        try:
+            state, box, report = _validated_design(root)
+        except ChangedInputs:
+            raise
+        except ValueError as error:
+            # The loader can echo arbitrary JSON field names, including invalid Unicode.
+            raise ValueError("Invalid project data. Open an intact fitted box with its original design.json and checks.") from error
         if not isinstance(box, Box) or state["jobs"] is not None:
             raise ValueError("Expected a fitted box without jobs.")
 
@@ -104,5 +111,5 @@ def inspect_design(target: str | Path) -> SavedDesign:
     except OSError as error:
         name = Path(error.filename).name if error.filename else "the saved files"
         raise ValueError(f"Cannot read {name}. Choose an intact project folder and check access.") from error
-    except (KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as error:
+    except (json.JSONDecodeError, UnicodeError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as error:
         raise ValueError("Invalid project evidence. Choose an intact fitted-box project.") from error
