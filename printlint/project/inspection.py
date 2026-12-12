@@ -1,0 +1,108 @@
+"""Read a design-only fitted box without resuming the project or trusting its paths."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from ..assembly import ChangedInputs
+from ..design import Box, generate
+from . import DESIGN_FILES, _hashes, _read, _summary, _validated_design, next_step
+from .handoff import _plain
+
+
+def _matches(export: Path, digest: str) -> bool:
+    """Only the generator's own text may differ by platform line endings."""
+    raw = export.read_bytes()
+    if hashlib.sha256(raw).hexdigest() == digest:
+        return True
+    if export.suffix not in (".json", ".toml", ".md"):
+        return False
+    other = raw.replace(b"\r\n", b"\n") if b"\r\n" in raw else raw.replace(b"\n", b"\r\n")
+    return hashlib.sha256(other).hexdigest() == digest
+
+
+def _stamp(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _identity(root: Path) -> tuple[tuple[int, ...], ...]:
+    """Detect a moved folder or a replacement even if its bytes are identical."""
+    paths = [root, root / "design", root / "project.json", *(root / "design" / name for name in DESIGN_FILES)]
+    paths.extend(root / name for name in ("index.html", ".assembly.lock") if (root / name).exists() or (root / name).is_symlink())
+    identity = []
+    for i, path in enumerate(paths):
+        _plain(path, directory=i < 2)
+        identity.append(_stamp(path.lstat()))
+    return tuple(identity)
+
+
+@dataclass(frozen=True)
+class SavedDesign:
+    root: Path
+    box: Box
+    summary: dict[str, Any]
+    _identity: tuple[tuple[int, ...], ...]
+    _record: dict[str, str]
+    _files: dict[str, str]
+
+    def verify(self) -> None:
+        """Check again before using an open project as a revision's source."""
+        try:
+            if (_identity(self.root) == self._identity and _hashes(self.root, ("project.json",)) == self._record
+                    and _hashes(self.root / "design", DESIGN_FILES) == self._files):
+                return
+        except (ValueError, OSError):
+            pass
+        raise ValueError("The source moved or changed. Reopen an intact project before saving a revision.")
+
+
+def inspect_design(target: str | Path) -> SavedDesign:
+    """Return an intact, job-free box, including its failures. Never write in the source."""
+    if not isinstance(target, (str, Path)) or not target:
+        raise ValueError("Choose a saved project folder.")
+    root = Path(target).absolute()
+    try:
+        _plain(root, directory=True)
+        _plain(root / "project.json")
+        record = _hashes(root, ("project.json",))
+        state = _read(root / "project.json")
+        if state.get("jobs") is not None or any(root.glob("jobs-*")):
+            raise ValueError("Projects with jobs cannot be edited here. Open a design-only project.")
+        if set(state) != {"format", "jobs", "design"}:
+            raise ValueError("Expected a design-only project record.")
+        _plain(root / "design", directory=True)
+        _plain(root / "design/design.json")
+        if _read(root / "design/design.json").get("schema") == "printlint.folio":
+            raise ValueError("Folio is supported in printlint project. This editor opens fitted boxes only.")
+        identity = _identity(root)
+        state, box, report = _validated_design(root)
+        if not isinstance(box, Box) or state["jobs"] is not None:
+            raise ValueError("Expected a fitted box without jobs.")
+
+        # Hashes detect changed files, but cannot bind a rehashed report or foreign
+        # mesh to the dimensions. Reproduce the evidence from parameters alone.
+        with TemporaryDirectory() as temporary:
+            fresh = Path(temporary) / "design"
+            generate(box, fresh)
+            for name in DESIGN_FILES:
+                if not _matches(fresh / name, state["design"][name]):
+                    raise ValueError(f"{name} does not match this build's fitted box. Open an intact project from the same build.")
+
+        summary = _summary(root, state, box, report, {}, None, None)
+        summary["next"] = next_step(summary)
+        saved = SavedDesign(root, box, summary, identity, record, state["design"])
+        saved.verify()
+        return saved
+    except ChangedInputs as error:
+        detail = str(error).partition(" Use --from")[0]
+        raise ValueError(f"{detail} Open an intact copy of the project.") from error
+    except OSError as error:
+        name = Path(error.filename).name if error.filename else "the saved files"
+        raise ValueError(f"Cannot read {name}. Choose an intact project folder and check access.") from error
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as error:
+        raise ValueError("Invalid project evidence. Choose an intact fitted-box project.") from error
