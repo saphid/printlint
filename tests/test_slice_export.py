@@ -281,6 +281,45 @@ def test_startup_purge_in_front_of_the_bed_is_not_model_deposition(tmp_path, sou
     assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": 215, "bed_c": 60}
 
 
+@pytest.mark.parametrize("comment", [
+    b";", b"; layer_change_gcode = ; layer num/total_layer_count: 1/6", b"; change_layer_gcode = M73 L1",
+    b"; LAYER_CHANGE = M73 L1", b";CHANGE_LAYER: code=1", b";LAYER_COUNT:6", b";LAYER:1 = 0",
+    b";Z:0.2mm", b"; Z_HEIGHT: .2 = 3", b";TYPE:Custom ; perimeter follows", b";FEATURE:Prime; wall next",
+])
+def test_settings_and_notes_do_not_end_the_purge(tmp_path, source, engine, comment):
+    purge = b"G0 X0 Y-4 Z0.2\nG0 X15 E7\n" + comment + b"\nM104 S170\nG0 X25 E4\nM109 S215\n"
+    job = tmp_path / "job.gcode"
+    job.write_bytes(engine["output"].replace(b";Z:0.2", purge + b";Z:0.2", 1))
+    model = Path(hashlib.sha256(source.read_bytes()).hexdigest() + ".stl")
+    _evidence.verify_output(job, model)
+
+
+@pytest.mark.parametrize("marker", [
+    b";Z:0.2", b"; Z_HEIGHT: .2", b";LAYER_CHANGE", b"; CHANGE_LAYER: 1/6", b";LAYER_CHANGE first", b";LAYER:0",
+    b";TYPE:Perimeter", b"; FEATURE: External perimeter", b";FEATURE:Outer wall", b";TYPE:Unknown",
+])
+@pytest.mark.parametrize("note", [b"", b" ; after purge", b";prime = done"])
+def test_first_target_error_after_model_marker(tmp_path, source, engine, marker, note):
+    # The first off-bed stroke is a purge. After a real marker the next one counts,
+    # even if a later wall has a different error.
+    moves = b"G0 X0 Y-4 Z0.2\nG0 X15 E7\n" + marker + note + b"\nM104 S170\nG0 X25 E4\nM109 S215\n"
+    data = engine["output"].replace(b";Z:0.2", moves + b";Z:0.2", 1)
+    wall = b"G1 X50 Y30 E1 F300"
+    engine["output"] = data.replace(wall, b"M140 S45\n" + wall + b"\nM140 S60", 1)
+    line = data.splitlines().index(b"G0 X25 E4") + 1
+    with pytest.raises(SliceError, match=f"first model nozzle target mismatch at layer 1, line {line}: expected 215 .*got 170"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
+
+
+def test_annotated_z_updates_later_target_diagnostic(tmp_path, source, engine):
+    travel = b"G0 X30 Y30 Z0.6 F6000"
+    engine["output"] = engine["output"].replace(b";Z:0.6", b"; Z_HEIGHT: .6 ; third layer").replace(
+        travel, b"M140 S45\nG1 X30.2 E.01\nM140 S60\n" + travel)
+    with pytest.raises(SliceError, match="model bed target mismatch at layer 3"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+
+
 @pytest.mark.parametrize("after_m83", [False, True])
 @pytest.mark.parametrize("lower_during", ["purge", "first deposit"])
 def test_closed_declaration_does_not_start_the_model(tmp_path, source, engine, after_m83, lower_during):

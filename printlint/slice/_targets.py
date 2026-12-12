@@ -12,6 +12,9 @@ from ._prusa import IDENTITY, SliceError
 _HEATER = re.compile(r"(M104|M109|M140|M190)\s+(?:T0\s+)?([SR])([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:\s+T0)?")
 _OPCODE = re.compile(r"[GMT](?:0|[1-9]\d*)|M862\.[13]")
 _SECOND_COMMAND = re.compile(r"[GM]\d")
+# Layer events can carry a number or description. Setting names and assignments
+# such as layer_change_gcode and LAYER_CHANGE = ... are not events.
+_LAYER_CHANGE = re.compile(r"(?:LAYER_CHANGE|CHANGE_LAYER)(?:[\s:][^=]*)?|LAYER:\s*-?\d+")
 _LAYER_HEIGHT = float(IDENTITY["layer_height"])
 _NOZZLE = float(IDENTITY["temperature"])
 _BED = float(IDENTITY["bed_temperature"])
@@ -32,15 +35,18 @@ class ModelTargets:
     _declaration: Literal["selected", "named"] | None = None
 
     def marker(self, line: str) -> None:
-        # Once a layer or object starts, even the first feature label can be
-        # late. Never let a stale startup label suppress a depositing move.
-        if match := _LAYER_Z_MARKER_RE.fullmatch(line):
+        # A second semicolon starts a note. It cannot change a layer height
+        # or turn a perimeter into a purge.
+        field, separator, _ = line[1:].partition(";")
+        if match := _LAYER_Z_MARKER_RE.fullmatch(";" + field):
             self.z = float(match[1])
             self.in_model = True
+        # Once a layer or object starts, a late startup label cannot hide a move.
         if self.in_model:
             return
-        marker = line[1:].lstrip().upper()
-        if (marker.startswith(("LAYER_CHANGE", "CHANGE_LAYER")) or marker in ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END")
+        marker = field.strip().upper()
+        if (_LAYER_CHANGE.fullmatch(marker)
+                or (not separator and marker in ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END"))
                 or _PRINTING_OBJ_RE.match(line) or _LABEL_ID_RE.match(line)):
             self.in_model = True
         elif marker.startswith(("TYPE:", "FEATURE:")):

@@ -354,6 +354,59 @@ def recorded(prepared, tmp_path_factory):
     return root
 
 
+def _saved_command_change(root, part, old, new, record="bound"):
+    # Simulate an older checked job with matching file hashes and a 215/60 snapshot.
+    state = json.loads((root / "project.json").read_bytes())
+    directory = root / state["jobs"] / part
+    gcode = directory / "job.gcode"
+    data = gcode.read_bytes()
+    assert data.count(old) == 1
+    gcode.write_bytes(data.replace(old, new))
+    manifest = directory / "manifest.json"
+    saved = json.loads(manifest.read_bytes())
+    saved["artifacts"]["job.gcode"] = state["hashes"][part]["job.gcode"] = _digest(gcode)
+    manifest.write_text(json.dumps(saved))
+    state["hashes"][part]["manifest.json"] = _digest(manifest)
+    if record == "bound":
+        progress = json.loads(_progress(root).read_bytes())
+        progress["prepared"]["manifests"][part] = state["hashes"][part]["manifest.json"]
+        _progress(root).write_text(json.dumps(progress, indent=2) + "\n")
+    elif record == "missing":
+        _progress(root).unlink()
+    (root / "project.json").write_text(json.dumps(state))
+    return gcode
+
+
+@pytest.mark.parametrize("part", ["body", "lid"])
+@pytest.mark.parametrize(("comment", "boundary"), [
+    (b";Z:0.2 ; first layer", True), (b"; Z_HEIGHT: .2;first", True), (b";TYPE:Perimeter ; after purge", True),
+    (b"; FEATURE: Outer wall ; after purge", True), (b";LAYER_CHANGE ; first layer", True),
+    (b"; layer_change_gcode = ; layer num/total_layer_count: 1/6", False), (b"; LAYER_CHANGE = M73 L1", False),
+    (b"; change_layer_gcode = M73 L1", False), (b";LAYER_COUNT:6", False),
+])
+def test_saved_purge_boundary_on_resume_and_reuse(recorded, tmp_path, part, comment, boundary):
+    root = shutil.copytree(recorded, tmp_path / "old")
+    purge = b"G0 X0 Y-4 Z0.2\nG0 X15 E7\n" + comment + b"\nM104 S170\nG0 X25 E4\nM109 S215\n"
+    job = _saved_command_change(root, part, b";Z:0.2\n", purge + b";Z:0.2\n")
+    line = job.read_bytes().splitlines().index(b"G0 X25 E4") + 1
+    before = _snapshot(root)
+    for action in ({}, {"preset": maker.PRESET}):
+        result = _call(root, **action)
+        if boundary:
+            assert result["isError"] and "structuredContent" not in result
+            assert f"{part}: first model nozzle target mismatch at layer 1, line {line}:" in result["content"][0]["text"]
+            page = (root / "index.html").read_text()
+            assert "Stop." in page and "job.gcode" not in page
+        else:
+            assert not result["isError"], result["content"][0]["text"]
+            assert result["structuredContent"]["status"] == "checked"
+            assert result["structuredContent"]["operator"]["fit"] == "assembled"
+            assert _page(root, 3).count("job.gcode") == 2
+    after = _snapshot(root)
+    assert (before.pop(Path("index.html")) != after.pop(Path("index.html"))) == boundary
+    assert before == after
+
+
 @pytest.mark.parametrize("record", ["bound", "missing", "stale"])
 @pytest.mark.parametrize(("part", "command", "layer", "reason"), [
     ("body", b"M109 R200", 2, "nozzle target mismatch"),
@@ -363,29 +416,14 @@ def recorded(prepared, tmp_path_factory):
 ])
 def test_saved_targets_rechecked_before_resume_or_observations(recorded, tmp_path, part, command, layer, reason, record):
     root = shutil.copytree(recorded, tmp_path / "old")
-    # All job hashes agree. Even a broken assembly record must not hide a
-    # contradiction between the saved snapshot and the actual commands.
-    state = json.loads((root / "project.json").read_bytes())
-    directory = root / state["jobs"] / part
-    gcode = directory / "job.gcode"
+    # Even a broken assembly record must not hide a contradiction between the
+    # saved snapshot and the actual commands.
     if command is None:
-        gcode.write_bytes(gcode.read_bytes().replace(b"M104 S215\n", b""))
+        _saved_command_change(root, part, b"M104 S215\n", b"", record)
     else:
         travel = b"G0 X30 Y30 Z0.4 F6000"
         affected = b"\n".join([travel, command, b"G2 I.1 E.01", b"M104 S215", b"M140 S60"])
-        gcode.write_bytes(gcode.read_bytes().replace(travel, affected))
-    manifest = directory / "manifest.json"
-    saved = json.loads(manifest.read_bytes())
-    saved["artifacts"]["job.gcode"] = state["hashes"][part]["job.gcode"] = _digest(gcode)
-    manifest.write_text(json.dumps(saved))
-    state["hashes"][part]["manifest.json"] = _digest(manifest)
-    if record == "bound":
-        progress = json.loads(_progress(root).read_bytes())
-        progress["prepared"]["manifests"][part] = state["hashes"][part]["manifest.json"]
-        _progress(root).write_text(json.dumps(progress))
-    elif record == "missing":
-        _progress(root).unlink()
-    (root / "project.json").write_text(json.dumps(state))
+        _saved_command_change(root, part, travel, affected, record)
     before = _snapshot(root)
     for action in ({}, {"preset": maker.PRESET}, {"counts": [part, 0, 1]}, {"fit": "failed"}):
         result = _call(root, **action)
