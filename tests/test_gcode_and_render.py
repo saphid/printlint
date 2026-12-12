@@ -271,7 +271,7 @@ def test_R1_R4_R16_leading_decimal_r_arcs_infill_switch_and_neg_z(tmp_path):
 def test_mcp_stdio_server(tmp_path):
     import io
 
-    from printlint.mcp_server import serve_stdio
+    from printlint.mcp_server import TOOLS, serve_stdio
 
     stl = tmp_path / "box.stl"
     trimesh.creation.box(extents=[50, 40, 6]).apply_translation([0, 0, 3]).export(stl)
@@ -297,7 +297,7 @@ def test_mcp_stdio_server(tmp_path):
 
     resps = {r["id"]: r["result"] for r in (json.loads(line, parse_constant=_reject) for line in buf_out.getvalue().splitlines())}
     assert resps[1]["serverInfo"]["name"] == "printlint"
-    assert len(resps[2]["tools"]) == 7
+    assert resps[2]["tools"] == TOOLS
     assert resps[3]["isError"] is False and "P007" in resps[3]["content"][0]["text"]
     assert resps[4]["isError"] is False and "pla_silk" in resps[4]["content"][0]["text"]
     assert resps[5]["isError"] is False and json.loads(resps[5]["content"][0]["text"])["parts"][0]["extents_mm"] == [50.0, 40.0, 6.0]

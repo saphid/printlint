@@ -1,4 +1,4 @@
-"""printlint check | inspect | render | orient | rules | profiles | mcp"""
+"""printlint check | inspect | render | orient | rules | profiles | project | mcp"""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from .check import Report, check, inspect_target
 from .geometry import face_cap
 from .plain import plural, printer_label, profile_label, words
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
+from .project import DESCRIPTION, PRESET, project
+from .project._page import dimensions, estimates
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
@@ -127,6 +129,13 @@ def _add_check_options(parser: argparse.ArgumentParser | argparse._ArgumentGroup
     parser.add_argument("--multicolor", action="store_true", default=None, help="allow intentional AMS/multicolor filament changes (G006)")
 
 
+class _ProjectOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            raise argparse.ArgumentError(self, "do not repeat this project option")
+        setattr(namespace, self.dest, values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``printlint`` argument parser (shared by :func:`main` and drift tests)."""
     ap = argparse.ArgumentParser(
@@ -135,6 +144,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--version", action="version", version=f"printlint {__version__}")
     sp = ap.add_subparsers(dest="cmd", required=True)
+
+    maker = sp.add_parser("project", help="create, revise or resume a local box and lid",
+                          epilog='Start: printlint project box "box with lid inside 80x50x25 mm" --printer mk4')
+    maker.add_argument("target", help="new project folder, or existing folder to resume")
+    maker.add_argument("request", nargs="?", help="box with lid inside LENGTH x WIDTH x HEIGHT mm")
+    maker.add_argument("--from", action=_ProjectOption, dest="source", help="revise another project's parameters into a new folder")
+    maker.add_argument("--printer", action=_ProjectOption, choices=sorted(PRINTER_PROFILES), help="geometry profile (default generic; saved profile on revision)")
+    maker.add_argument("--preset", action=_ProjectOption, choices=[PRESET], help=f"slice locally: {DESCRIPTION}")
+    for option in ("length", "width", "height"):
+        maker.add_argument(f"--{option}", action=_ProjectOption, type=float, help=f"revise inside {option} in mm with --from")
+    maker.add_argument("--wall", action=_ProjectOption, type=float, help="wall, floor and roof in mm (default 2)")
+    maker.add_argument("--clearance", action=_ProjectOption, type=float, help="gap per side in mm (default 0.3)")
+    maker.add_argument("--engagement", action=_ProjectOption, type=float, help="skirt depth in mm (default 8)")
+    maker.add_argument("--counts", action=_ProjectOption, nargs=3, metavar=("PART", "USABLE", "FAILED"), help="observed body or lid totals, not increments")
+    maker.add_argument("--fit", action=_ProjectOption, choices=["pending", "failed", "assembled"], help="actual operator observation only")
+    maker.add_argument("--json", action="store_true", help="return the project summary as JSON")
 
     c = sp.add_parser("check", help="lint a mesh/STEP file, submission directory, or .gcode/.gcode.3mf")
     c.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad]), submission directory, or .gcode/.gcode.3mf")
@@ -292,8 +317,49 @@ def _cmd_render(args: argparse.Namespace, report: Report | None = None) -> int:
     return 0
 
 
+def _cmd_project(args: argparse.Namespace) -> int:
+    options = vars(args).copy()
+    options.pop("cmd")
+    options.pop("json")
+    try:
+        if args.counts:
+            name, usable, failed = args.counts
+            options["counts"] = (name, int(usable), int(failed))
+        result = project(**options)
+    except (ValueError, OSError) as error:
+        if args.json:
+            print(json.dumps({"error": str(error)}))
+        else:
+            print(f"project error: {error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2, allow_nan=False))
+    else:
+        design, operator = result["design"], result["operator"]
+        print(f"{result['status']} · {design['printer']} / PLA · open {result['page']}")
+        print(f"Closed inside {dimensions(design['inside_mm'])} · outside {dimensions(result['outside_mm'])}")
+        print(f"Wall {design['wall_mm']:g} mm · gap {design['clearance_mm']:g} mm per side · engagement {design['engagement_mm']:g} mm · no latch")
+        for item in result["checks"]:
+            if not item["ok"]:
+                print(f"{item['rule']}: {item['message']}")
+        if result["jobs"]:
+            print(f"{DESCRIPTION} · total estimate {estimates(result['estimates'])}")
+            for name, job in result["jobs"].items():
+                outcome = "strict pass" if job["strict"] else "review required"
+                print(f"{name}: {job['layer_count']} layers · {job['nozzle_temp_c']}/{job['bed_temp_c']} °C · {outcome}")
+                for item in job["failures"]:
+                    print(f"{item['rule']}: {item['message']}")
+        print(" · ".join(f"{name}: {good}/1 usable, {bad} failed" for name, (good, bad) in operator["counts"].items()))
+        print(f"Operator fit: {operator['fit']}. {result['next']}")
+        if result["status"] == "design-only":
+            print(f"{DESCRIPTION} — in the project folder: printlint project . --preset {PRESET}")
+    return int(result["status"] in ("design-failed", "review-required"))
+
+
 def _main(a: argparse.Namespace) -> int:
 
+    if a.cmd == "project":
+        return _cmd_project(a)
     if a.cmd == "rules":
         return _cmd_rules(a.json)
     if a.cmd == "profiles":

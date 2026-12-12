@@ -1,6 +1,7 @@
 # Design a box with a slip-on lid
 
-Use the standalone module from an installed package. It runs locally with the
+For an offline project page, slicer handoff and operator records, start with
+[the project command](project.md). The standalone design module runs locally with the
 normal printlint dependencies. It does not execute requests, slice, connect to
 a printer or establish physical fit.
 
@@ -16,11 +17,10 @@ one or more checks failed, including warnings. Review `check.json` before
 proceeding. **Exit 2** means invalid input or a file error. Choose a new output
 directory for every run, even after a failed check.
 
-The example can exit 1 on the literal sweep check (issue #37). The requested
-gap is 0.3 mm per side. Binary STL can represent the lid's inner wall at
-42.299999237 mm rather than 42.3 mm. The native probe may display both values
-rounded to 0.30 mm. The generator retains the actual result and the original
-minimum; it does not enlarge the lid or waive the failure.
+The example requests a literal 0.3 mm gap per side. Binary STL can represent
+the lid's inner wall at 42.299999237 mm rather than 42.3 mm. The sweep reports
+the measured minimum and any coordinate roundoff used in the comparison.
+The generator does not enlarge the lid or lower the requested minimum.
 
 ## Edit and regenerate
 

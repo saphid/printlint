@@ -1,0 +1,132 @@
+# From inside dimensions to a hand-checked box
+
+Install this source build in a virtual environment. In a directory where you
+keep your designs, run:
+
+```sh
+printlint project box "a box with a lid, inside 80 x 50 x 25 mm" --printer mk4
+```
+
+Open `box/index.html` directly. Keep the folder together: images are embedded,
+and links to files are relative. **The page is a snapshot.** Before using the
+files or an old printout, run `printlint project box` and reload the page.
+Stop on errors. Inside the folder the equivalent command is `printlint project .`.
+Nothing here connects to hardware, starts a print or measures a physical part.
+
+## Check the interpretation
+
+The request describes **closed inside** length, width and height, in mm.
+The example gives 100 cm³ inside, 88.6 × 58.6 × 29 mm overall, a 2 mm wall,
+floor and roof, an 8 mm skirt and 0.3 mm lateral clearance **per side**.
+The lid slips over the body without a latch. The roof touches the rim; that
+zero gap is intentional. The lateral measurement and sampled lift check are
+separate. Neither guarantees the fit of real prints.
+
+Give one rectangular box with a lid and one inside size. For other dimensions
+or features the parser asks for clarification rather than guessing. See
+[design limits](design.md) for the grammar, minimum dimensions, bed fit and
+sampling limitations. If a check fails, review the findings on the page. A
+fractional floor thickness can cause the sampled cavity depth to read low.
+The project does not bypass the failed check.
+
+## Revise without overwriting
+
+```sh
+printlint project wider --from box --length 90
+```
+
+This reads the saved design parameters, regenerates both meshes and runs fresh
+checks. `box` stays intact. Use `--width`, `--height`, `--wall`, `--engagement`,
+`--clearance` or `--printer` to change other settings. Choose a new destination
+outside the old project. Previous jobs and confirmations do not carry over.
+
+## Prepare two separate plates
+
+`--printer` selects geometry limits, not a slicer preset. Omit it for a generic
+geometry check. For any unsupported combination, take `design/body.stl` and
+`design/lid.stl` to the manufacturer's slicer. Use one plate per part, open side
+up. Check your exact printer, bed, nozzle, process, material and paths there.
+External jobs and their physical outcomes are not tracked by this project.
+Bambu, resin, proprietary jobs and the MK4 input-shaping variant are not
+qualified here. The existing `check --slicer` estimate is not an export.
+
+For the exact combination below only, use:
+
+```sh
+printlint project box --preset mk4-quality-pla
+```
+
+The alias selects `Original Prusa MK4 0.4 nozzle` (non-IS), `0.20mm QUALITY @MK4 0.4`
+and `Prusament PLA @PG`. It requires the [qualified Linux installation](slicing.md)
+of PrusaSlicer 2.7.2 and the PrusaResearch 1.11.12 bundle. No other installation,
+profile or config file is substituted. `printlint project --help` lists the alias.
+With a new request, the same explicit `--preset` can select MK4 and slice in one
+command. On resume, repeating it reuses the same intact pair, not a new slice.
+
+| Project status | Meaning and next step |
+| --- | --- |
+| `design-only` | Geometry passed. Check the preview before preparing any job. |
+| `vendor-handoff` | Geometry passed, but no matching local preset. Use the STLs externally. |
+| `design-failed` | Strict geometry failed. Stop and revise. |
+| `review-required` | At least one job needs review. Do not print the pair. Inspect the findings and job evidence. |
+| `checked` | Both exported jobs passed strict independent readback. Inspect both previews and the machine setup yourself. This is not print or fit confirmation. |
+
+The page links to each job's toolpath image, readback, preset and manifest.
+It shows commanded temperatures at first model deposition, not sensor readings.
+Compare the model centerline spans and top Z with the input extents. The
+footprint comparison also measures along the part's own axes. These checks
+cannot establish that every detail survived slicing. Jobs without current
+heater, height and footprint evidence require a new revision.
+Only a checked pair gets G-code download links. The manifests retain input,
+config and job hashes, engine identity and estimates. Total time excludes manual
+changeover. A total is unavailable if either part lacks that estimate.
+Exit 1 means `design-failed` or `review-required`; exit 2 means a command,
+installation, file or export error. Exit 0 means the action succeeded, **not**
+that the part is printable, printed or assembled. Read the status and operator fit.
+
+## Record real observations only
+
+After checking the setup, print manually. Inspect each cooled piece. Use
+`--counts PART USABLE FAILED` with **absolute totals**, one part at a time.
+For example, these commands describe a usable body, one rejected lid and a
+usable replacement. Run each only if that outcome actually happened:
+
+```sh
+printlint project box --counts body 1 0
+printlint project box --counts lid 0 1
+printlint project box --counts lid 1 1
+```
+
+With both usable pieces, follow the illustrated sheet. Keep the body upright,
+flip the lid 180° about X, align the long sides and lower it gently. Check
+seating and removal. If it binds, stop and record `printlint project box --fit failed`.
+Reject a part by reducing its usable count and increasing the failed count.
+Changing totals clears fit. Check calibration, replace the piece or revise the
+clearance. Only after hand-checking a successful assembly record
+`printlint project box --fit assembled`. Retract with `--fit pending`.
+
+## Resume or recover
+
+Run `printlint project box` without an action. An interrupted export never
+publishes half a pair: only the job folder referenced by `project.json` counts.
+Ignore abandoned staging folders. If still design-only, retry the explicit
+preset command. A saved observation survives interruption before the sheet or
+page is refreshed. Check the totals before re-entering them.
+
+Use a trusted, private local directory. Do not edit files during a run. The
+project checks exact bytes of design inputs, meshes, reports, presets, previews
+and jobs before reusing them. Changed or missing files block reuse. Recover the
+intact directory or use `--from` with a new destination; it reads only the
+saved dimensions and settings, not jobs or confirmations. These records detect
+accidental changes, not forgery. Do not mix standalone writes into this folder.
+
+## Agents and automation
+
+Append `--json` for a structured summary. In `printlint mcp`, call
+`printlint_project` with an absolute `target` directory, `request` and `printer`.
+Use `target` alone to resume, add `preset` to slice, or use a new `target` with
+`source` and `length` to revise. `counts` is `[part, usable, failed]`; `fit` is
+`pending`, `failed` or `assembled`. Never infer observations from software.
+Check `isError` first, then `structuredContent.status`, `operator` and `next`.
+The summary includes the page path, dimensions, selected preset, strict results,
+per-job evidence and totals. A failed check returns its evidence, not a tool error.
