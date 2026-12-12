@@ -4,6 +4,7 @@ Usage: python tests/smoke_installed.py <path-to-printlint-executable> <workdir>
 
 Check the owl, a local feedback preview, rendering and both MCP launch paths. Exercise strict
 CLI and stdio verdicts on generated mesh and multi-plate toolpath failures and their controls.
+Create a fitted box, its nominal fit trial and a revision-bound Folio handoff without slicing.
 """
 
 from __future__ import annotations
@@ -16,18 +17,42 @@ import sys
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 OWL = HERE / "fixtures" / "blocky_owl" / "blocky_primitive_owl.stl"
 
 
-def run(exe: str, *args: str, cwd: Path, ok_codes: tuple[int, ...] = (0,)) -> str:
-    proc = subprocess.run([exe, *args], cwd=cwd, capture_output=True, timeout=600)
+def run(exe: str, *args: str, cwd: Path, ok_codes: tuple[int, ...] = (0,), timeout: int = 600) -> str:
+    proc = subprocess.run([exe, *args], cwd=cwd, capture_output=True, timeout=timeout)
     out = proc.stdout.decode("utf-8", errors="replace")
     if proc.returncode not in ok_codes:
-        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
-        raise SystemExit(f"printlint {' '.join(args)} exited {proc.returncode}")
+        sys.stderr.write(proc.stderr.decode("utf-8", errors="replace") or out)
+        raise SystemExit(f"{Path(exe).name} {' '.join(args)} exited {proc.returncode}")
     return out
+
+
+def installed_version(exe: str, venv_python: Path, wd: Path) -> str:
+    """Use the installed distribution as the reference, even when the checkout reports the same version."""
+    probe = """
+import sys
+from importlib.metadata import distribution
+from pathlib import Path
+import printlint
+
+dist = distribution('printlint')
+origin = Path(printlint.__file__).resolve()
+if not origin.is_relative_to(Path(sys.prefix).resolve()) or not origin.samefile(dist.locate_file('printlint/__init__.py')):
+    raise SystemExit(f'printlint imported outside the installed distribution: {origin}')
+print(dist.version)
+"""
+    version = run(str(venv_python), "-I", "-c", probe, cwd=wd, timeout=60).strip()
+    cli = run(exe, "--version", cwd=wd, timeout=60).strip()
+    module = run(str(venv_python), "-I", "-m", "printlint", "--version", cwd=wd, timeout=60).strip()
+    if cli != f"printlint {version}" or module != cli:
+        raise SystemExit(f"version mismatch: distribution={version}, CLI={cli}, module={module}")
+    print("version:", cli)
+    return version
 
 
 @dataclass(frozen=True)
@@ -138,22 +163,18 @@ def check_cli(exe: str, wd: Path, case: Case) -> None:
     case.verify(json.loads(run(exe, *args, "--json", cwd=wd, ok_codes=expected)), "CLI JSON")
 
 
-def mcp_handshake(cmd: list[str], stl: Path, wd: Path, cases: tuple[Case, ...] = ()) -> list[str]:
-    """Initialize, list tools, inspect a Unicode path and check each case over one stdio session."""
+def mcp_session(cmd: list[str], wd: Path, version: str, calls: list[tuple[str, dict]], *, timeout: int = 600) -> tuple[list[str], list[dict]]:
+    """Initialize, list tools and run a batch of calls over one stdio session."""
     reqs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "0"}}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "printlint_inspect", "arguments": {"target": str(stl)}}},
     ]
-    for request_id, case in enumerate(cases, 4):
-        arguments = {"target": str(case.target), "printer": "a1", "strict": True}
-        if case.plate:
-            arguments["plate"] = case.plate
-        params = {"name": "printlint_check", "arguments": arguments}
+    for request_id, (name, arguments) in enumerate(calls, 3):
+        params = {"name": name, "arguments": arguments}
         reqs.append({"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params})
     payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in reqs).encode("utf-8")
-    proc = subprocess.run(cmd, cwd=wd, input=payload, capture_output=True, timeout=600)
+    proc = subprocess.run(cmd, cwd=wd, input=payload, capture_output=True, timeout=timeout)
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
         raise SystemExit(f"{cmd} exited {proc.returncode}")
@@ -161,26 +182,123 @@ def mcp_handshake(cmd: list[str], stl: Path, wd: Path, cases: tuple[Case, ...] =
         raise SystemExit("MCP stdout contains CRLF line endings")
     lines = proc.stdout.decode("utf-8").splitlines()
     resps = {r["id"]: r for r in map(json.loads, lines)}
-    if resps[1]["result"]["serverInfo"]["name"] != "printlint":
-        raise SystemExit(f"bad initialize response: {resps[1]}")
+    server = resps[1]["result"]["serverInfo"]
+    if server["name"] != "printlint" or server["version"] != version:
+        raise SystemExit(f"expected printlint {version} from {cmd}, got {server}")
     names = [t["name"] for t in resps[2]["result"]["tools"]]
-    call = resps[3]["result"]
-    if call.get("isError"):
-        raise SystemExit(f"MCP printlint_inspect on a non-ASCII path failed: {call}")
-    for request_id, case in enumerate(cases, 4):
-        call = resps[request_id]["result"]
-        if call.get("isError") or call["structuredContent"] != json.loads(call["content"][0]["text"]):
-            raise SystemExit(f"MCP error or inconsistent report for {case}: {call}")
-        case.verify(call["structuredContent"], "MCP")
+    missing = {"printlint_project", "printlint_handoff"} - set(names)
+    if missing:
+        raise SystemExit(f"installed printlint {version} missing MCP tools: {', '.join(sorted(missing))}")
+    return names, [resps[i]["result"] for i in range(3, 3 + len(calls))]
+
+
+def mcp_result(call: dict, context: str) -> dict:
+    if call.get("isError") or call["structuredContent"] != json.loads(call["content"][0]["text"]):
+        raise SystemExit(f"MCP error or inconsistent report for {context}: {call}")
+    return call["structuredContent"]
+
+
+def mcp_handshake(cmd: list[str], stl: Path, wd: Path, version: str, cases: tuple[Case, ...] = ()) -> list[str]:
+    calls: list[tuple[str, dict]] = [("printlint_inspect", {"target": str(stl)})]
+    for case in cases:
+        arguments = {"target": str(case.target), "printer": "a1", "strict": True}
+        if case.plate:
+            arguments["plate"] = case.plate
+        calls.append(("printlint_check", arguments))
+    names, results = mcp_session(cmd, wd, version, calls)
+    if results[0].get("isError"):
+        raise SystemExit(f"MCP printlint_inspect on a non-ASCII path failed: {results[0]}")
+    for case, call in zip(cases, results[1:], strict=True):
+        case.verify(mcp_result(call, str(case)), "MCP")
         print("strict CLI + JSON + MCP:", case.target.name, case.plate or "all", *case.failures or ["PASS"])
     return names
 
 
+def cli_json(exe: str, wd: Path, *args: str | Path, expected: int = 0) -> dict:
+    return json.loads(run(exe, *map(str, args), "--json", cwd=wd, ok_codes=(expected,), timeout=120))
+
+
+def check_design(result: dict, status: str) -> None:
+    if result["status"] != status or result["geometry_strict"] is not True or result["jobs"] != {}:
+        raise SystemExit(f"expected strict geometry and no jobs for {status}: {result}")
+
+
+def check_box(exe: str, venv_python: Path, wd: Path) -> None:
+    box, trial = wd / "full box", wd / "fit trial"
+    result = cli_json(exe, wd, "project", box, "box with lid inside 80x50x25 mm", "--printer", "mk4")
+    check_design(result, "design-only")
+    parts = {p.name for p in (box / "design").glob("*.stl") if p.stat().st_size}
+    if result["design"]["inside_mm"] != [80, 50, 25] or parts != {"body.stl", "lid.stl"}:
+        raise SystemExit(f"expected an 80x50x25 mm fitted box with body and lid, got {result['design']} and {parts}")
+
+    sample = [str(venv_python), "-I", "-X", "utf8", "-m", "printlint.fit_sample"]
+    run(
+        *sample, "create", str(box), str(trial), "--printer", "mk4", "--machine", "Original Prusa MK4 0.4 nozzle",
+        "--material", "Prusament PLA @PG", "--nozzle", "0.4", "--process", "0.20mm QUALITY @MK4 0.4", cwd=wd, timeout=120,
+    )
+    inspected = run(*sample, "inspect", str(box), str(trial), cwd=wd, timeout=60)
+    state = json.loads((trial / "trial.json").read_bytes())
+    lid = "lid-C-0.30-per-side.stl"
+    if (
+        state["choice"] is not None or state["lids"] != {"C": {"file": lid, "per_side_mm": 0.3, "total_mm": 0.6}}
+        or {p.name for p in trial.glob("*.stl")} != {"body-common.stl", lid} or f"C: {lid}" not in inspected
+    ):
+        raise SystemExit(f"expected only the common body and nominal C with no preference: {inspected}")
+    print("fitted box and nominal C fit trial: ok")
+
+
+def check_folio(exe: str, wd: Path, version: str) -> None:
+    folio, pair, revision = wd / "media", wd / "studio pair", wd / "larger openings"
+    result = cli_json(exe, wd, "project", folio, "--design", "folio")
+    check_design(result, "vendor-handoff")
+    if result["design"]["sd_push_mm"] != 16:
+        raise SystemExit(f"expected a nominal Folio for manual handoff: {result}")
+    issued = cli_json(exe, wd, "handoff", folio, pair)
+    manifest = json.loads((pair / "manifest.json").read_bytes())
+    if issued["action"] != "prepared" or issued["manifest"] != manifest:
+        raise SystemExit("handoff did not issue the saved manifest")
+
+    verified = cli_json(exe, wd, "handoff", folio, pair, "--verify")
+    verify = {"directory": str(pair), "verify": True}
+    _, (original, edited, rejected) = mcp_session([exe, "mcp"], wd, version, [
+        ("printlint_handoff", {"target": str(folio), **verify}),
+        ("printlint_project", {"target": str(revision), "source": str(folio), "sd_push": 17.5}),
+        ("printlint_handoff", {"target": str(revision), **verify}),
+    ], timeout=180)
+    for response in (verified, mcp_result(original, "Folio verification")):
+        if response["action"] != "verified" or response["manifest"] != manifest:
+            raise SystemExit("CLI and MCP must verify the same newly issued Folio pair")
+    changed = mcp_result(edited, "Folio revision")
+    check_design(changed, "vendor-handoff")
+    changed_parts = set()
+    for role in ("tray", "lid"):
+        source = (folio / "design" / f"{role}.stl").read_bytes()
+        labeled = pair / f"folio-{manifest['pair_id']}-{role}.stl"
+        if not source or manifest["parts"][role]["file"] != labeled.name or labeled.read_bytes() != source:
+            raise SystemExit(f"expected the labeled {role} to match the original Folio")
+        if (revision / "design" / f"{role}.stl").read_bytes() != source:
+            changed_parts.add(role)
+    if changed["design"]["sd_push_mm"] != 17.5 or changed_parts != {"tray"}:
+        raise SystemExit(f"expected the 17.5 mm revision to change only the tray, got {changed_parts}")
+
+    wrong = cli_json(exe, wd, "handoff", revision, pair, "--verify", expected=2)
+    if (
+        rejected["isError"] is not True or "does not match this revision" not in wrong["error"]
+        or json.loads(rejected["content"][0]["text"]) != wrong
+    ):
+        raise SystemExit(f"expected the same wrong-revision error from CLI and MCP: {wrong}, {rejected}")
+    print("Folio CLI + MCP: verified original pair, rejected changed tray with identical lid")
+
+
 def main(exe: str, workdir: str) -> int:
+    if os.name == "nt" and not Path(exe).suffix:
+        exe += ".exe"  # The wheel job passes Scripts/printlint on Windows.
     exe = str(Path(exe).resolve())
-    wd = Path(workdir).resolve()
+    wd = Path(workdir)
     wd.mkdir(parents=True, exist_ok=True)
+    wd = wd.resolve(strict=True)  # Handoff rejects linked ancestors, including aliases of the runner's temp directory.
     os.environ.pop("PYTHONPATH", None)
+    os.environ["PYTHONSAFEPATH"] = "1"
     os.environ["PRINTLINT_CACHE_DIR"] = str(wd / "private-cache")
     # A path with a space and non-ASCII characters exercises quoting and filesystem encoding on every OS.
     model_dir = wd / "my models é"
@@ -188,7 +306,10 @@ def main(exe: str, workdir: str) -> int:
     stl = model_dir / "owl.stl"
     shutil.copyfile(OWL, stl)
 
-    print("version:", run(exe, "--version", cwd=wd).strip())
+    venv_python = next(p for p in (Path(exe).with_name("python.exe"), Path(exe).with_name("python")) if p.exists())
+    version = installed_version(exe, venv_python, wd)
+    # The README's Windows fallback when printlint is not on PATH.
+    module_names = mcp_handshake([str(venv_python), "-I", "-m", "printlint", "mcp"], stl, wd, version)
     rules = json.loads(run(exe, "rules", "--json", cwd=wd))
     print("rules:", ", ".join(sorted(rules)) if isinstance(rules, dict) else len(rules))
 
@@ -233,17 +354,18 @@ def main(exe: str, workdir: str) -> int:
         raise SystemExit("render did not write a PNG")
     print("render:", png.name, png.stat().st_size, "bytes")
 
-    venv_python = next(p for p in (Path(exe).with_name("python.exe"), Path(exe).with_name("python")) if p.exists())
     cases = mesh_cases(exe, venv_python, model_dir) + sliced_cases(model_dir)
     for case in cases:
         check_cli(exe, wd, case)
-    names = mcp_handshake([exe, "mcp"], stl, wd, tuple(cases))
+    names = mcp_handshake([exe, "mcp"], stl, wd, version, tuple(cases))
     print("mcp tools/list:", ", ".join(names))
     print("mcp tools/call printlint_inspect: ok")
-    # The same server via `python -m printlint mcp` (the README's Windows fallback when printlint is not on PATH).
-    if mcp_handshake([str(venv_python), "-m", "printlint", "mcp"], stl, wd) != names:
+    if module_names != names:
         raise SystemExit("python -m printlint mcp lists different tools")
     print("python -m printlint mcp: ok")
+    with TemporaryDirectory(dir=wd, prefix="projects ") as folder:
+        check_box(exe, venv_python, Path(folder))
+        check_folio(exe, Path(folder), version)
     return 0
 
 
