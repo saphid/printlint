@@ -11,6 +11,7 @@ import zipfile
 from array import array
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from itertools import islice, tee
 from pathlib import Path
 from typing import Any
 
@@ -49,8 +50,9 @@ from .metadata import (
 
 _NUM_RE = re.compile(r"([XYZEIJRFSPT])([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORECASE)
 # Slicer layer markers: Prusa/Orca `;Z:0.4` + `;HEIGHT:0.2`, Bambu Studio `; Z_HEIGHT: 0.4` + `; LAYER_HEIGHT: 0.2`.
-_LAYER_Z_MARKER_RE = re.compile(r"^;\s*(?:Z|Z_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
-_LAYER_H_MARKER_RE = re.compile(r"^;\s*(?:HEIGHT|LAYER_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
+_MARKER_VALUE = r"\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*(?=;|$)"
+_LAYER_Z_MARKER_RE = re.compile(r"^;\s*(?:Z|Z_HEIGHT)" + _MARKER_VALUE)
+_LAYER_H_MARKER_RE = re.compile(r"^;\s*(?:HEIGHT|LAYER_HEIGHT)" + _MARKER_VALUE)
 # Allow annotations after the event token, but reject setting names such as
 # layer_change_gcode and assignments before the next semicolon.
 _LAYER_CHANGE_RE = re.compile(r"(?:(?:LAYER_CHANGE|CHANGE_LAYER)(?:[\s:][^;=]*)?|LAYER:\s*-?\d+\s*)(?=;|$)")
@@ -79,6 +81,11 @@ SLICER_CONFIG_KEYS = frozenset(
 )
 # Z slack above a marker layer (and below its bottom) that still counts as inside that layer.
 _LAYER_BAND_TOL_MM = 0.025
+# Repeating absolute coordinates after relative travel can leave roundoff.
+_MOTION_EPS = 1e-9
+# Limit speculative decoding separately from the file and preview budgets.
+_RETURN_LOOKAHEAD_LINES = 64
+_RETURN_LINE_CHARS = 4096
 
 _DEFAULT_MAX_GCODE_META_BYTES = 16 * 1024 * 1024  # 16 MiB cap for XML/JSON metadata inside .gcode.3mf
 _DEFAULT_MAX_GCODE_TOTAL_BYTES = 128 * 1024 * 1024  # 128 MiB total decompressed G-code cap
@@ -107,7 +114,7 @@ def _resolve_cap(name: str, local_val: int | float, default_val: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class _StartupStroke:
-    """One lateral stroke, independent of the preview segment budget."""
+    """A straight run, without merging or resampling the recorded toolpath."""
 
     x0: float
     y0: float
@@ -117,28 +124,98 @@ class _StartupStroke:
     tool: int
     extrusion: float
     flat_line: bool
+    uniform: bool = True
 
-    def returns_along(self, previous: _StartupStroke) -> bool:
-        # A two-pass prime doubles back with the same tool and extrusion.
-        # Keep both endpoint gaps within 1 mm and shorter than either stroke.
-        if not (self.flat_line and previous.flat_line and self.tool == previous.tool):
+    @property
+    def length(self) -> float:
+        return math.hypot(self.x1 - self.x0, self.y1 - self.y0)
+
+    def dot(self, other: _StartupStroke) -> float:
+        return (self.x1 - self.x0) * (other.x1 - other.x0) + (self.y1 - self.y0) * (other.y1 - other.y0)
+
+    def parallel(self, other: _StartupStroke) -> bool:
+        cross = (self.x1 - self.x0) * (other.y1 - other.y0) - (self.y1 - self.y0) * (other.x1 - other.x0)
+        return abs(cross) <= _MOTION_EPS * max(self.length, other.length)
+
+    def extend(self, part: _StartupStroke) -> _StartupStroke | None:
+        if not (self.flat_line and part.flat_line and self.tool == part.tool and self.parallel(part)):
+            return None
+        if self.dot(part) <= 0:
+            return None
+        # Never restart at a flow change and accidentally match just the last piece.
+        uniform = self.uniform and math.isclose(part.extrusion, self.extrusion * (part.length / self.length), abs_tol=1e-6)
+        return replace(self, x1=part.x1, y1=part.y1, extrusion=self.extrusion + part.extrusion, uniform=uniform)
+
+    def returns_along(self, previous: _StartupStroke, *, inset_start: float = 0, inset_end: float = 0) -> bool:
+        if not (self.flat_line and previous.flat_line and self.uniform and previous.uniform and self.tool == previous.tool):
             return False
-        if not math.isclose(self.z, previous.z, abs_tol=1e-9):
+        if not self.parallel(previous) or self.dot(previous) >= 0:
             return False
-        if not math.isclose(self.extrusion, previous.extrusion, abs_tol=1e-6):
+        if abs(self.z - previous.z) > _MOTION_EPS or not math.isclose(self.extrusion, previous.extrusion, abs_tol=1e-6):
             return False
-        dx, dy = self.x1 - self.x0, self.y1 - self.y0
         px, py = previous.x1 - previous.x0, previous.y1 - previous.y0
-        gap = max(
-            math.hypot(self.x0 - previous.x1, self.y0 - previous.y1),
-            math.hypot(self.x1 - previous.x0, self.y1 - previous.y0),
-        )
-        return (
-            dx * px + dy * py < 0
-            and math.isclose(dx * py, dy * px, abs_tol=1e-9)
-            and gap <= 1.0
-            and gap < min(math.hypot(dx, dy), math.hypot(px, py))
-        )
+        sx, sy = self.x0 - previous.x1, self.y0 - previous.y1
+        gap = max(math.hypot(sx, sy), math.hypot(self.x1 - previous.x0, self.y1 - previous.y0))
+        if gap > 1.0 or gap >= min(self.length, previous.length):
+            return False
+        # Check both longitudinal endpoints. A short parallel wall is not a return.
+        start = -(sx * px + sy * py) / previous.length
+        return abs(start - inset_start) <= _MOTION_EPS and abs(previous.length - self.length - start - inset_end) <= _MOTION_EPS
+
+
+def _move_endpoint(
+    params: dict[str, float], x: float, y: float, z: float, e: float, abs_xyz: bool, abs_e: bool
+) -> tuple[float, float, float, float, float]:
+    nx = (params["X"] if abs_xyz else x + params["X"]) if "X" in params else x
+    ny = (params["Y"] if abs_xyz else y + params["Y"]) if "Y" in params else y
+    nz = (params["Z"] if abs_xyz else z + params["Z"]) if "Z" in params else z
+    if "E" not in params:
+        return nx, ny, nz, e, 0.0
+    amount = params["E"]
+    return nx, ny, nz, amount if abs_e else e + amount, amount - e if abs_e else amount
+
+
+def _complete_return(
+    previous: _StartupStroke, corner: _StartupStroke | None, stroke: _StartupStroke,
+    following: Iterator[str], e: float, abs_xyz: bool, abs_e: bool,
+) -> bool:
+    """Require the entire return before excluding even its first piece from the model."""
+    if not (previous.flat_line and stroke.flat_line and previous.tool == stroke.tool and stroke.dot(previous) < 0):
+        return False
+    if abs(stroke.z - previous.z) > _MOTION_EPS or math.hypot(stroke.x0 - previous.x1, stroke.y0 - previous.y1) > 1.0:
+        return False
+    turn = None
+    for line in following:
+        if len(line) > _RETURN_LINE_CHARS:
+            return False
+        if not line.strip():
+            continue
+        code = line.partition(";")[0].strip()
+        if code[:2].upper() not in ("G0", "G1") or not code[2:3].isspace():
+            break
+        params = {k.upper(): float(v) for k, v in _NUM_RE.findall(code[2:])}
+        nx, ny, nz, e, de = _move_endpoint(params, stroke.x1, stroke.y1, stroke.z, e, abs_xyz, abs_e)
+        if de == 0 and (nx, ny, nz) == (stroke.x1, stroke.y1, stroke.z):
+            continue  # feed only
+        if de <= 1e-6 or math.hypot(nx - stroke.x1, ny - stroke.y1) <= _MOTION_EPS:
+            break
+        if abs(nz - stroke.z) > _MOTION_EPS:
+            return False
+        part = _StartupStroke(stroke.x1, stroke.y1, nx, ny, nz, stroke.tool, de, True)
+        if combined := stroke.extend(part):
+            stroke = combined
+        elif corner is not None and turn is None:
+            turn, stroke = stroke, part
+        else:
+            return False
+    else:
+        return False  # no end to the run within the lookahead budget
+    if turn is None:
+        return stroke.returns_along(previous)
+    # An inset right-angle nozzle-load path shortens both legs by one line
+    # spacing. Require both return legs and their respective extrusion amounts.
+    spacing = math.hypot(turn.x0 - previous.x1, turn.y0 - previous.y1)
+    return corner is not None and turn.returns_along(previous, inset_end=spacing) and stroke.returns_along(corner, inset_start=spacing)
 
 
 @dataclass(frozen=True, slots=True)
@@ -642,6 +719,7 @@ def _parse_gcode_text(
     level_len: dict[float, float] = {}  # extruded XY length per raw layer Z, for the marker-less scarf fallback
     startup_only = True
     had_startup = False
+    pending_wall = False
     startup_np_end = 0
     # Non-planar moves seen before any layer marker, re-judged after the fallback. Flat rows of
     # (z, nz, |dz|, angle_deg, x, y, run); a run is a back-to-back chain of such moves, np_run_lo/hi hold its Z span.
@@ -666,7 +744,8 @@ def _parse_gcode_text(
     startup_label = False
     feature_annotated = False
     last_startup: _StartupStroke | None = None
-    reset_after_stroke = False
+    corner_leg: _StartupStroke | None = None
+    reset_or_retracted = False
     brim_segs: list[tuple[float, float, float, float]] = []
 
     def _end_startup_label() -> None:
@@ -688,8 +767,9 @@ def _parse_gcode_text(
     seg_stride = 1
     seg_seen = 0
 
+    lines = _iter_lines(text)
     line_count = 0
-    for raw_line in _iter_lines(text):
+    while (raw_line := next(lines, None)) is not None:
         line_count += 1
         if line_count > max_gcode_lines:
             raise ValueError(f"{source}: G-code exceeds {max_gcode_lines} line cap")
@@ -808,7 +888,8 @@ def _parse_gcode_text(
                 feature_label_low = low_lbl
                 startup_label = not saw_model_marker and low_lbl in ("custom", "purge", "prime")
                 last_startup = None
-                reset_after_stroke = False
+                corner_leg = None
+                reset_or_retracted = False
                 if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
                     in_start_block = False
                     saw_model_marker = True
@@ -874,6 +955,7 @@ def _parse_gcode_text(
             abs_e = False
             continue
         if cmd == "G92":
+            pending_wall = False
             params = {k.upper(): float(v) for k, v in _NUM_RE.findall(code_part[3:])}
             if "X" in params:
                 x = params["X"]
@@ -884,7 +966,7 @@ def _parse_gcode_text(
             if "E" in params:
                 e = params["E"]
                 if startup_label and last_startup is not None and e == 0:
-                    reset_after_stroke = True
+                    reset_or_retracted = True
             continue
         if cmd in ("EXCLUDE_OBJECT_DEFINE", "EXCLUDE_OBJECT_START", "EXCLUDE_OBJECT_END"):
             m_name = _EXCLUDE_OBJ_NAME_RE.search(code_part)
@@ -908,6 +990,7 @@ def _parse_gcode_text(
         if cmd == "M625":
             continue
         if cmd == "G28":
+            pending_wall = False
             has_start = True
             tokens = [tok.upper() for tok in code_part.split()[1:]]
             axes = {tok[0] for tok in tokens if tok and tok[0] in ("X", "Y", "Z")}
@@ -951,6 +1034,8 @@ def _parse_gcode_text(
             if t_idx < 255:
                 if current_tool is not None and t_idx != current_tool:
                     tool_changes += 1
+                if t_idx != (current_tool or 0):
+                    pending_wall = False
                 current_tool = t_idx
             continue
 
@@ -961,26 +1046,22 @@ def _parse_gcode_text(
         if "F" in params and params["F"] > 0:
             feed_mm_min = params["F"]
 
-        nx = (params["X"] if abs_xyz else x + params["X"]) if "X" in params else x
-        ny = (params["Y"] if abs_xyz else y + params["Y"]) if "Y" in params else y
-        nz = (params["Z"] if abs_xyz else z + params["Z"]) if "Z" in params else z
-
-        extruding = False
-        de = 0.0
-        if "E" in params:
-            de = (params["E"] - e) if abs_e else params["E"]
-            if abs_e:
-                e = params["E"]
-            else:
-                e += params["E"]
-            if de > 1e-6:
-                extruding = True
-                total_e += de
-                if in_flush:
-                    if layer_seen:
-                        flush_e += de
-                elif "prime tower" in feature_label_low or "wipe tower" in feature_label_low:
-                    prime_e += de
+        nx, ny, nz, e, de = _move_endpoint(params, x, y, z, e, abs_xyz, abs_e)
+        extruding = de > 1e-6
+        if extruding:
+            total_e += de
+            if in_flush:
+                if layer_seen:
+                    flush_e += de
+            elif "prime tower" in feature_label_low or "wipe tower" in feature_label_low:
+                prime_e += de
+        elif de < -1e-6 and startup_label and last_startup is not None:
+            reset_or_retracted = True
+        if pending_wall and (
+            in_flush or in_start_block or abs(nz - z) > _MOTION_EPS
+            or (not extruding and (de != 0 or math.hypot(nx - x, ny - y) > _MOTION_EPS))
+        ):
+            pending_wall = False
 
         if in_flush:
             # AMS flush/purge moves go to the purge chute; they are not part of any printed layer.
@@ -1011,26 +1092,53 @@ def _parse_gcode_text(
                 segs = [(x, y, nx, ny)]
                 xy_dist = math.hypot(nx - x, ny - y)
 
-            if pending_object and xy_dist > 0.0:
+            has_xy = xy_dist > _MOTION_EPS
+            if not has_xy:
+                pending_wall = False
+            if pending_object and has_xy:
                 in_start_block = False
                 saw_model_marker = True
                 pending_object = False
-            depositing = (nz > 0.0 or nz < -0.5) and (xy_dist > 0.0 or dz != 0.0)
-            lateral = depositing and xy_dist > 0.0
+            depositing = (nz > 0.0 or nz < -0.5) and (has_xy or abs(dz) > _MOTION_EPS)
+            lateral = depositing and has_xy
             if lateral and startup_label and saw_model_marker:
                 _end_startup_label()
             elif lateral and startup_label and not in_start_block:
                 # Compare actual lateral strokes. Resets, Z hops and stationary
                 # unretractions between them can occur in either order.
-                flat = abs(dz) <= 1e-9
+                flat = abs(dz) <= _MOTION_EPS
                 stroke = _StartupStroke(x, y, nx, ny, nz, current_tool or 0, de, cmd in ("G0", "G1") and flat)
                 if last_startup is not None:
-                    moved_xy = math.hypot(x - last_startup.x1, y - last_startup.y1) > 1e-9
-                    new_path = reset_after_stroke or stroke.tool != last_startup.tool or (moved_xy and flat)
-                    if new_path and not stroke.returns_along(last_startup):
-                        _end_startup_label()
+                    moved_xy = math.hypot(x - last_startup.x1, y - last_startup.y1) > _MOTION_EPS
+                    moved_z = abs(z - last_startup.z) > _MOTION_EPS
+                    # A turn at a new Z starts a wall even if the two paths share
+                    # an XY endpoint. A hop returning to the old Z does not.
+                    parallel = stroke.parallel(last_startup)
+                    new_height = moved_z and not parallel
+                    reverse = not moved_z and parallel and stroke.dot(last_startup) < 0
+                    if reset_or_retracted or stroke.tool != last_startup.tool or (flat and (moved_xy or new_height or reverse)):
+                        # Inspect a bounded prefix only. The main iterator still records
+                        # every piece with its own speed, coordinates and extrusion.
+                        matched = False
+                        if reverse:
+                            lines, ahead = tee(lines)
+                            limit = min(_RETURN_LOOKAHEAD_LINES, max_gcode_lines - line_count)
+                            matched = _complete_return(last_startup, corner_leg, stroke, islice(ahead, limit), e, abs_xyz, abs_e)
+                            del ahead
+                        corner_leg = None
+                        if not matched:
+                            _end_startup_label()
+                            pending_wall = flat and startup_only and first_deposition is None and not saw_preamble
+                    elif not moved_z and stroke.flat_line and last_startup.flat_line:
+                        extended = last_startup.extend(stroke)
+                        if extended is not None:
+                            stroke = extended
+                        else:
+                            corner_leg = last_startup if abs(stroke.dot(last_startup)) <= _MOTION_EPS else None
+                    else:
+                        corner_leg = None
                 last_startup = stroke
-                reset_after_stroke = False
+                reset_or_retracted = False
             if lateral and not (startup_label or in_start_block):
                 # Unlabelled deposition after the preamble still belongs to the print.
                 if saw_preamble:
@@ -1094,6 +1202,22 @@ def _parse_gcode_text(
                     layer_zs.append(rz)
 
                 seg_in_model = (not in_start_block) and saw_model_marker
+                if pending_wall and first_deposition is not None and (seg_in_model or feature != "model"):
+                    # A layer and perimeter label can arrive partway around the first wall.
+                    # Require uninterrupted deposition at the declared Z. Keep the actual
+                    # onset and its heater targets, even if preview thinning dropped it.
+                    if (
+                        seg_in_model and feature == "model" and marker_z is not None
+                        and re.search(r"\b(?:perimeter|wall)\b", feature_label_low)
+                        and abs(marker_z - first_deposition.z) <= _MOTION_EPS
+                    ):
+                        first_deposition = replace(first_deposition, in_model_block=True)
+                        for i in range(len(segments) - 1, -1, -1):
+                            segment = segments[i]
+                            if segment.feature != "model" or segment.z != round(first_deposition.z, 2):
+                                break
+                            segments[i] = replace(segment, in_model_block=True)
+                    pending_wall = False
                 if (
                     "brim" in feature_label_low
                     and "prime" not in feature_label_low
@@ -1104,7 +1228,7 @@ def _parse_gcode_text(
                     brim_segs.extend(segs)
                 for sx0, sy0, sx1, sy1 in segs:
                     seg_len = math.hypot(sx1 - sx0, sy1 - sy0)
-                    if seg_len < 1e-5:
+                    if seg_len <= _MOTION_EPS:
                         continue
                     if feature != "brim":
                         if nz > 0:

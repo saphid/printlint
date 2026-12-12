@@ -277,9 +277,9 @@ For each G-code plate, `print_time_s` uses the first valid source in this order:
 
 The layer count, estimated layer height, and G005 cooling check exclude labelled startup primes once printing begins. The prime paths stay visible even when they share a height with a printed layer. Skirt, brim, and support moves count toward their layers.
 
-An empty object declaration preserves the name and ends an earlier startup label. A fresh prime can still follow it. Outside a machine start block, printlint compares successive XY extrusion paths across travel, extruder resets and unretractions. A close parallel return at the same height with the same tool and extrusion can be the second prime stroke. Inline wording does not decide which moves count.
+An empty object declaration preserves the name and ends an earlier startup label. A fresh prime can still follow it. Outside a machine start block, printlint compares complete extrusion paths across travel, extruder resets and unretractions. A close parallel return at the same height can be a second prime pass when the tool, path and extrusion match. Straight passes may span multiple moves. If the return cannot be confirmed within 64 more lines, its first move counts toward the print.
 
-Unlabelled deposition counts even before a late perimeter label. Layer markers keep their meaning with a trailing comment, as in `;LAYER_CHANGE ; first layer`. Cura’s numbered layers and named meshes also mark print boundaries. Settings such as `layer_change_gcode` and `LAYER_COUNT` do not start a layer.
+Unlabelled deposition counts even before a late perimeter label. A matching Z marker and perimeter label on the same continuous wall confirm its earlier strokes and preserve the heater targets at the first stroke. Layer markers accept trailing comments, including `;LAYER_CHANGE ; first layer` and `;Z:0.2 ; first layer`. Cura’s numbered layers and named meshes also mark print boundaries. Settings such as `layer_change_gcode` and `LAYER_COUNT` do not start a layer.
 
 ### Epistemic Tiers
 

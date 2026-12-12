@@ -76,6 +76,30 @@ def test_first_deposit_before_a_delayed_layer_marker_keeps_its_heaters(tmp_path,
     assert (job.nozzle_temp_c, job.bed_temp_c) == (210, 60)
 
 
+@pytest.mark.parametrize("first_target", [215, 200])
+@pytest.mark.parametrize(
+    "markers",
+    [
+        LAYER, "", "G0 X80 Y80\n" + LAYER, "G1 E-1\nG1 E1\n" + LAYER, "T1\n" + LAYER,
+        ";Z:.4\n;TYPE:Perimeter\n", ";Z:.2\n;TYPE:Unknown\n", ";Z:.2\n;TYPE:Firewall\n",
+    ],
+)
+def test_late_layer_evidence_applies_only_to_the_same_continuous_wall(tmp_path, first_target, markers):
+    moves = START + "G0 X35 E4\nG0 X45 E4\nG0 X48 Z.05\nG0 X51 Z.2\nG92 E0\n"
+    moves += "G1 E-.8\nG0 Z.4\nG0 X90 Y80\nG0 Z.2\nG1 E.8\n"
+    moves += f"M109 R{first_target}\nG1 X40 E2\nM104 S215\nG1 Y30 E2\n" + markers + "G1 X90 E2\n"
+    path = _job(tmp_path, moves)
+    expected = markers == LAYER
+    for budget in (1, 100):
+        job = parse_gcode(path, max_segments=budget)
+        first = job.first_deposition
+        assert (first.x0, first.y0, first.x1, first.y1, first.z) == (90, 80, 40, 80, 0.2)
+        assert (job.nozzle_temp_c, job.bed_temp_c) == (first_target, 60)
+        assert first.feature == "model" and first.in_model_block == job.has_model_markers == expected
+    assert [s.in_model_block for s in job.segments[:6]] == [False] * 4 + [expected] * 2
+    assert job.non_planar_moves == 0
+
+
 @pytest.mark.parametrize("start_x", [235, 220])
 @pytest.mark.parametrize(
     "boundary",
@@ -210,6 +234,128 @@ def test_prime_reset_and_unretraction_preserve_six_printed_layers(tmp_path, mode
     assert (job.layer_count, job.min_layer_time_s) == (6, 1)
     report = check(path, printer="ender3")
     assert [item.value for item in report.warnings if item.rule == "G005" and not item.ok] == [1]
+
+
+@pytest.mark.parametrize("approach", ["G0 Z.2", "G1 E-1\nG0 Z.2\nG1 E1", "G92 E0\nG1 E-1\nG1 Z.2 E1"])
+def test_new_print_height_at_the_prime_endpoint_keeps_the_first_wall(tmp_path, approach):
+    moves = "G28\nM83\nM104 S210\nM140 S60\n;TYPE:Custom\nG0 X80 Y10 Z.4\nG1 Y80 E5\n"
+    moves += approach + "\nG1 X90 E.4 F60\nM104 S205\nM140 S50\n;TYPE:Perimeter\n"
+    for layer in range(2, 7):
+        moves += f"G0 X80 Z{layer / 5}\nG1 X90 E.4 F{600 if layer == 3 else 60}\n"
+    path = _job(tmp_path, moves)
+    job = parse_gcode(path)
+    assert (job.first_deposition.x0, job.first_deposition.y0, job.first_deposition.z) == (80, 80, 0.2)
+    assert (job.layer_count, job.nozzle_temp_c, job.bed_temp_c) == (6, 210, 60)
+    assert [f.value for f in check(path, printer="ender3").warnings if f.rule == "G005"] == [1]
+
+
+@pytest.mark.parametrize("reset", ["", "G92 E0\n"])
+def test_vertical_travel_can_start_a_floating_wall(tmp_path, reset):
+    moves = "G28\nM83\n;TYPE:Custom\nG0 X2 Y10 Z.28\nG1 Y140 E10\n" + reset
+    moves += "G1 E-1\nG0 Z3\nG1 E1\nG1 X12 E.4\n;TYPE:Perimeter\nG0 X2 Z.2\nG1 X12 E.4\n"
+    report = check(_job(tmp_path, moves), printer="ender3")
+    assert [f.location for f in report.findings if f.rule == "G003" and not f.ok] == [(2, 140, 3)]
+
+
+@pytest.mark.parametrize("marker", [";Z:.2", "; Z_HEIGHT: 0.2"])
+@pytest.mark.parametrize("suffix", ["", " ; first layer", ";first layer", "\n; first layer"])
+def test_numeric_layer_boundary_overrides_a_parallel_return(tmp_path, marker, suffix):
+    moves = "G28\nM83\nM104 S230\nM140 S70\n;TYPE:Custom\nG0 X20 Y28.2 Z.2\nG1 X10 E.4\nG92 E0\n"
+    moves += marker + suffix + "\nG0 Y27.8\nG1 X20 E.4\nM104 S225\nM140 S65\n;TYPE:Perimeter\nG1 X40 E.8\n"
+    path = _job(tmp_path, moves)
+    job = parse_gcode(path)
+    assert (job.bbox_min[0], job.bbox_max[0], job.nozzle_temp_c, job.bed_temp_c) == (10, 40, 230, 70)
+    report = check(path, printer="p1s", material="petg")
+    assert [f.location for f in report.findings if f.rule == "G001" and not f.ok] == [(15, 27.8, 0.2)]
+
+
+@pytest.mark.parametrize("setting", [";Z:.2mm", ";Z:0.2.1 ; note", "; Z_HEIGHT: 0.2 = 3", "; Z_HEIGHT_GCODE: 0.2", ";Z:0.2e1"])
+def test_partial_numeric_tokens_do_not_end_a_prime(tmp_path, setting):
+    moves = _prime(0.28).replace("G0 X2.3", setting + "\nG0 X2.3")
+    job = parse_gcode(_job(tmp_path, moves + LAYER + LINE))
+    assert job.layer_count == 1 and job.first_deposition.x0 == 40
+
+
+@pytest.mark.parametrize("markers", [";Z:.6 ; layer\n;HEIGHT:.4 ; thickness", "; Z_HEIGHT: .6;layer\n; LAYER_HEIGHT: .4;thickness"])
+def test_annotated_height_preserves_the_full_scarf_band(tmp_path, markers):
+    job = parse_gcode(_job(tmp_path, markers + "\nG0 X40 Y40 Z.22\nG1 X50 Z.6 E1\n"))
+    assert job.non_planar_moves == 0 and job.layer_count == 1 and job.segments[0].z == 0.6
+
+
+@pytest.mark.parametrize("outbound", ["G1 Y140 E10", "G1 Y62 E4\nG1 Y140 E6"])
+@pytest.mark.parametrize("inbound", ["G1 Y10 E10", "G1 Y75 E5 ; back\n\nG1 F1200\nG1 Y10 E5", "G91\nG1 Y-39 E3\nG1 Y-91 E7\nG90"])
+@pytest.mark.parametrize("coords", ["", " X2.3 Y140 Z.28"])
+def test_whole_return_pass_survives_splits_hops_and_stationary_recovery(tmp_path, outbound, inbound, coords):
+    moves = "G28\nM83\n;TYPE:Custom\nG0 X2 Y10 Z.28\n" + outbound
+    moves += "\nG1 E-1\nG91\nG0 X.1 Z.3\nG0 X.2 Z-.3\nG90\nG92 E0\nG1" + coords + " E1\n"
+    path = _job(tmp_path, moves + inbound + "\n" + LAYER + LINE)
+    job = parse_gcode(path)
+    assert job.linear_moves == len(job.segments) == outbound.count("G1 Y") + inbound.count("G1 Y") + 1
+    assert all(s.feature == "brim" and not s.in_model_block for s in job.segments[:-1])
+    assert sum(abs(s.y1 - s.y0) for s in job.segments[:-1]) == 260
+    for analysis in (job, parse_gcode(path, max_segments=1)):
+        assert analysis.layer_count == 1 and analysis.first_deposition.x0 == 40
+        assert analysis.bbox_min == (40, 40, 0.2)
+
+
+@pytest.mark.parametrize(
+    "wall",
+    [
+        "G1 X234.9999 E.00004",
+        "G1 X234.999999 E.001",
+        "G1 X222.5 E5",
+        "G1 X210.2 E10",
+        "G1 X210 E10\nG1 X209 E.4",
+        "G1 X222.5 E4\nG1 X210 E6",
+        "G1 X222.5 E5\nG1 X210 Y80.4 E5",
+        "G1 X222.5 E5\nG1 E-1\nG1 E1\nG1 X210 E5",
+        "G1 X222.5 E5\nG0 X221\nG1 X210 E5",
+        "G1 X222.5 E5\nT1\nG1 X210 E5",
+        "G1 X222.5 E5\n;Z:.2 ; wall\nG1 X210 E5",
+    ],
+)
+def test_a_partial_or_interrupted_return_keeps_its_first_segment(tmp_path, wall):
+    moves = "G28\nM83\nM104 S210\n;TYPE:Custom\nG0 X210 Y80 Z.2\nG1 X222.5 E5\nG1 X235 E5\nG0 Y80.3\n"
+    path = _job(tmp_path, moves + wall + "\nM104 S205\n;TYPE:Perimeter\nG1 X190 E1\n")
+    for budget in (1, 100):
+        job = parse_gcode(path, max_segments=budget)
+        assert (job.first_deposition.x0, job.nozzle_temp_c) == (235, 210)
+    assert not check(path, printer="ender3").by_check["G001"]
+
+
+@pytest.mark.parametrize("travel", ["", "G0 Y80.3\n"])
+def test_matching_only_the_last_piece_of_a_variable_flow_pass_is_not_a_prime(tmp_path, travel):
+    moves = "G28\nM83\n;TYPE:Custom\nG0 X210 Y80 Z.2\nG1 X220 E2\nG1 X235 E8\n"
+    path = _job(tmp_path, moves + travel + "G1 X220 E8\n;TYPE:Perimeter\nG1 X190 E1\n")
+    assert parse_gcode(path).first_deposition.x0 == 235
+    assert not check(path, printer="ender3").by_check["G001"]
+
+
+@pytest.mark.parametrize("recovery", ["", "G0 Z.7\nG0 Z.28\n"])
+def test_absolute_extrusion_and_split_diagonal_return(tmp_path, recovery):
+    moves = "M82\n;TYPE:Custom\nG0 X10 Y10 Z.28\nG1 X22 Y26 E4\nG1 X40 Y50 E10\nG1 E9\n"
+    moves += recovery + "G0 X40.4 Y49.7\nG1 E10\nG1 X25.4 Y29.7 E15\nG1 X10.4 Y9.7 E20\nM83\n"
+    job = parse_gcode(_job(tmp_path, moves + LAYER + LINE))
+    assert (job.layer_count, job.linear_moves, job.first_deposition.x0) == (1, 5, 40)
+
+
+def test_unresolved_return_keeps_first_piece_and_line_cap(tmp_path, monkeypatch):
+    import printlint.gcode
+
+    moves = "G28\nM83\n;TYPE:Custom\nG0 X210 Y80 Z.28\nG1 X235 E10\nG0 Y80.3\nG1 X222.5 E5\n"
+    path = _job(tmp_path, moves + "G1 F1200\n" * 100 + "G1 X210 E5\n" + LAYER + LINE)
+    assert parse_gcode(path, max_segments=1).first_deposition.x0 == 235
+    monkeypatch.setattr(printlint.gcode, "MAX_GCODE_LINES", 8)
+    with pytest.raises(ValueError, match="8 line cap"):
+        parse_gcode(path)
+
+
+@pytest.mark.parametrize("return_arm", ["G0 X18 E15\n", "G0 X120 E7\n", ""])
+def test_inset_corner_of_a_nozzle_load_needs_the_whole_return(tmp_path, return_arm):
+    moves = "; EXECUTABLE_BLOCK_START\n; FEATURE: Custom\nG0 X18 Y1 Z.28\nG0 X240 E15\nG0 Y11 E.7\n"
+    moves += "G0 X239.5\nG0 E.2\nG0 Y1.5 E.7\n" + return_arm + "; MACHINE_START_GCODE_END\n"
+    job = parse_gcode(_job(tmp_path, moves + LAYER + LINE))
+    assert job.first_deposition.x0 == (40 if return_arm == "G0 X18 E15\n" else 239.5)
 
 
 @pytest.mark.parametrize("comment", ["", " ; prime the nozzle", " ; second prime line", " ; purge"])
