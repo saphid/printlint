@@ -184,6 +184,26 @@ def test_assembled_clearance_includes_every_instance(tmp_path):
     assert not gap.ok and gap.value == pytest.approx(0.1)
 
 
+@pytest.mark.parametrize("gap", [0.399, 0.3999, 0.4, 0.401, 0.599, 0.6, 0.6001, 0.601])
+def test_inclusive_clearance_across_copies(tmp_path, gap):
+    _block(tmp_path / "tray.stl")
+    _block(tmp_path / "cap.stl")
+    parts = [{"file": "tray.stl", "role": "tray"}, {"file": "cap.stl", "role": "cap", "quantity": 2}]
+    instances = [
+        {"file": "tray.stl"},
+        {"file": "cap.stl", "translate_mm": [21, 0, 0]},
+        {"file": "cap.stl", "translate_mm": [-20 - gap, 0, 0]},
+    ]
+    (tmp_path / "submission.json").write_text(json.dumps({"parts": parts, "assembly_instances": instances}))
+    profile = tmp_path / "profile.toml"
+    profile.write_text("[material]\nmin_clearance_mm=0.4\n")
+    brief = _brief(tmp_path, [{"type": "clearance", "role": "tray", "other_role": "cap", "max_mm": 0.6}])
+    report = check(tmp_path, brief, profile_file=profile)
+    finding = next(row for row in report.findings if row.rule == "clearance")
+    assert finding.ok is (0.4 <= gap <= 0.6)
+    assert finding.value == gap and f"gap {gap:g} mm" in finding.message
+
+
 @pytest.mark.parametrize("suffix", [".gcode", ".gcode.3mf"])
 @pytest.mark.parametrize("probes, rebuild", [([HOLES], False), ([], True), ([HOLES], True)])
 def test_gcode_rejects_cad_checks_before_readback(tmp_path, suffix, probes, rebuild):

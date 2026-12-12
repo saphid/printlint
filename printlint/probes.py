@@ -17,7 +17,7 @@ from shapely.geometry import MultiPoint, Point, Polygon
 
 from .geometry import load_mesh_strict, min_surface_distance, slice_xy_polygon, trimesh_to_manifold
 from .geometry._spatial import section_polygons
-from .rules import BED_TOL_MM, Context, Finding, placed_instances
+from .rules import BED_TOL_MM, Context, Finding, _gap_tolerance, placed_instances
 from .spec import DEFAULT_CAVITY_TOL_MM, DEFAULT_CLEARANCE_MAX_MM, MAX_SWEEP_STEPS, MESH_SUFFIXES, Probe, SpecError, validate_probe
 
 ProbeFn = Callable[[Context, Probe, trimesh.Trimesh, str], Iterator[Finding]]
@@ -539,9 +539,14 @@ def clearance_probe(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         if len(first) != p_a.quantity or len(second) != p_b.quantity:
             yield Finding("clearance", False, "assembly_instances must match quantity for both clearance roles", name, tier=1)
             return
-        gap = min(min_surface_distance(left, right, n_points=1200) for left in first for right in second)
-        ok = lo <= gap <= hi
-        yield Finding("clearance", ok, f"{p_a.file} <-> {p_b.file} gap {gap:.2f} mm (want {lo:g}..{hi:g})", name, round(gap, 3), lo, tier=1)
+        gap, tolerance = min(
+            (min_surface_distance(left, right, n_points=1200), _gap_tolerance(left, right))
+            for left in first for right in second
+        )
+        ok = lo - tolerance <= gap <= hi + tolerance
+        value = round(gap, 6)
+        message = f"{p_a.file} <-> {p_b.file} gap {value:g} mm (want {lo:g}..{hi:g})"
+        yield Finding("clearance", ok, message, name, value, hi if gap > hi + tolerance else lo, tier=1)
         return
 
     bodies = mesh.split(only_watertight=False)
