@@ -649,29 +649,26 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         return
 
     moving_mans = []
-    for idx_str, fname, _, inst_mesh in moving_entries:
+    obs_mans = []
+    for idx_str, fname, inst_role, inst_mesh in moving_entries + obstacle_entries:
+        instance = ctx.sub.instances[int(idx_str)]
+        man, ok_m, msg_m = trimesh_to_manifold(ctx.meshes[fname])
+        if not ok_m or man is None:
+            action = "sweep" if idx_str in moving_idxs else "check sweep against"
+            yield Finding("sweep_clearance", False, f"cannot {action} non-manifold {idx_str}:{fname}: {msg_m}", name, tier=1)
+            return
         origin = inst_mesh.bounds.mean(axis=0)
         inst_mesh.apply_translation(-origin)
-        man, ok_m, msg_m = trimesh_to_manifold(inst_mesh)
-        if not ok_m or man is None:
-            yield Finding("sweep_clearance", False, f"cannot sweep non-manifold {idx_str}:{fname}: {msg_m}", name, tier=1)
-            return
+        man = man.rotate(instance.rotate_deg).translate(np.asarray(instance.translate_mm) - origin)
+        if idx_str not in moving_idxs:
+            obs_mans.append((inst_role, man, inst_mesh, origin, man.bounding_box()))
+            continue
         if pivot_override is not None:
             piv = np.asarray(pivot_override, dtype=np.float64) - origin
         else:
             cm = inst_mesh.center_mass if (inst_mesh.is_watertight and np.all(np.isfinite(inst_mesh.center_mass))) else inst_mesh.centroid
             piv = np.asarray(cm, dtype=np.float64)
         moving_mans.append((man, inst_mesh, origin, piv))
-
-    obs_mans = []
-    for idx_str, fname, inst_role, inst_mesh in obstacle_entries:
-        origin = inst_mesh.bounds.mean(axis=0)
-        inst_mesh.apply_translation(-origin)
-        man, ok_m, msg_m = trimesh_to_manifold(inst_mesh)
-        if not ok_m or man is None:
-            yield Finding("sweep_clearance", False, f"cannot check sweep against non-manifold {idx_str}:{fname}: {msg_m}", name, tier=1)
-            return
-        obs_mans.append((inst_role, man, inst_mesh, origin, man.bounding_box()))
 
     dx, dy, dz = trans_vec
     rx_d, ry_d, rz_d = rot_vec

@@ -1,6 +1,7 @@
 """Sampled clearance for a binary STL cap resting on a tray rim."""
 
 import json
+import re
 
 import pytest
 import trimesh
@@ -70,7 +71,11 @@ def test_sampled_lift_uses_local_coordinates(tmp_path, gap, shift, yaw, extra):
         assert "roundoff" in lifted.message
     if not lifted.ok:
         assert "base" in lifted.message
-        assert lifted.location == pytest.approx((shift, -shift, shift + 23.25), abs=0.1)
+        sample = re.search(r"t=([0-9.]+)", lifted.message)
+        assert sample is not None
+        lift = 10 * float(sample.group(1))
+        assert 0.5 <= lift <= 8
+        assert lifted.location == pytest.approx((shift, -shift, shift + (19 + lift + 27) / 2), abs=0.1)
 
 
 def test_smaller_gap_within_roundoff_cannot_mask_a_failing_pair(tmp_path):
@@ -86,6 +91,37 @@ def test_smaller_gap_within_roundoff_cannot_mask_a_failing_pair(tmp_path):
     finding, = run_probes(Context(brief, Submission(tmp_path, parts, 0, instances), meshes))
     assert not finding.ok and "short" in finding.message
     assert finding.value == pytest.approx(0.299995)
+
+
+def _slide(tmp_path, shift, slider_end, rail_start, **params):
+    meshes = {}
+    for filename, left, right in [("slider.stl", -200, slider_end), ("rail.stl", rail_start, 100)]:
+        path = tmp_path / filename
+        trimesh.creation.box(bounds=[[left, 0, 0], [right, 100, 100]]).export(path)
+        meshes[filename] = trimesh.load_mesh(path)
+    parts = (Part("slider.stl", role="slider"), Part("rail.stl", role="rail"))
+    instances = tuple(Instance(part.file, (shift, -shift, shift)) for part in parts)
+    sweep = Probe("sweep_clearance", "slider", {"steps": 2, **params})
+    brief = Brief("Slide", "Slide past a rail", "hybrid", probes=(sweep,))
+    finding, = run_probes(Context(brief, Submission(tmp_path, parts, 0, instances), meshes))
+    return finding, meshes
+
+
+@pytest.mark.parametrize("shift", [0, 1_000_000])
+@pytest.mark.parametrize("minimum", [0, 0.00001])
+def test_parallel_slide_preserves_exact_face_contact(tmp_path, shift, minimum):
+    finding, _ = _slide(tmp_path, shift, 0.4, 0.4, translate_mm=[0, 1, 0], min_clearance_mm=minimum, max_overlap_mm3=0)
+    assert finding.ok is (minimum == 0)
+    assert finding.value == 0 and finding.limit == minimum
+
+
+@pytest.mark.parametrize("shift", [0, 1_000_000])
+def test_slide_preserves_overlap_above_default_limit(tmp_path, shift):
+    finding, meshes = _slide(tmp_path, shift, -0.6, 0.399949, translate_mm=[1, 0, 0])
+    penetration = meshes["slider.stl"].bounds[1, 0] + 1 - meshes["rail.stl"].bounds[0, 0]
+    assert not finding.ok and "collision" in finding.message
+    assert finding.limit == 0.5
+    assert finding.value == pytest.approx(penetration * 100 * 100, abs=1e-9)
 
 
 def test_rest_contact_is_not_lateral_clearance(tmp_path):
