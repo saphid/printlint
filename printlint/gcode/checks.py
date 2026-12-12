@@ -572,7 +572,7 @@ def _check_single_plate(
                 "G007",
                 False,
                 f"{analysis.non_planar_moves} non-planar simultaneous XYZ extrusion move(s) "
-                f"(max |dZ|={analysis.max_non_planar_dz_mm:.2f} mm, max climb {analysis.max_non_planar_angle_deg:.1f} deg) "
+                f"(max |dZ|={analysis.max_non_planar_dz_mm:.2f} mm, max slope {analysis.max_non_planar_angle_deg:.1f} deg) "
                 f"— explicitly verify nozzle/fan-shroud clearance",
                 src,
                 float(analysis.non_planar_moves),
@@ -581,8 +581,8 @@ def _check_single_plate(
                 tier=2,
                 location=analysis.first_non_planar_loc,
                 plain=(
-                    f"{plural(analysis.non_planar_moves, 'printing move')} {'goes' if analysis.non_planar_moves == 1 else 'go'}"
-                    f" up and sideways at the same time (up to {mm(analysis.max_non_planar_dz_mm)}); the nozzle or fan"
+                    f"{plural(analysis.non_planar_moves, 'printing move')} {'changes' if analysis.non_planar_moves == 1 else 'change'}"
+                    f" height by up to {mm(analysis.max_non_planar_dz_mm)} while moving sideways; the nozzle or fan"
                     " duct could hit the part"
                     + (f", first {where(analysis.first_non_planar_loc, lo, hi, thing='the print', layer=True)}" if analysis.first_non_planar_loc else "")
                     + "."
