@@ -160,6 +160,12 @@ def test_export_persists_unchanged_job_and_proof(tmp_path, source, engine):
     assert (destination / "job.gcode").read_bytes() == engine["output"]
 
 
+@pytest.mark.parametrize("name", ["body.stl", "lid.stl"])
+def test_standalone_stl_name_does_not_imply_a_fitted_box(tmp_path, source, engine, name):
+    solid = source.rename(tmp_path / name)
+    assert export_stl(solid, tmp_path / "job", **SELECTION)["status"] == "verified"
+
+
 def test_warning_is_not_verified(tmp_path, source, engine):
     engine["output"] = engine["output"].replace(b"E1 F300\n", b"E1 F3000\n")
     destination = tmp_path / "job"

@@ -13,6 +13,7 @@ from shapely.geometry import MultiPoint
 from ..gcode import MAX_GCODE_LINES, MAX_GCODE_TOTAL_BYTES, GcodeAnalysis
 from ._prusa import IDENTITY, VERSION, SliceError, require, verify_identity
 from ._targets import ModelTargets
+from ._walls import WallCoverage
 
 CONFIG_SHA256 = "3a02cd8e1ac03b53f5f16f334dc538018d6840de04550279a1b9304262f49c26"
 _BEGIN = "; prusaslicer_config = begin"
@@ -31,12 +32,16 @@ def verify_targets(analysis: GcodeAnalysis, settings: dict[str, str]) -> dict[st
     return {"nozzle_c": analysis.nozzle_temp_c, "bed_c": analysis.bed_temp_c}
 
 
+def _footprint_angle(mesh: trimesh.Trimesh) -> float:
+    rectangle = MultiPoint(np.asarray(mesh.vertices[:, :2])).minimum_rotated_rectangle
+    start, end = list(rectangle.exterior.coords)[:2]
+    return math.remainder(math.atan2(end[1] - start[1], end[0] - start[0]), math.pi / 2)
+
+
 def verify_model(analysis: GcodeAnalysis, mesh: trimesh.Trimesh) -> dict[str, Any]:
     """Compare centerlines in both bed axes and the STL's minimum-area footprint frame."""
     vertices = np.asarray(mesh.vertices[:, :2])
-    rectangle = MultiPoint(vertices).minimum_rotated_rectangle
-    start, end = list(rectangle.exterior.coords)[:2]
-    angle = math.remainder(math.atan2(end[1] - start[1], end[0] - start[0]), math.pi / 2)
+    angle = _footprint_angle(mesh)
     cosine, sine = math.cos(angle), math.sin(angle)
     footprint = np.ptp(vertices @ [[cosine, -sine], [sine, cosine]], axis=0).tolist()
     xmin = ymin = umin = vmin = float("inf")
@@ -69,7 +74,7 @@ def verify_model(analysis: GcodeAnalysis, mesh: trimesh.Trimesh) -> dict[str, An
     }
 
 
-def verify_output(path: Path, model: Path) -> dict[str, Any]:
+def verify_output(path: Path, model: Path, *, tray: trimesh.Trimesh | None = None) -> dict[str, Any]:
     if path.is_symlink() or not path.is_file() or not path.stat().st_size:
         raise SliceError("Missing or empty G-code output")
     if path.stat().st_size > MAX_GCODE_TOTAL_BYTES:
@@ -80,7 +85,8 @@ def verify_output(path: Path, model: Path) -> dict[str, Any]:
     expected = {"M486 A": f"M486 A{model.name}", "M862.3": 'M862.3 P "MK4"', "M862.1": "M862.1 P0.4"}
     seen: set[str] = set()
     in_config = complete = False
-    targets = ModelTargets()
+    walls = WallCoverage(tray, _footprint_angle(tray)) if tray is not None else None
+    targets = ModelTargets(walls=walls)
     with path.open("rb") as source:
         for number, raw in enumerate(iter(lambda: source.readline(_LINE_CAP + 1), b""), 1):
             if number > MAX_GCODE_LINES or len(raw) > _LINE_CAP:
@@ -129,6 +135,8 @@ def verify_output(path: Path, model: Path) -> dict[str, Any]:
     require("effective PrusaSlicer configuration SHA-256", config.hexdigest(), CONFIG_SHA256)
     if not targets.deposited:
         raise SliceError("Unknown model heater targets: missing model deposition")
+    if walls is not None:
+        walls.finish()
     return {
         "configuration_sha256": config.hexdigest(),
         "toolpath_sha256": commands.hexdigest(),

@@ -61,6 +61,43 @@ Export also requires heater and geometry evidence, even if ordinary and strict r
 
 For the lateral check, the exporter finds the STL's minimum-area footprint rectangle and projects both the STL and the model paths onto its axes (`footprint_angle_deg`, `input_uv_mm`, `model_uv_mm`). It allows one line width per edge (0.5 mm for this preset), including the first-layer centerline inset and elephant-foot compensation. The same allowance projected onto each bed axis is `1 mm × (|cos θ| + |sin θ|)`. Both comparisons must pass: a rotated corner can recede farther along a bed axis, and a missing shelf can shorten a model axis without changing the bed-axis bounds. Matching spans do not prove that internal features, clearances, or dimensions survived slicing.
 
+## Fitted-box wall coverage
+
+The [fitted-box project](project.md#prepare-two-separate-plates) adds a local
+check for the generated body and lid with this exact preset. Standalone
+`export_stl` and `python -m printlint.slice` make no box assumption, even for
+a file called `body.stl` or `lid.stl`.
+
+For each part, printlint measures the prepared STL in its open-side-up print
+orientation. It registers the footprint once to the bounds of all model
+deposition. It reads positive extrusion along actual planar moves before
+preview sampling. Travel, startup purge, support, wipes and extrusion in place
+cannot supply a missing wall. Center-offset arcs contribute their extrema to
+registration. A straight chord across a curve gets no wall credit.
+
+Every expected 0.20 mm layer must have model deposition at its commanded Z.
+The check follows [PrusaSlicer 2.7.2's layer calculation](https://github.com/prusa3d/PrusaSlicer/blob/4f035bceb75661719b23d13fceddc62ccab6c54e/src/libslic3r/Slicing.cpp#L599-L651)
+using the stored mesh planes and successive additions of the layer height.
+It tests the next midpoint strictly below the top. A midpoint at the cavity
+floor requires evidence of a solid floor or of the open walls, according to
+the slicer's mesh and section rounding. For a solid floor at that boundary,
+printlint checks the exterior faces and looks inside the middle half of the
+opening for at least 0.45 mm of projected path along either axis, or that
+axis's full central span if shorter. A layer comment alone supplies neither.
+
+On each open layer, printlint clips tangential paths to separate 0.45 mm
+strips extending into each wall from its exterior and cavity faces. It checks
+the full opening span and trims 0.225 mm from each end of the exterior span
+for bead centers. Overlapping projections count once. Each face needs positive
+coverage and allows at most **0.10 mm total uncovered length** including seams,
+with 0.00001 mm numerical slack. Two 0.075 mm gaps on one face fail together.
+An isolated 0.10 mm gap can pass. The check stops if it cannot establish the
+geometry or complete motion, including beyond 16,384 model moves on one layer
+or 1,000,000 per job.
+
+This checks commanded centerlines. It cannot establish continuous material
+inside the wall, actual flow, layer bonding, physical fit or print quality.
+
 ## Job files and reuse
 
 | File | Contents |
