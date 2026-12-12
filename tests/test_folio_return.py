@@ -187,6 +187,24 @@ def _update_code(files, original, replacement):
     files[name + ".md5"] = hashlib.md5(files[name], usedforsecurity=False).hexdigest().encode()
 
 
+@pytest.mark.parametrize(("before", "status"), [
+    (b"G1 Z0.4\n", "consistent"),
+    (b"; CHANGE_LAYER\n; Z_HEIGHT: 0.6\n", "stop"),
+])
+def test_layer_two_heater_target_must_precede_deposition(issued, tmp_path, before, status):
+    source, pair, tray, lid = issued
+    files = _studio.read_archive(lid.read_bytes())
+    target = b"M104 M S245\n"
+    _update_code(files, target, b"")
+    _update_code(files, before, target + before)
+    changed = _write(tmp_path / "lid.gcode.3mf", files)
+    report = _mcp((source, pair, tray, changed), tmp_path / "review")["structuredContent"]
+    assert report["jobs"]["lid"]["readback"]["passed"]
+    assert report["status"] == status
+    if status == "stop":
+        assert "heater" in report["jobs"]["lid"]["reasons"][0]
+
+
 @pytest.fixture(scope="module")
 def lid_plate(issued, tmp_path_factory):
     path = tmp_path_factory.mktemp("lid") / "anything.gcode.3mf"

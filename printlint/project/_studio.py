@@ -185,7 +185,7 @@ def _mask(raw: bytes, object_id: int) -> None:
         raise ValueError("Damaged Studio object pick mask.") from error
 
 
-def _motion_z(words: list[str], z: float, layer: int, labeled: bool) -> float:
+def _motion_z(words: list[str], z: float, layer: int, labeled: bool, print_target_seen: bool) -> float:
     # The general inspector groups deposits near a layer marker. This fixed
     # process also needs the commanded Z, excluding travel hops and retraction.
     axes = {word[0]: word[1:] for word in words}
@@ -195,6 +195,7 @@ def _motion_z(words: list[str], z: float, layer: int, labeled: bool) -> float:
         z = float(axes["Z"])
     if float(axes.get("E", "0")) > 0 and ("X" in axes or "Y" in axes or "Z" in axes):
         _require(labeled, "Material deposited outside the layer's OBJECT_ID or in a skip block.")
+        _require(layer == 1 or print_target_seen, "Expected the 245 °C heater target before layer 2 deposition.")
         _require(abs(z - layer / 5) < .0001 and "Z" not in axes, f"Unexpected deposited Z on layer {layer}.")
     return z
 
@@ -255,7 +256,7 @@ def _layers(lines: list[str], settings: dict[str, Any], object_id: str, layers: 
     skipping: list[str] | None = None
     modes: list[str] = []
     marks: list[tuple[int, str]] = []
-    targets = []
+    print_target_seen = False
     for raw in lines:
         line = raw.strip()
         if line.startswith(";"):
@@ -308,13 +309,14 @@ def _layers(lines: list[str], settings: dict[str, Any], object_id: str, layers: 
             elif op in {"G90", "G21", "M83"} and not layer:
                 modes.append(command)
             elif op in {"G0", "G1", "G2", "G3"}:
-                z = _motion_z(words, z, layer, marks[-1:] == [(layer, "object")])
+                z = _motion_z(words, z, layer, marks[-1:] == [(layer, "object")], print_target_seen)
             elif op in {"M104", "M109", "M140", "M190"}:
-                targets.append((layer, command))
+                _require(not print_target_seen and layer == 2 and command == "M104 M S245", "Unexpected model heater target.")
+                print_target_seen = True
             else:
                 _require(op in {"G17", "M106", "M981", "M73", "M991", "M204", "M1003"},
                          "Unsupported model motion mode, skip instruction or command.")
-    _require(targets == [(2, "M104 M S245")], "Unexpected model heater targets.")
+    _require(print_target_seen, "Missing model heater target.")
     _require(marks == [(n, tag) for n in range(1, layers+1) for tag in ("z", "height", "object")],
              "Expected one Z, height and OBJECT_ID on every layer.")
 
