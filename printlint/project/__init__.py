@@ -23,6 +23,7 @@ PRESET = "mk4-quality-pla"
 SELECTION = {"machine": _prusa.MACHINE, "process": _prusa.PROCESS, "filament": _prusa.FILAMENT}
 DESCRIPTION = f"{_prusa.MACHINE} (non-IS) / {_prusa.PROCESS} / {_prusa.FILAMENT}"
 PARTS = ("body", "lid")
+MAX_PROJECT_FILE_BYTES = 16 * 1024 * 1024
 COMMON_FILES = ("design.json", "brief.toml", "submission.json", "lid.stl", "check.json", "inspect.json", "preview.png", "assembly.md")
 DESIGN_FILES = (*COMMON_FILES, "body.stl")
 FOLIO_FILES = (*COMMON_FILES, "tray.stl", "parts.json", "fit.json", "loading.png")
@@ -61,7 +62,7 @@ def _hashes(directory: Path, names: tuple[str, ...]) -> dict[str, str]:
     result = {}
     for name in names:
         path = directory / name
-        limit = MAX_GCODE_TOTAL_BYTES if name.endswith(".gcode") else 16 * 1024 * 1024
+        limit = MAX_GCODE_TOTAL_BYTES if name.endswith(".gcode") else MAX_PROJECT_FILE_BYTES
         if directory.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
             raise ChangedInputs(f"Missing, linked or oversized {name}. Do not use old files; make a revision.")
         with path.open("rb") as stream:
@@ -94,6 +95,21 @@ def _load(path: Path) -> Box | Folio:
 
 def _files(model: Box | Folio) -> tuple[str, ...]:
     return FOLIO_FILES if isinstance(model, Folio) else DESIGN_FILES
+
+
+def _validated_design(root: Path) -> tuple[dict[str, Any], Box | Folio, dict[str, Any]]:
+    state = _read(root / "project.json")
+    if state.get("format") != "printlint-project-1":
+        raise ValueError("Unknown project format")
+    directory = root / "design"
+    model = _load(directory / "design.json")
+    _verify(directory, _files(model), state["design"])
+    report = _read(directory / "check.json")
+    if type(report["passed"]) is not bool:
+        raise ChangedInputs("Invalid design check result. Prepare a new revision.")
+    if state["jobs"] is not None and (not report["passed"] or model.printer != "mk4"):
+        raise ChangedInputs("Jobs do not match a passing MK4 design. Prepare a new revision.")
+    return state, model, report
 
 
 def _create(root: Path, model: Box | Folio) -> None:
@@ -330,17 +346,8 @@ def project(
             raise ValueError("Refusing to replace a linked or unrelated index.html")
         validating = True
         try:
-            state = _read(root / "project.json")
-            if state.get("format") != "printlint-project-1":
-                raise ValueError("Unknown project format")
+            state, model, report = _validated_design(root)
             directory = root / "design"
-            model = _load(directory / "design.json")
-            _verify(directory, _files(model), state["design"])
-            report = _read(directory / "check.json")
-            if type(report["passed"]) is not bool:
-                raise ChangedInputs("Invalid design check result. Prepare a new revision.")
-            if state["jobs"] is not None and (not report["passed"] or model.printer != "mk4"):
-                raise ChangedInputs("Jobs do not match a passing MK4 design. Prepare a new revision.")
             jobs = _jobs(root, state)
             validating = False
             if preset and report["passed"] and not jobs:

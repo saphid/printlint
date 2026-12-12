@@ -1,4 +1,4 @@
-"""printlint check | inspect | render | orient | rules | profiles | project | mcp"""
+"""printlint check | inspect | render | orient | rules | profiles | project | handoff | mcp"""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from .plain import plural, printer_label, profile_label, words
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .project import DESCRIPTION, PRESET, project
 from .project._page import dimensions, estimates
+from .project.handoff import handoff
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
@@ -146,7 +147,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = ap.add_subparsers(dest="cmd", required=True)
 
     maker = sp.add_parser("project", help="create, revise or resume a fitted box or Folio media case",
-                          epilog='Start: printlint project box "box with lid inside 80x50x25 mm" --printer mk4, or printlint project media --design folio')
+                          epilog='Start: printlint project box "box with lid inside 80x50x25 mm" --printer mk4, or printlint project media --design folio. '
+                                 'For labeled Folio STLs: printlint handoff media pair')
     maker.add_argument("target", help="new project folder, or existing folder to resume")
     maker.add_argument("request", nargs="?", help="box with lid inside LENGTH x WIDTH x HEIGHT mm, or sliding case for 4 SD cards, 4 microSD cards and 2 USB-C drives")
     maker.add_argument("--design", choices=["folio"], action=_ProjectOption, help="Folio: fixed 4 SD / 4 microSD / 2 USB-C, P1S/PETG vendor handoff")
@@ -163,6 +165,13 @@ def build_parser() -> argparse.ArgumentParser:
     maker.add_argument("--counts", action=_ProjectOption, nargs=3, metavar=("PART", "USABLE", "FAILED"), help="observed body or lid totals, not increments")
     maker.add_argument("--fit", action=_ProjectOption, choices=["pending", "failed", "assembled"], help="actual operator observation only")
     maker.add_argument("--json", action="store_true", help="return the project summary as JSON")
+
+    pair = sp.add_parser("handoff", help="prepare or verify a labeled Folio STL pair for manual slicing",
+                         description="Copy a strict Folio tray and lid for P1S/PETG vendor handoff. Never slices or sends jobs.")
+    pair.add_argument("target", help="original Folio project directory (read only)")
+    pair.add_argument("directory", help="new folder outside the project, or the existing pair with --verify")
+    pair.add_argument("--verify", action="store_true", help="check both copies and manifest against the original without writing")
+    pair.add_argument("--json", action="store_true", help="return the manifest and import instructions as JSON")
 
     c = sp.add_parser("check", help="lint a mesh/STEP file, submission directory, or .gcode/.gcode.3mf")
     c.add_argument("target", help="path to .stl/.3mf/.obj (or .step/.stp with printlint[cad]), submission directory, or .gcode/.gcode.3mf")
@@ -368,6 +377,17 @@ def _cmd_project(args: argparse.Namespace) -> int:
 
 def _main(a: argparse.Namespace) -> int:
 
+    if a.cmd == "handoff":
+        try:
+            pair = handoff(a.target, a.directory, verify=a.verify)
+        except (ValueError, OSError) as error:
+            if a.json:
+                print(json.dumps({"error": str(error)}))
+            else:
+                print(f"handoff error: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(pair, indent=2) if a.json else f"Folio pair {pair['action']} in {a.directory}\n{pair['next']}")
+        return 0
     if a.cmd == "project":
         return _cmd_project(a)
     if a.cmd == "rules":

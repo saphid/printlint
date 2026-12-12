@@ -192,7 +192,34 @@ from the left and slide right (+X); slide left (−X) to remove. A 1 mm lift
 intersects the hooks and 0.8 mm extra closing travel hits the stop. **There is
 no latch against opening.** Travel retention and physical fit are untested.
 
-Use Bambu Studio to prepare one tray and one lid separately, flat as exported,
-with supports off. Verify your exact P1S, plate, nozzle, PETG and paths there.
-This is a vendor handoff only. The project neither checks those external jobs
-nor records print or assembly confirmations for them.
+### Prepare a Folio pair for Bambu Studio
+
+Choose the revision you want to slice. For `media-v2` above, run:
+
+```sh
+printlint handoff media-v2 studio-pair
+printlint handoff media-v2 studio-pair --verify
+```
+
+The first command requires a strict pass for the project and both parts.
+It creates a **new** folder outside the project. Keep the two unchanged STL
+copies and `manifest.json` together, with no other files. The manifest records
+the project and design file hashes, P1S/PETG settings, and both labeled SHA-256
+digests. If you move the folder, use its new path with `--verify` and the
+original project. Neither command updates the project. If verification fails,
+stop and prepare a fresh pair from an intact revision.
+
+Import the two filenames printed by the command **separately**. Keep the
+`folio-<id>-tray.stl` and `folio-<id>-lid.stl` object names. Check that both
+show the same 32-digit hexadecimal ID. Select your exact P1S, plate, nozzle,
+and PETG. Keep both parts flat as exported, supports off. Inspect each preview,
+including the first layer, rails, and openings, before printing manually.
+
+Each export gets a fresh label to catch mixups. A slicer may drop the names.
+The label cannot prove origin or distinguish identical bytes renamed in place:
+changing only the SD opening can leave the lid unchanged. This workflow does
+not slice, import jobs, send files, or confirm printing or assembly.
+
+Add `--json` for the manifest and instructions. Over stdio MCP, call
+`printlint_handoff` with `{"target":"media-v2","directory":"studio-pair"}`
+to prepare, then add `"verify":true` to check the same pair without writing.

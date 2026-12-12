@@ -27,9 +27,12 @@ For a **non-IS Original Prusa MK4, 0.4 mm nozzle, 0.20 mm QUALITY, Prusament PLA
 ```sh
 printlint project media "sliding case for 4 SD cards, 4 microSD cards and 2 USB-C drives"
 printlint project wider-ports --from media --sd-push 17.5 --rail-gap 0.42
+printlint handoff wider-ports studio-pair
 ```
 
 Open `media/index.html` for the loading map, strict part checks, measured slide and manual assembly guide. [Folio](docs/project.md#folio-sliding-media-case) is a P1S/PETG **vendor handoff**, not a checked print job. The hooks resist lifting, but there is no latch to prevent sliding open.
+
+The last command copies the revised tray and lid into a new folder with matching labels. [Verify the pair before importing it into Bambu Studio](docs/project.md#prepare-a-folio-pair-for-bambu-studio).
 
 ## Try it
 
@@ -383,7 +386,7 @@ mcp_servers:
 
 Start a new session (or reload MCP servers with `/reload-mcp` or `/reload mcp`, depending on your Hermes version). Hermes exposes the tools as `mcp_printlint_printlint_check`, `mcp_printlint_printlint_inspect`, and so on. Check the connection with `hermes mcp test printlint`.
 
-Every successful MCP result from `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules`, `printlint_profiles` and `printlint_project` includes the full JSON payload as `structuredContent` next to the text block. `printlint_render` returns the rendered PNG as an inline image block for agents that can see images (it has no `structuredContent`, because some clients, such as Codex, drop image blocks when it is present).
+Every successful MCP result from `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules`, `printlint_profiles`, `printlint_project` and `printlint_handoff` includes the full JSON payload as `structuredContent` next to the text block. `printlint_render` returns the rendered PNG as an inline image block for agents that can see images (it has no `structuredContent`, because some clients, such as Codex, drop image blocks when it is present).
 
 **One copy for Codex, Claude Code and Hermes** — from a checkout of the tag:
 
