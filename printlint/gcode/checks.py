@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 import numpy as np
 import shapely
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
+from scipy.spatial.distance import cdist
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
@@ -145,25 +148,69 @@ def _layer_footprint(segs: list[ToolpathSegment], gap_tol_mm: float = 1.2) -> sh
     return footprint if footprint is not None and not footprint.is_empty else None
 
 
+_MIN_GAP_SAMPLES = 5
+
+
+def _significant_gap(unsupported: int, total: int) -> bool:
+    return unsupported == total or (unsupported >= _MIN_GAP_SAMPLES and (unsupported / total >= 0.20 or unsupported >= 20))
+
+
+def _gap_witness(points: np.ndarray, unsupported: list[int], xy_tol_mm: float) -> int | None:
+    """Keep the noise floor for partial gaps, but never for an entirely unsupported component.
+
+    Only sub-threshold gaps (at most 19 samples) need a component graph. Look for contact
+    with the rest of this layer by nearest neighbor, not an all-pairs scan of the layer.
+    """
+    if not unsupported:
+        return None
+    if _significant_gap(len(unsupported), len(points)):
+        return unsupported[0]
+    gap = points[unsupported]
+    _, components = connected_components(cdist(gap, gap) <= xy_tol_mm, directed=False)
+    distances, _ = cKDTree(np.delete(points, unsupported, axis=0)).query(gap)
+    anchored = set(components[distances <= xy_tol_mm])
+    for sample, component in zip(unsupported, components, strict=True):
+        if component not in anchored:
+            return sample
+    return None
+
+
+def _crosses_sparse_infill(distances: np.ndarray, xy_tol_mm: float) -> bool:
+    """Repeated crossings can support a line even if a few samples extend beyond the last grid line."""
+    contacts = np.flatnonzero(distances <= xy_tol_mm)
+    if len(contacts) < _MIN_GAP_SAMPLES:
+        return False
+    gaps = np.diff(contacts, prepend=-1, append=len(distances)) - 1
+    return int(gaps.max(axis=0)) < _MIN_GAP_SAMPLES
+
+
 def _check_layer_connectivity(
     analysis: GcodeAnalysis,
     *,
     z_window_mm: float = 0.45,
     xy_tol_mm: float = 1.6,
+    max_first_z_mm: float = 0.45,
 ) -> list[tuple[float, float, float]]:
-    """Verify every support/model extrusion layer sits on the previous layer within `z_window_mm`.
+    """Verify deposition starts at the bed and subsequent layers have support within `z_window_mm`.
 
     Internal infill and bridge infill segments spanning sparse infill cells are considered
-    supported when both endpoints anchor on the previous layer OR their points lie strictly
-    inside the enclosed perimeter footprint of the previous layer. Exterior walls, perimeters,
+    supported when their endpoints or repeated crossings anchor on the previous layer, or their
+    points lie inside the previous layer's enclosed perimeter footprint. Exterior walls, perimeters,
     supports, and unanchored segments outside the previous footprint are never exempted.
     """
+    first = analysis.first_deposition
+    floating: list[tuple[float, float, float]] = []
+    if first and first.z > max_first_z_mm:
+        floating.append((round(first.x0, 1), round(first.y0, 1), round(first.z, 2)))
+
     step_mm = min(1.2, xy_tol_mm * 0.75)
     by_z_segs: dict[float, list[ToolpathSegment]] = {}
     by_z_pts: dict[float, list[tuple[float, float]]] = {}
     by_z_seg_idx: dict[float, list[int]] = {}
     for seg in analysis.segments:
         if seg.feature == "brim" or seg.z <= 0.0:
+            continue
+        if first and first.in_model_block and not seg.in_model_block:
             continue
         segs_list = by_z_segs.setdefault(seg.z, [])
         s_idx = len(segs_list)
@@ -173,8 +220,6 @@ def _check_layer_connectivity(
         by_z_seg_idx.setdefault(seg.z, []).extend([s_idx] * len(pts))
 
     zs = sorted(by_z_pts)
-    if len(zs) < 2:
-        return []
 
     footprint_cache: dict[float, shapely.Geometry | None] = {}
 
@@ -183,11 +228,9 @@ def _check_layer_connectivity(
             footprint_cache[layer_z] = _layer_footprint(by_z_segs[layer_z])
         return footprint_cache[layer_z]
 
-    first_z = zs[0]
-    floating: list[tuple[float, float, float]] = []
     for i in range(1, len(zs)):
         z = zs[i]
-        if z <= first_z + 0.45:
+        if floating and floating[0][2] == z:
             continue
         prev_zs: list[float] = []
         prev_pts: list[tuple[float, float]] = []
@@ -197,14 +240,14 @@ def _check_layer_connectivity(
             prev_zs.append(zs[j])
             prev_pts.extend(by_z_pts[zs[j]])
         if not prev_pts:
-            c = np.mean(by_z_pts[z], axis=0)
-            floating.append((round(float(c[0]), 1), round(float(c[1]), 1), round(z, 2)))
+            start_seg = by_z_segs[z][0]
+            floating.append((round(start_seg.x0, 1), round(start_seg.y0, 1), round(z, 2)))
             continue
         tree = cKDTree(np.asarray(prev_pts, dtype=np.float64))
         curr = np.asarray(by_z_pts[z], dtype=np.float64)
         dists, _ = tree.query(curr, k=1)
         far = np.where(dists > xy_tol_mm)[0]
-        if not (len(far) >= 5 and (len(far) / len(curr) >= 0.20 or len(far) >= 20)):
+        if not len(far):
             continue
 
         segs_z = by_z_segs[z]
@@ -235,6 +278,11 @@ def _check_layer_connectivity(
             for k, s_idx in enumerate(infill_list):
                 if end_dists[2 * k] <= xy_tol_mm and end_dists[2 * k + 1] <= xy_tol_mm:
                     anchored_infill_segs.add(s_idx)
+                elif min(end_dists[2 * k], end_dists[2 * k + 1]) <= xy_tol_mm:
+                    start = bisect_left(seg_idx_z, s_idx)
+                    stop = bisect_right(seg_idx_z, s_idx)
+                    if _crosses_sparse_infill(dists[start:stop], xy_tol_mm):
+                        anchored_infill_segs.add(s_idx)
 
         unanchored_infill_far = [
             pt_idx for pt_idx in infill_far if seg_idx_z[pt_idx] not in anchored_infill_segs
@@ -255,8 +303,9 @@ def _check_layer_connectivity(
                 unsupported_infill = unanchored_infill_far
 
         unsupported = sorted(non_infill_far + unsupported_infill)
-        if len(unsupported) >= 5 and (len(unsupported) / len(curr) >= 0.20 or len(unsupported) >= 20):
-            pt = curr[unsupported[0]]
+        witness = _gap_witness(curr, unsupported, xy_tol_mm)
+        if witness is not None:
+            pt = curr[witness]
             floating.append((round(float(pt[0]), 1), round(float(pt[1]), 1), round(z, 2)))
             if len(floating) >= 5:
                 break
@@ -386,7 +435,10 @@ def _check_single_plate(
 
     # G003: Layer-by-layer support & extrusion connectivity (immediate prior Z window)
     z_win = max(0.45, (analysis.layer_height_mm or profile.layer_height_mm) * 2.5)
-    floats = _check_layer_connectivity(analysis, z_window_mm=z_win)
+    max_first_z = max(0.45, profile.layer_height_mm, profile.nozzle_mm)
+    if analysis.nozzle_diameter_mm and analysis.nozzle_diameter_mm <= 1.0:
+        max_first_z = max(max_first_z, analysis.nozzle_diameter_mm)
+    floats = _check_layer_connectivity(analysis, z_window_mm=z_win, max_first_z_mm=max_first_z)
     if floats:
         findings.append(
             Finding(
@@ -725,25 +777,13 @@ def check_gcode(
     analysis = parse_gcode(path, plate=plate)
     findings: list[Finding] = []
 
-    if len(analysis.plates) > 1:
-        for idx, pl in enumerate(analysis.plates, start=1):
-            label = pl.plate_label or f"plate_{idx}"
-            findings.extend(
-                _check_single_plate(
-                    pl,
-                    profile,
-                    part_tag=f"{analysis.source}:{label}",
-                    multicolor=multicolor,
-                    explicit_printer=explicit_printer,
-                    explicit_nozzle=explicit_nozzle,
-                )
-            )
-    else:
+    for pl in analysis.plates or (analysis,):
+        part_tag = f"{pl.source}:{pl.plate_label}" if pl.from_multi_plate else pl.source
         findings.extend(
             _check_single_plate(
-                analysis,
+                pl,
                 profile,
-                part_tag=analysis.source,
+                part_tag=part_tag,
                 multicolor=multicolor,
                 explicit_printer=explicit_printer,
                 explicit_nozzle=explicit_nozzle,

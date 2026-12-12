@@ -155,6 +155,8 @@ class GcodeAnalysis:
     flush_mm: float = 0.0  # filament fed through AMS tool-change flushes (FLUSH_START..FLUSH_END) after layer 1 starts
     prime_tower_mm: float = 0.0  # filament fed into the prime/wipe tower
     brim_segments: tuple[tuple[float, float, float, float], ...] = ()  # first-layer brim moves (x0, y0, x1, y1)
+    first_deposition: ToolpathSegment | None = None
+    from_multi_plate: bool = False
 
     def _filament_g_per_mm(self) -> float:
         dens = _first_cfg_float(self.slicer_config.get("filament_density")) or 1.24
@@ -292,19 +294,18 @@ def _read_zip_member_limited(
 
 def _classify_feature(type_label: str) -> str:
     low = type_label.lower()
-    if "support" in low:
+    if "support" in low or low.startswith("raft"):
         return "support"
-    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low or "custom" in low:
+    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low or "custom" in low or "wipe tower" in low:
         return "brim"
     return "model"
 
 
 def _classify_role(type_label: str) -> str:
     low = type_label.lower().strip()
-    if "support" in low:
-        return "support"
-    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low or "custom" in low:
-        return "brim"
+    feature = _classify_feature(low)
+    if feature != "model":
+        return feature
     if "external perimeter" in low or "outer wall" in low or "wall-outer" in low:
         return "outer_wall"
     if "perimeter" in low or "wall" in low:
@@ -541,6 +542,9 @@ def _parse_gcode_text(
     current_tool: int | None = None
     has_start = False
     has_end = False
+    first_deposition: ToolpathSegment | None = None
+    started_before_deposition = False
+    first_in_start_block = False
     spiral_vase = False
     in_start_block = False
     saw_model_marker = False
@@ -690,6 +694,7 @@ def _parse_gcode_text(
                     saw_model_marker = True
                     continue
             up = line.upper()
+            marker = up[1:].strip()
             if (m_fl := _FLUSH_MARKER_RE.match(line)) is not None:
                 # Whole-line match only: Bambu echoes `; change_filament_gcode = ...FLUSH_START...` in its config.
                 in_flush = m_fl.group(1).upper() == "START"
@@ -731,14 +736,14 @@ def _parse_gcode_text(
             elif m_lh := _LAYER_H_MARKER_RE.match(line):
                 h_val = float(m_lh.group(1))
                 marker_h = h_val if h_val > 0.0 else None
-            elif "EXECUTABLE_BLOCK_START" in up:
+            elif marker in ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END"):
                 has_start = True
                 in_start_block = False
                 saw_model_marker = True
-            elif "START_GCODE" in up or "MACHINE_START" in up:
+            elif marker in ("START_GCODE", "MACHINE_START", "MACHINE_START_GCODE"):
                 has_start = True
                 in_start_block = True
-            elif "END_GCODE" in up or "MACHINE_END" in up or "EXECUTABLE_BLOCK_END" in up:
+            elif marker in ("END_GCODE", "MACHINE_END", "MACHINE_END_GCODE", "EXECUTABLE_BLOCK_END"):
                 has_end = True
                 in_start_block = True
             continue
@@ -945,6 +950,14 @@ def _parse_gcode_text(
                     if seg_len < 1e-5:
                         continue
                     if feature != "brim":
+                        if nz > 0:
+                            if first_deposition is None or (
+                                seg_in_model and not first_deposition.in_model_block and (first_in_start_block or layer_seen)
+                            ):
+                                first_deposition = ToolpathSegment(nz, sx0, sy0, sx1, sy1, feature, seg_in_model, role)
+                                started_before_deposition = has_start
+                                first_in_start_block = in_start_block
+                            has_end = False
                         min_x = min(min_x, sx0, sx1)
                         max_x = max(max_x, sx0, sx1)
                         min_y = min(min_y, sy0, sy1)
@@ -1137,8 +1150,9 @@ def _parse_gcode_text(
         nozzle_temp_c=nozzle_temp,
         bed_temp_c=bed_temp,
         tool_changes=actual_changes,
-        has_start_gcode=has_start,
+        has_start_gcode=started_before_deposition if first_deposition else has_start,
         has_end_gcode=has_end,
+        first_deposition=first_deposition,
         bbox_min=(round(min_x, 2), round(min_y, 2), round(min_z, 2)),
         bbox_max=(round(max_x, 2), round(max_y, 2), round(max_z, 2)),
         model_length_mm=round(model_len, 1),
@@ -1295,6 +1309,7 @@ def parse_gcode_plates(
                         max_segments=max_segments,
                     )
                 )
+                plates[-1].from_multi_plate = len(all_members) > 1
             return plates
     except zipfile.BadZipFile as e:
         raise ValueError(f"{p.name}: invalid .gcode.3mf archive: {e}") from e
