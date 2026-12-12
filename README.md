@@ -261,6 +261,8 @@ printlint check part.stl --printer a1 | printlint feedback
 printlint feedback --last --kind wrong -m "P003 flags a part that printed fine" --no-open
 ```
 
+For each G-code plate, `print_time_s` uses the first valid source in this order: `total estimated time`, PrusaSlicer's normal-mode or unqualified `estimated printing time`, the plate's `slice_info.config` prediction, then `model printing time`. Multi-plate reports sum available estimates and return `null` if none are available.
+
 ### Epistemic Tiers
 
 Every check declares *how* we know it is true so exact physical laws aren't mixed up with folk wisdom:
