@@ -43,7 +43,7 @@ from .metadata import (
     _try_float,
 )
 
-_NUM_RE = re.compile(r"([XYZEIJRFSP])([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORECASE)
+_NUM_RE = re.compile(r"([XYZEIJRFSPT])([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORECASE)
 # Slicer layer markers: Prusa/Orca `;Z:0.4` + `;HEIGHT:0.2`, Bambu Studio `; Z_HEIGHT: 0.4` + `; LAYER_HEIGHT: 0.2`.
 _LAYER_Z_MARKER_RE = re.compile(r"^;\s*(?:Z|Z_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
 _LAYER_H_MARKER_RE = re.compile(r"^;\s*(?:HEIGHT|LAYER_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
@@ -538,6 +538,8 @@ def _parse_gcode_text(
     header_nozzle_mm: float | None = None
 
     print_time_s: float | None = None
+    nozzle_targets: dict[int, float | None] = {}
+    bed_target: float | None = None
     nozzle_temp: float | None = None
     bed_temp: float | None = None
     tool_changes = 0
@@ -596,6 +598,7 @@ def _parse_gcode_text(
     flush_e = 0.0
     prime_e = 0.0
     feature_label_low = ""
+    startup_label = False
     brim_segs: list[tuple[float, float, float, float]] = []
 
     def _in_marker_layer(zv: float) -> bool:
@@ -707,6 +710,7 @@ def _parse_gcode_text(
                 role = _classify_role(label)
                 low_lbl = label.lower()
                 feature_label_low = low_lbl
+                startup_label = not saw_model_marker and low_lbl.strip() in ("custom", "purge", "prime")
                 if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
                     in_start_block = False
                     saw_model_marker = True
@@ -816,20 +820,21 @@ def _parse_gcode_text(
         if cmd == "G29":
             has_start = True
             continue
-        if cmd in ("M104", "M109"):
+        if cmd in ("M104", "M109", "M140", "M190"):
             params = {k.upper(): float(v) for k, v in _NUM_RE.findall(code_part[4:])}
-            s_val = params.get("S")
-            if s_val is not None and s_val >= 150.0 and nozzle_temp is None:
-                nozzle_temp = s_val
-            if s_val is not None and s_val == 0.0:
-                has_end = True
-            continue
-        if cmd in ("M140", "M190"):
-            params = {k.upper(): float(v) for k, v in _NUM_RE.findall(code_part[4:])}
-            s_val = params.get("S")
-            if s_val is not None and s_val >= 30.0 and bed_temp is None:
-                bed_temp = s_val
-            if s_val is not None and s_val == 0.0:
+            target = params.get("S")
+            if target is None and cmd in ("M109", "M190"):
+                target = params.get("R")
+            if target is None or not math.isfinite(target):
+                continue
+            if cmd in ("M104", "M109"):
+                tool = params.get("T", float(current_tool or 0))
+                if not tool.is_integer() or not 0 <= tool < 255:
+                    continue
+                nozzle_targets[int(tool)] = target if target >= 150.0 else None
+            else:
+                bed_target = target if target >= 30.0 else None
+            if target == 0.0:
                 has_end = True
             continue
         if cmd == "M84":
@@ -881,6 +886,10 @@ def _parse_gcode_text(
 
         is_candidate = False
         if extruding:
+            if startup_label and saw_model_marker:
+                feature, role = "model", "perimeter"
+                feature_label_low = ""
+                startup_label = False
             dz = nz - z
             if nz < 0.0:
                 # Record negative-Z bed-crash extrusion bounds so G001 flags it
@@ -904,7 +913,17 @@ def _parse_gcode_text(
 
             # Ramps that stay inside the current marker layer (scarf seams) are planar-layer moves.
             in_layer_ramp = _in_marker_layer(z) and _in_marker_layer(nz)
-            if abs(dz) > 1e-4 and xy_dist > 1e-3 and (nz > 0.0 or z > 0.0) and not in_layer_ramp:
+            startup_purge = (
+                not saw_model_marker
+                and seg_seen == 0
+                and (in_start_block or startup_label)
+                and cmd in ("G0", "G1")
+                and y == ny < -1.0
+                and nx > x
+                and z > 1.0
+                and 0.0 < nz <= 0.65
+            )
+            if abs(dz) > 1e-4 and xy_dist > 1e-3 and (nz > 0.0 or z > 0.0) and not in_layer_ramp and not startup_purge:
                 non_planar_moves += 1
                 abs_dz = abs(dz)
                 if abs_dz > max_non_planar_dz:
@@ -927,7 +946,7 @@ def _parse_gcode_text(
                     else:
                         np_overflow = True
 
-            if nz > 0.0 or nz < -0.5:
+            if (nz > 0.0 or nz < -0.5) and (xy_dist > 0.0 or dz != 0.0):
                 if cmd in ("G2", "G3"):
                     arc_moves += 1
                 else:
@@ -953,10 +972,10 @@ def _parse_gcode_text(
                         continue
                     if feature != "brim":
                         if nz > 0:
-                            if first_deposition is None or (
-                                seg_in_model and not first_deposition.in_model_block and (first_in_start_block or layer_seen)
-                            ):
+                            if first_deposition is None or (seg_in_model and first_in_start_block):
                                 first_deposition = ToolpathSegment(nz, sx0, sy0, sx1, sy1, feature, seg_in_model, role)
+                                nozzle_temp = nozzle_targets.get(current_tool or 0)
+                                bed_temp = bed_target
                                 started_before_deposition = has_start
                                 first_in_start_block = in_start_block
                             has_end = False
