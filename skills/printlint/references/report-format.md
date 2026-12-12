@@ -1,6 +1,6 @@
 # printlint JSON report reference
 
-Shapes produced by printlint v0.6.2. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. Over MCP, when `tools/list` shows an `outputSchema` for a tool, its successful results also include this JSON as `structuredContent` (check, inspect, rules, profiles). `printlint_render` returns the PNG as an inline image block. Prefer `printlint render part.stl --annotate report.json` (MCP `annotate`) to mark locations from a saved check. Red markers indicate errors and yellow markers indicate warnings. Findings without a `location` have no marker. Use the report, not the marker count, for the verdict.
+Shapes produced by printlint v0.7.0. Run `printlint rules --json` for the full rule catalog; do not hard-code rule lists. Over MCP, when `tools/list` shows an `outputSchema` for a tool, its successful results also include this JSON as `structuredContent` (check, inspect, rules, profiles). `printlint_render` returns the PNG as an inline image block. Prefer `printlint render part.stl --annotate report.json` (MCP `annotate`) to mark locations from a saved check. Red markers indicate errors and yellow markers indicate warnings. Findings without a `location` have no marker. Use the report, not the marker count, for the verdict.
 
 ## `printlint check <target> --json`
 
