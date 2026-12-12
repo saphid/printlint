@@ -2,6 +2,7 @@
 
 import json
 import math
+import sys
 from dataclasses import replace
 from decimal import localcontext
 from itertools import product
@@ -77,6 +78,26 @@ def test_rounding_cannot_hide_a_shortfall(tmp_path):
         context.prec = 3
         finding = check(tmp_path, path).findings[-1]
     assert not finding.ok and finding.hint["seating_shortfall_mm"] == 0.000001
+
+
+def test_minimum_and_limit_compare_as_declared_decimals(tmp_path):
+    # This scientific literal rounds 28 mm above the exact integer in binary64.
+    mm = 10**18 + 100
+    screw = {**SCREW, "spec": "M4", "length_mm": mm}
+    equal = {**STACK, "usable_depth_mm": mm, "min_engagement_mm": 1.0000000000000001e18}
+    assert check(tmp_path, _case(tmp_path, [screw], [equal])).passed_strict
+    conflict = {**STACK, "usable_depth_mm": 1.0000000000000001e18, "min_engagement_mm": mm + 1}
+    with pytest.raises(SpecError, match="min_engagement_mm"):
+        load_brief(_case(tmp_path, [screw], [conflict]))
+
+
+def test_nonzero_shortfall_cannot_be_reported_as_zero(tmp_path):
+    # The decimal inputs are normal floats, but their 2e-324 mm difference rounds to zero.
+    mm = sys.float_info.min
+    screw = {**SCREW, "spec": "M4", "length_mm": 2 * mm}
+    probe = {**STACK, "stack_mm": mm, "usable_depth_mm": mm, "gap_mm": 0}
+    with pytest.raises(SpecError, match="precision"):
+        check(tmp_path, _case(tmp_path, [screw], [probe]))
 
 
 @pytest.mark.parametrize("target", ["brief.json", "brief.toml", "submission.json"])

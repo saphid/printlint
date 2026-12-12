@@ -255,7 +255,7 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
 
     for low, high in (
         ("min_x_mm", "max_x_mm"), ("min_y_mm", "max_y_mm"), ("min_z_mm", "max_z_mm"),
-        ("dia_min", "dia_max"), ("min_sagitta_mm", "max_sagitta_mm"), ("min_engagement_mm", "usable_depth_mm"),
+        ("dia_min", "dia_max"), ("min_sagitta_mm", "max_sagitta_mm"),
     ):
         if low in params and high in params and params[low] > params[high]:
             raise SpecError(f"{where}.{low} must not exceed {high}")
@@ -289,6 +289,8 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
     elif kind == "fastener_stack":
         if probe.role is not None:
             raise SpecError(f"{where}: select the screw by 'joint' and omit the printed part 'role'")
+        if "min_engagement_mm" in params and Decimal(str(params["min_engagement_mm"])) > Decimal(str(params["usable_depth_mm"])):
+            raise SpecError(f"{where}.min_engagement_mm must not exceed usable_depth_mm")
     elif kind == "insertion_path":
         if probe.role is not None:
             raise SpecError(f"{where}: omit 'role' for a held item. Select the assembled roles with already_in_place")

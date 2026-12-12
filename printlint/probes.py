@@ -1468,6 +1468,9 @@ def fastener_stack(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
         proud = reach - engagement
         obstruction = max(Decimal(0), proud - gap) if gap is not None else None
         short = max(Decimal(0), minimum - engagement) if minimum is not None else None
+    # Keep a nonzero discrepancy from vanishing in the numeric JSON hints.
+    if any(value and float(value) < sys.float_info.min for value in (proud, obstruction, engagement, short)):
+        raise SpecError(f"{where}: calculated distance is outside the supported decimal precision")
 
     source = "measured stop" if params["depth_source"] == "measured_stop" else "external insertion limit"
     message = (
