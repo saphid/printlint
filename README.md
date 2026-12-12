@@ -22,6 +22,10 @@ Run `python -m pip install .` (include the dot). In the same terminal, move to a
 
 ### Make a box with a fitted lid
 
+The [offline fitted-box editor](docs/editor.md) handles geometry and revisions only. On a graphical desktop with Tk, run `python -m printlint.editor` in the activated source environment. PyPI 0.7.0 does not include the editor.
+
+The command-line example below uses the same source install and works without a display or Tk.
+
 ```sh
 printlint project box "a box with a lid, inside 80 x 50 x 25 mm" --printer mk4
 ```
