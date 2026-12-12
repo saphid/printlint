@@ -40,6 +40,10 @@ def witness(bed, mesh, mode="yaw"):
     placed = t.apply(mesh.vertices)
     np.testing.assert_array_equal(mesh.vertices, before)
     np.testing.assert_array_equal(placed[:, 2], before[:, 2])
+    assert np.abs(placed).max() <= 1_000_000
+    replay = mesh.copy()
+    replay.vertices = placed
+    assert bed.place(replay, mode="fixed").status == "fits"
     assert placed[:, 2].min() >= 0 and placed[:, 2].max() <= bed.height_mm
     if mode == "fixed":
         np.testing.assert_array_equal(placed, before)
@@ -245,6 +249,26 @@ def test_disk_center_is_explicit_in_machine_coordinates():
     impossible(bed, mesh, "fixed")
     assert witness(bed, mesh, "translate").translation_mm == (-300, 450)
     witness(bed, mesh.copy().apply_translation([-300, 450, 0]), "fixed")
+
+
+@pytest.mark.parametrize("mode", ["translate", "yaw"])
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_disk_placement_respects_coordinate_limit(mode, axis, sign):
+    mesh = box(140, 140)
+    boundary = 1_000_000 - 70
+    control = mesh.copy()
+    control.vertices[:, axis] += sign * boundary
+    for offset in (math.nextafter(boundary, 0), boundary, math.nextafter(boundary, math.inf), boundary + 1):
+        center = [0.0, 0.0]
+        center[axis] = sign * offset
+        bed = volume({"disk": {"center_mm": center, "radius_mm": 100}})
+        witness(bed, control, "fixed")
+        result = bed.place(mesh, mode=mode)
+        if result.status == "inconclusive":
+            assert offset > boundary and result.transform is None
+        else:
+            witness(bed, mesh, mode)
 
 
 def test_tiny_offset_part_still_needs_a_finite_witness():

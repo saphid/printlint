@@ -352,7 +352,8 @@ def _inside(shape: _Disk | _Polygon, inset: float, xy: np.ndarray, transform: Tr
     """Fast distance filter. Near contact, decide exactly or decline the witness."""
     rotated = _rotate(xy, transform.yaw_deg)
     placed = rotated + transform.translation_mm
-    if not np.isfinite(placed).all():
+    max_coordinate = float(np.abs(placed).max())
+    if not math.isfinite(max_coordinate) or max_coordinate > _MAX_MM:
         return None
     if isinstance(shape, _Disk):
         edges = [(shape.center_mm, shape.center_mm)]
@@ -362,7 +363,7 @@ def _inside(shape: _Disk | _Polygon, inset: float, xy: np.ndarray, transform: Tr
         radius = 0.0
     # The band routes cancellation in rotation, translation and projection to
     # exact checks. It never enlarges the bed. Oblique contacts remain uncertain.
-    scale = max(1.0, radius, inset, float(np.abs(xy).max()), float(np.abs(placed).max()), float(np.abs(edges).max()))
+    scale = max(1.0, radius, inset, float(np.abs(xy).max()), max_coordinate, float(np.abs(edges).max()))
     band = 64 * math.ulp(scale)
     if isinstance(shape, _Disk):
         cx, cy = shape.center_mm

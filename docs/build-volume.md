@@ -39,7 +39,9 @@ placement with `fixed`. Each result covers only one part's containment.
 Pass at most 16 KiB of UTF-8 JSON with all fields shown. Duplicate fields,
 unknown fields, exclusions and invalid inputs raise `ValueError`. Measurements
 must round-trip through binary64 JSON. Coordinate magnitudes and dimensions
-are limited to 1,000,000 mm. Polygons take 3–128 corners. Save `bed.to_json()`
+are limited to 1,000,000 mm, including the vertices after placement. If the
+search finds only out-of-range placements, it returns `inconclusive`.
+Polygons take 3–128 corners. Save `bed.to_json()`
 and its UTF-8 SHA-256 hex digest `bed.sha256`. Rectangles normalize to
 counterclockwise polygons starting at the lexicographically smallest corner.
 Reconstruct with `BuildVolume(saved_json)`.
