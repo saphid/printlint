@@ -8,6 +8,7 @@ import re
 import sys
 import tomllib
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -130,17 +131,39 @@ _PROBE_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "clearance": ((), ("min_mm", "max_mm", "other_role")),
     "sweep_clearance": ((), ("translate_mm", "rotate_deg", "pivot_mm", "steps", "max_overlap_mm3", "min_clearance_mm", "against_roles")),
     "insertion_path": (("size_mm", "seated_center_mm", "incoming_offset_mm", "already_in_place"), ()),
+    "fastener_stack": (("joint", "datum", "stack_mm", "usable_depth_mm", "depth_source"), ("gap_mm", "min_engagement_mm")),
 }
 
 
-def _probe_number(value: object, where: str) -> None:
+class _RoundedFloat(float):
+    """A literal whose decimal value would change when read back from a float."""
+
+
+def _file_float(literal: str) -> float:
+    value = float(literal)
+    try:
+        if not math.isfinite(value) or Decimal(literal) == Decimal(str(value)):
+            return value
+    except InvalidOperation:  # An exponent outside Decimal's range can underflow to zero.
+        pass
+    return _RoundedFloat(value)
+
+
+def _probe_number(value: object, where: str, *, exact: bool = False) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not -sys.float_info.max <= value <= sys.float_info.max:
         raise SpecError(f"{where} must be a finite number")
+    if exact and (isinstance(value, _RoundedFloat) or 0 < abs(value) < sys.float_info.min):
+        raise SpecError(f"{where} is outside the supported decimal precision")
 
 
 def _role_name(value: object, where: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise SpecError(f"{where} must be a non-empty role name")
+
+
+def _joint_name(value: object, where: str) -> None:
+    if not isinstance(value, str) or not value or not value.isprintable() or value != value.strip():
+        raise SpecError(f"{where} must be a non-empty joint name without surrounding whitespace")
 
 
 def _check_path_precision(value: float, where: str) -> None:
@@ -187,6 +210,14 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
                     raise SpecError(f"{label}[{index}] must be non-negative")
                 if key in ("max_dims_mm", "min_size_mm", "pitch_mm", "size_mm") and item <= 0:
                     raise SpecError(f"{label}[{index}] must be positive")
+        elif key == "joint":
+            _joint_name(value, label)
+        elif key == "datum":
+            if value != "under_head":
+                raise SpecError(f"{label} must be 'under_head' for both screw length and intervening stack")
+        elif key == "depth_source":
+            if value not in ("measured_stop", "external_limit"):
+                raise SpecError(f"{label} must be 'measured_stop' or 'external_limit'")
         elif key == "steps":
             if isinstance(value, bool) or not isinstance(value, int) or not 2 <= value <= MAX_SWEEP_STEPS:
                 raise SpecError(f"{label} must be an integer from 2 to {MAX_SWEEP_STEPS}")
@@ -211,12 +242,12 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
             elif probe.role in value:
                 raise SpecError(f"{label} must not include the moving role")
         else:
-            _probe_number(value, label)
+            _probe_number(value, label, exact=kind == "fastener_stack")
             if key in ("max_flat_frac", "tol_frac") and not 0 <= value <= 1:
                 raise SpecError(f"{label} must be between 0 and 1")
             if key in (
                 "dia_min", "dia_max", "recess_dia_min", "recess_depth_min", "band_mm", "min_len_mm", "min_width_mm",
-                "radius_mm", "max_x_mm", "max_y_mm", "max_z_mm",
+                "radius_mm", "max_x_mm", "max_y_mm", "max_z_mm", "usable_depth_mm",
             ) and value <= 0:
                 raise SpecError(f"{label} must be positive")
             if value < 0:
@@ -224,7 +255,7 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
 
     for low, high in (
         ("min_x_mm", "max_x_mm"), ("min_y_mm", "max_y_mm"), ("min_z_mm", "max_z_mm"),
-        ("dia_min", "dia_max"), ("min_sagitta_mm", "max_sagitta_mm"),
+        ("dia_min", "dia_max"), ("min_sagitta_mm", "max_sagitta_mm"), ("min_engagement_mm", "usable_depth_mm"),
     ):
         if low in params and high in params and params[low] > params[high]:
             raise SpecError(f"{where}.{low} must not exceed {high}")
@@ -255,6 +286,9 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
         maximum = params.get("max_mm", DEFAULT_CLEARANCE_MAX_MM)
         if minimum is not None and minimum > maximum:
             raise SpecError(f"{where}.min_mm ({minimum:g}) must not exceed max_mm ({maximum:g})")
+    elif kind == "fastener_stack":
+        if probe.role is not None:
+            raise SpecError(f"{where}: select the screw by 'joint' and omit the printed part 'role'")
     elif kind == "insertion_path":
         if probe.role is not None:
             raise SpecError(f"{where}: omit 'role' for a held item. Select the assembled roles with already_in_place")
@@ -416,11 +450,24 @@ class Brief:
     def requires_assembly(self) -> bool:
         return any(isinstance(probe, Probe) and probe.type == "insertion_path" for probe in self.probes)
 
+    @property
+    def fastener_joints(self) -> frozenset[str]:
+        """Only the hardware rows selected by a stack probe need screw dimensions."""
+        joints: set[str] = set()
+        for index, probe in enumerate(self.probes):
+            if isinstance(probe, Probe) and probe.type == "fastener_stack":
+                validate_probe(probe, f"probes[{index}]")
+                joints.add(probe.params["joint"])
+        return frozenset(joints)
+
 
 def load_brief(path: str | Path) -> Brief:
     p = Path(path)
     content = p.read_text(encoding="utf-8")
-    raw = tomllib.loads(content) if p.suffix == ".toml" else json.loads(content, object_pairs_hook=_unique_fields)
+    if p.suffix == ".toml":
+        raw = tomllib.loads(content, parse_float=_file_float)
+    else:
+        raw = json.loads(content, object_pairs_hook=_unique_fields, parse_float=_file_float)
     w = str(p)
     if not isinstance(raw, dict):
         raise SpecError(f"{w}: brief must be an object")
@@ -507,6 +554,7 @@ class Part:
     bodies_explicit: bool = False  # True when `bodies` was explicitly declared in submission.json
 
 
+_METRIC_SCREW = re.compile(r"M([0-9]+(?:\.[0-9]+)?)(?:x([0-9]+(?:\.[0-9]+)?))?")
 _PRIMARY_RE = re.compile(r"\b(?:screw|screws|bolt|bolts|shcs|bhcs|fhcs|pin|pins|rivet|rivets)\b", re.IGNORECASE)
 _SECONDARY_RE = re.compile(
     r"\b(?:nut|nuts|washer|washers|heat[- ]set|threaded insert|brass insert|insert|inserts|"
@@ -520,6 +568,25 @@ class Fastener:
     spec: str
     quantity: int = 1
     kind: str | None = None
+    joint: str | None = None
+    length_mm: float | None = None
+
+    def under_head_length(self, where: str) -> Decimal:
+        """Use the explicit length. A metric label can corroborate it, never override it."""
+        if self.kind != "screw":
+            raise SpecError(f"{where}: kind must be 'screw' for an under-head length")
+        if isinstance(self.quantity, bool) or not isinstance(self.quantity, int) or self.quantity < 1:
+            raise SpecError(f"{where}: screw quantity must be a positive integer")
+        _probe_number(self.length_mm, f"{where}.length_mm", exact=True)
+        length = Decimal(str(self.length_mm))
+        if length <= 0:
+            raise SpecError(f"{where}.length_mm must be positive")
+        match = _METRIC_SCREW.fullmatch(self.spec) if isinstance(self.spec, str) else None
+        if not match or Decimal(match[1]) <= 0:
+            raise SpecError(f"{where}: use a metric screw spec such as M4 or M4x16 without free text")
+        if match[2] is not None and Decimal(match[2]) != length:
+            raise SpecError(f"{where}: spec {self.spec!r} conflicts with length_mm of {length} mm")
+        return length
 
     @property
     def is_primary(self) -> bool:
@@ -586,6 +653,7 @@ def load_submission(
     require_manifest: bool = True,
     allow_external: bool = False,
     require_assembly: bool = False,
+    fastener_joints: frozenset[str] = frozenset(),
 ) -> Submission:
     """Read a submission directory (`submission.json` or auto-discovered meshes) or a single mesh file."""
     target = Path(root)
@@ -633,7 +701,11 @@ def load_submission(
         )
 
     try:
-        raw = json.loads(mf.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields if require_assembly else None)
+        raw = json.loads(
+            mf.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_fields if require_assembly or fastener_joints else None,
+            parse_float=_file_float if fastener_joints else float,
+        )
     except json.JSONDecodeError as e:
         raise SpecError(f"{mf}: malformed JSON: {e}") from e
     if not isinstance(raw, dict):
@@ -685,10 +757,23 @@ def load_submission(
         fqty = f.get("quantity", 1)
         if isinstance(fqty, bool) or not isinstance(fqty, int) or fqty < 0:
             raise SpecError(f"{mf}: fasteners[{idx}] quantity must be an integer >= 0")
-        fastener_objs.append(Fastener(spec=str(f.get("spec", "")), quantity=fqty, kind=f.get("kind")))
+        if f.get("kind") is not None and not isinstance(f["kind"], str):
+            raise SpecError(f"{mf}: fasteners[{idx}].kind must be a string")
+        if fastener_joints and "joint" in f:
+            _joint_name(f["joint"], f"{mf}: fasteners[{idx}].joint")
+        if fastener_joints and f.get("joint") in fastener_joints:
+            where = f"{mf}: fasteners[{idx}]"
+            unknown = f.keys() - {"joint", "spec", "quantity", "kind", "length_mm"}
+            if unknown:
+                raise SpecError(f"{where}: unsupported fastener fields {sorted(unknown)}")
+            fastener_objs.append(Fastener(_need(f, "spec", str, where), fqty, f.get("kind"), joint=f["joint"], length_mm=f.get("length_mm")))
+        else:
+            fastener_objs.append(Fastener(spec=str(f.get("spec", "")), quantity=fqty, kind=f.get("kind")))
 
     primary_fasteners = sum(f.quantity for f in fastener_objs if f.is_primary)
     hardware_items = sum(f.quantity for f in fastener_objs)
+    if fastener_joints and hardware_items > sys.maxsize:
+        raise SpecError(f"{mf}: total fastener quantity exceeds the supported count")
 
     raw_insts = raw.get("assembly_instances", [])
     if not isinstance(raw_insts, list):
