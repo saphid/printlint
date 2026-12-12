@@ -68,9 +68,15 @@ Choose **Revert** to discard unsaved measurements after confirmation.
 - If strict checks fail, choose **Review**. You can inspect a failed model,
   change the dimensions, and save a passing revision. See
   [how the checks measure usable space](design.md) for their limits.
-- If a save fails, keep the window open. Correct the name or location and
-  retry. The editor never replaces an existing folder. A sudden shutdown can
-  leave a partial folder. Choose a new name in that case. Drafts live in memory.
+- If a save fails, keep the window open so you can retry with the same draft.
+  The editor checks the files in a private temporary folder, then moves the
+  complete project into place. If the name is taken, even by an empty folder,
+  choose another name. If the drive cannot make this move safely, try a local
+  drive. For a revision, reopen a copy of the original there first. An abrupt
+  shutdown can leave a temporary folder with a name starting with `.printlint-`.
+- If the new folder changes before the editor confirms the save, check that
+  folder before retrying. The editor leaves it intact. You can still save
+  the draft under another name.
 - If the source moves or changes, reopen the intact folder at its current
   location. Choose **Keep as new** to check the measurements as a fresh design.
 - Use a trusted local folder. Opening a fitted box checks the recorded file

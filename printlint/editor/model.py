@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
+import sys
 from collections.abc import Iterable, Sequence
-from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -130,63 +131,103 @@ def _destination(parent: Path, name: str, source: SavedDesign | None) -> Path:
     return parent / name
 
 
-def _write_export(path: Path, data: bytes, written: dict[Path, tuple[int, ...]]) -> None:
-    with path.open("xb") as stream:
-        try:
-            stream.write(data)
-            stream.flush()
-        finally:
-            created = os.fstat(stream.fileno())
-            written[path] = _stamp(created)
-
-    # Windows can report different timestamps on an open handle and a closed path.
-    # Only adopt the final stamp for the same file with the exact bytes we wrote.
-    closed = path.lstat()
-    if _stamp(closed) == written[path]:
+def _rename_exclusive(stage: Path, destination: Path) -> None:
+    """Publish a directory in one operation, even when another save takes the name."""
+    if sys.platform == "win32":
+        # On Windows os.rename refuses an existing target, including an empty folder.
+        os.rename(stage, destination)
         return
-    if not os.path.samestat(created, closed):
-        raise OSError("The destination file was replaced while saving.")
-    with path.open("rb") as check:
-        if check.read(len(data) + 1) != data:
-            raise OSError("The destination file changed while saving.")
-    written[path] = _stamp(closed)
+
+    # POSIX rename can silently replace an empty directory. Never fall back to it.
+    unsupported = "Cannot create a new folder safely here. Choose a local drive that supports exclusive folder moves."
+    if sys.platform not in ("linux", "darwin"):
+        raise OSError(unsupported)
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        old, new = os.fsencode(stage), os.fsencode(destination)
+        if sys.platform == "linux":
+            at_fdcwd, rename_noreplace = -100, 1
+            libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            result = libc.renameat2(at_fdcwd, old, at_fdcwd, new, rename_noreplace)
+        else:
+            rename_excl = 4
+            libc.renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            result = libc.renamex_np(old, new, rename_excl)
+    except (ImportError, AttributeError) as error:
+        raise OSError(unsupported) from error
+    if result:
+        code = ctypes.get_errno()
+        if code in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise OSError(unsupported)
+        if code in (errno.EEXIST, errno.ENOTEMPTY):
+            raise FileExistsError
+        raise OSError(code, os.strerror(code), destination)
+
+
+def _stage(preview: Preview, stage: Path) -> SavedDesign:
+    stage.mkdir(mode=0o700)
+    design = stage / "design"
+    design.mkdir(mode=0o700)
+    created: dict[str, os.stat_result] = {}
+    for name in _FILES:
+        with (stage / name).open("xb") as stream:
+            stream.write(preview.files[name])
+            created[name] = os.fstat(stream.fileno())
+
+    saved = inspect_design(stage)
+    if saved.box != preview.box or not saved.summary["geometry_strict"]:
+        raise ValueError("The saved design does not match the checked box. Check the design again.")
+    expected = {stage / name for name in created} | {design}
+    if any(path not in expected for directory in (stage, design) for path in directory.iterdir()):
+        raise OSError("Unexpected files appeared while saving. Try again.")
+    # Compare closed files with the preview, including the page and lock outside
+    # the design hashes. Windows can finalize write timestamps only on close.
+    for name, info in created.items():
+        path = stage / name
+        _plain(path)
+        if not os.path.samestat(info, path.lstat()):
+            raise OSError(f"{path.name} was replaced while saving. Try again.")
+        data = preview.files[name]
+        with path.open("rb") as check:
+            if check.read(len(data) + 1) != data:
+                raise OSError(f"{path.name} changed while saving. Try again.")
+    saved.verify()
+    return saved
 
 
 def publish(preview: Preview, parent: Path, name: str, source: SavedDesign | None = None) -> SavedDesign:
-    """Reserve a new directory atomically on every OS. Publish project.json last."""
-    if not preview.passed or not preview.files:
+    """Validate in private. The requested name is never a cleanup target."""
+    if not preview.passed or set(preview.files) != set(_FILES):
         raise ValueError("Check the edited design before saving.")
     root = _destination(parent, name, source)
-    try:
-        root.mkdir(mode=0o700)
-    except FileExistsError as error:
-        raise FileExistsError(f"'{name}' already exists. Choose another name.") from error
-    directories = {root: root.lstat()}
-    written: dict[Path, tuple[int, ...]] = {}
-    try:
-        design = root / "design"
-        design.mkdir(mode=0o700)
-        directories[design] = design.lstat()
-        for filename in _FILES:
-            if filename == "project.json" and source:
-                source.verify()
-            if any(not os.path.samestat(info, path.lstat()) for path, info in directories.items()):
-                raise OSError("The destination changed while saving. Choose another name.")
-            _write_export(root / filename, preview.files[filename], written)
-        saved = inspect_design(root)
-        if not os.path.samestat(directories[root], root.lstat()) or saved.box != preview.box:
-            raise OSError("The saved project was replaced. Choose another name.")
+    collision = f"'{name}' already exists. Choose another name."
+    if os.path.lexists(root):
+        raise FileExistsError(collision)
+
+    with TemporaryDirectory(dir=root.parent, prefix=".printlint-", ignore_cleanup_errors=True) as private:
+        stage = Path(private) / "project"
+        saved = _stage(preview, stage)
+        original = stage.lstat()
         if source:
             source.verify()
-        return saved
-    except BaseException:
-        # An inode can be reused immediately. Leave files alone if their metadata changed.
-        for path, stamp in reversed(written.items()):
-            with suppress(OSError):
-                if stamp == _stamp(path.lstat()):
-                    path.unlink()
-        for directory, identity in reversed(directories.items()):
-            with suppress(OSError):
-                if os.path.samestat(identity, directory.lstat()):
-                    directory.rmdir()
-        raise
+        try:
+            _rename_exclusive(stage, root)
+        except FileExistsError as error:
+            raise FileExistsError(collision) from error
+
+    # Moving the directory can change its own ctime. Retain the checked identities
+    # of all its contents, and never undo the move if someone edits the result.
+    try:
+        current = root.lstat()
+        if not os.path.samestat(original, current):
+            raise OSError("The saved folder was replaced.")
+        published = replace(
+            saved, root=root, summary=saved.summary | {"page": str(root / "index.html")},
+            _identity=(_stamp(current), *saved._identity[1:]),
+        )
+        published.verify()
+    except (OSError, ValueError) as error:
+        raise ValueError(f"'{name}' was created but changed before confirmation. Check the folder or save under a new name.") from error
+    return published
