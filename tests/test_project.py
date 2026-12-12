@@ -226,6 +226,105 @@ def test_resume_after_interruption_and_manual_observations(prepared, tmp_path, m
     assert "Assembly recorded" in _page(root, 3)
 
 
+def _progress(root):
+    return next(root.glob("jobs-*/assembly/progress.json"))
+
+
+def test_interrupted_sheet_publication_keeps_bound_observation(prepared, tmp_path, monkeypatch):
+    root = shutil.copytree(prepared, tmp_path / "interrupted")
+    record = _progress(root)
+    previous = json.loads(record.read_bytes())
+    replace = Path.replace
+
+    def interrupt(path, target):
+        if target == record.with_name("sheet.html"):
+            raise OSError("sheet interrupted")
+        return replace(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(OSError, match="sheet interrupted"):
+            maker.project(str(root), counts=("body", 1, 0))
+    assert json.loads(record.read_bytes())["prepared"] == previous["prepared"]
+    assert _call(root)["structuredContent"]["operator"]["counts"]["body"] == [1, 0]
+
+
+def _reject_progress(root):
+    before = _snapshot(root)
+    for action in ({}, {"counts": ["body", 1, 0]}, {"fit": "pending"}, {"preset": maker.PRESET}):
+        assert _call(root, **action)["isError"]
+    assert _snapshot(root) == before
+
+
+def test_same_jobs_in_a_new_build_cannot_inherit_confirmations(prepared, tmp_path, slicer, capsys, monkeypatch):
+    original = shutil.copytree(prepared, tmp_path / "original")
+    for part in ("body", "lid"):
+        assert not _call(original, counts=[part, 1, 0])["isError"]
+    assert not _call(original, fit="assembled")["isError"]
+    moved = original.rename(tmp_path / "moved")
+    assert _call(moved)["structuredContent"]["operator"]["fit"] == "assembled"
+    previous = _snapshot(moved)
+    other = tmp_path / "other"
+    result = _call(other, source=str(moved), preset=maker.PRESET)["structuredContent"]
+    assert not result["operator"]["printed"]
+    assert json.loads((moved / "project.json").read_bytes())["hashes"] == json.loads((other / "project.json").read_bytes())["hashes"]
+    shutil.copyfile(_progress(moved), _progress(other))
+    swapped = _snapshot(other)
+    _reject_progress(other)
+    monkeypatch.chdir(other)
+    assert main(["project", ".", "--json"]) == 2
+    message = json.loads(capsys.readouterr().out)["error"]
+    assert "printlint project ../recovered --from ." in message and "--restart" not in message
+    assert main(["project", "../recovered", "--from", ".", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "design-only"
+    assert _snapshot(moved) == previous and _snapshot(other) == swapped
+
+
+@pytest.mark.parametrize("part", ["body", "lid"])
+def test_confirmations_require_each_job_even_with_the_same_build_id(prepared, tmp_path, part):
+    root = shutil.copytree(prepared, tmp_path / "changed-job")
+    state = json.loads((root / "project.json").read_bytes())
+    manifest = root / state["jobs"] / part / "manifest.json"
+    job = json.loads(manifest.read_bytes())
+    gcode = manifest.with_name("job.gcode")
+    gcode.write_text("; different test job")
+    job["artifacts"]["job.gcode"] = state["hashes"][part]["job.gcode"] = _digest(gcode)
+    manifest.write_text(json.dumps(job))
+    state["hashes"][part]["manifest.json"] = _digest(manifest)
+    (root / "project.json").write_text(json.dumps(state))
+    _reject_progress(root)
+
+
+@pytest.mark.parametrize("change", ["legacy-project", "standalone", "geometry"])
+def test_unbound_or_wrong_geometry_requires_a_preserving_revision(prepared, tmp_path, change):
+    root = shutil.copytree(prepared, tmp_path / "old")
+    path = root / "project.json" if change == "legacy-project" else _progress(root)
+    saved = json.loads(path.read_bytes())
+    if change == "geometry":
+        saved["fingerprint"] = "0" * 64
+    else:
+        del saved["build_id" if change == "legacy-project" else "prepared"]
+    path.write_text(json.dumps(saved))
+    before = _snapshot(root)
+    _reject_progress(root)
+    error = _call(root)["content"][0]["text"]
+    assert "source" in error and "target" in error and "--restart" not in error
+    new = _call(tmp_path / "recovered", source=str(root))["structuredContent"]
+    assert not new["jobs"] and new["operator"]["fit"] == "pending" and _snapshot(root) == before
+
+
+def test_review_only_pair_never_imports_observations(box, prepared, slicer):
+    slicer["body"] = "review-required"
+    assert _call(box, preset=maker.PRESET)["structuredContent"]["status"] == "review-required"
+    record = _progress(box)
+    saved = json.loads(record.read_bytes())
+    shutil.copyfile(_progress(prepared), record)
+    _reject_progress(box)
+    saved["counts"]["body.stl"] = [1, 0]
+    record.write_text(json.dumps(saved))
+    _reject_progress(box)
+
+
 @pytest.mark.parametrize("pattern", ["design/design.json", "design/body.stl", "design/brief.toml", "design/submission.json",
                                      "design/check.json", "jobs-*/body/job.gcode", "jobs-*/lid/readback.json", "jobs-*/lid/preset.ini",
                                      "jobs-*/body/manifest.json", "jobs-*/lid/preview.png"])

@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from ..assembly import ChangedInputs, Fit, _locked, _replace, build_sheet
+from ..assembly import BuildSheet, ChangedInputs, Fit, _locked, _replace, build_sheet
 from ..design import Box, generate, load_design, parse_request
 from ..gcode import MAX_GCODE_TOTAL_BYTES
 from ..slice import _prusa, export_stl
@@ -24,6 +24,9 @@ DESCRIPTION = f"{_prusa.MACHINE} (non-IS) / {_prusa.PROCESS} / {_prusa.FILAMENT}
 PARTS = ("body", "lid")
 DESIGN_FILES = ("design.json", "brief.toml", "submission.json", "body.stl", "lid.stl", "check.json", "inspect.json", "preview.png", "assembly.md")
 JOB_FILES = ("manifest.json", "preset.ini", "job.gcode", "readback.json", "preview.png")
+RECOVERY = ("Cannot confirm this assembly record belongs to the prepared jobs. Keep the original folder. "
+            "From inside it, run `printlint project ../recovered --from .` with a new sibling name. "
+            "In MCP, use this project as source and a new sibling as target.")
 STOP_PAGE = (PAGE_START + '<title>Check required</title></head><body><h1>Stop. Project not confirmed.</h1>'
              'Run printlint project . in this directory and resolve any errors before use.</body></html>')
 
@@ -117,6 +120,43 @@ def _require_evidence(job: dict[str, Any], report: dict[str, Any]) -> None:
             raise ChangedInputs(f"Missing or invalid model geometry ({key}). Prepare a new revision.")
 
 
+def _project_sheet(design: Path, pair: Path, state: dict[str, Any], *, initialize: bool = False,
+                   checked: bool = False, counts: tuple[str, int, int] | None = None, fit: Fit | None = None) -> BuildSheet:
+    """Validate the build envelope before passing its observations to standalone assembly."""
+    build_id = state.get("build_id")
+    if not isinstance(build_id, str) or not re.fullmatch("[0-9a-f]{32}", build_id):
+        raise ValueError(RECOVERY)
+    binding = {"build_id": build_id, "manifests": {part: state["hashes"][part]["manifest.json"] for part in PARTS}}
+    work = pair / "assembly"
+    record, output = work / "progress.json", work / "sheet.html"
+    if work.is_symlink() or (not initialize and not work.is_dir()):
+        raise ValueError(RECOVERY)
+    with _locked(work), TemporaryDirectory(dir=work) as temporary:
+        stage = Path(temporary)
+        if record.is_symlink() or output.is_symlink() or (output.exists() and not output.is_file()):
+            raise ValueError(RECOVERY)
+        if not initialize:
+            if not record.is_file():
+                raise ValueError(RECOVERY)
+            saved = _read(record)
+            if saved.pop("prepared", None) != binding:
+                raise ValueError(RECOVERY)
+            if not checked and (saved.get("fit") != "pending" or saved.get("counts") != {f"{part}.stl": [0, 0] for part in PARTS}):
+                raise ValueError(RECOVERY)
+            _replace(stage / "progress.json", json.dumps(saved))
+        try:
+            sheet = build_sheet(design, stage, counts=counts, fit=fit)
+        except ChangedInputs as error:
+            raise ValueError(RECOVERY) from error
+        _verify(design, DESIGN_FILES, state["design"])
+        for part in PARTS:
+            _verify(pair / part, JOB_FILES, state["hashes"][part])
+        bound = _read(stage / "progress.json") | {"prepared": binding}
+        _replace(record, json.dumps(bound, indent=2) + "\n")
+        sheet.path.replace(output)
+        return replace(sheet, path=output)
+
+
 def _slice(root: Path, state: dict[str, Any], box: Box) -> None:
     design = root / "design"
     with TemporaryDirectory(dir=root, prefix=".slice-") as temporary:
@@ -132,11 +172,10 @@ def _slice(root: Path, state: dict[str, Any], box: Box) -> None:
                 name: digest for name, digest in hashes[part].items() if name != "manifest.json"
             }:
                 raise ChangedInputs(f"{part} changed during slicing. Do not print.")
-        build_sheet(design, stage / "assembly")
-        _verify(design, DESIGN_FILES, state["design"])
         destination = root / f"jobs-{secrets.token_hex(6)}"
+        state.update(jobs=destination.name, hashes=hashes, preset=PRESET, build_id=secrets.token_hex(16))
+        _project_sheet(design, stage, state, initialize=True)
         stage.rename(destination)
-        state.update(jobs=destination.name, hashes=hashes, preset=PRESET)
         _save(root, state)
 
 
@@ -184,11 +223,8 @@ def _summary(root: Path, state: dict[str, Any], box: Box, report: dict[str, Any]
         raise ValueError("Record confirmations only after both jobs pass strict readback.")
     operator: dict[str, Any] = {"printed": False, "fit": "pending", "counts": {part: [0, 0] for part in PARTS}}
     if jobs:
-        work = root / state["jobs"] / "assembly"
-        if work.is_symlink() or not (work / "progress.json").is_file():
-            raise ChangedInputs("Missing assembly record. Recover the project or create a new revision.")
         action = None if counts is None else (f"{counts[0]}.stl", counts[1], counts[2])
-        sheet = build_sheet(root / "design", work, counts=action, fit=fit)
+        sheet = _project_sheet(root / "design", root / state["jobs"], state, checked=checked, counts=action, fit=fit)
         operator = {"printed": sheet.printed, "fit": sheet.fit, "counts": {part: list(sheet.counts[f"{part}.stl"]) for part in PARTS},
                     "sheet": f"{state['jobs']}/assembly/sheet.html"}
     estimates = {}

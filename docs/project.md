@@ -113,6 +113,25 @@ Ignore abandoned staging folders. If still design-only, retry the explicit
 preset command. A saved observation survives interruption before the sheet or
 page is refreshed. Check the totals before re-entering them.
 
+Move the **whole folder** to keep working on the same build. A new export gets
+its own build ID, even if both toolpaths are byte-for-byte identical. The
+operator record must match that ID, both job manifests and the design. Do not
+copy a progress file between projects. A review-only pair cannot accept print
+or fit observations.
+
+If the record is missing, belongs to another build or predates this binding,
+the project refuses to use it. It does not reset the counts or rewrite the
+old sheet or page. Do not rely on either snapshot. Restore the intact folder,
+or run this **inside the affected project** with an unused sibling name:
+
+```sh
+printlint project ../recovered --from .
+```
+
+In MCP, set `source` to the affected project and `target` to a new sibling
+directory. Inspect the new design and explicitly select the preset again.
+The original evidence stays in place. Only record observations for the new build.
+
 Use a trusted, private local directory. Do not edit files during a run. The
 project checks exact bytes of design inputs, meshes, reports, presets, previews
 and jobs before reusing them. Changed or missing files block reuse. Recover the
