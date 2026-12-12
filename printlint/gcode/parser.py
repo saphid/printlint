@@ -60,6 +60,10 @@ _LAYER_CHANGE_RE = re.compile(r"(?:(?:LAYER_CHANGE|CHANGE_LAYER)(?:[\s:][^;=]*)?
 _LABEL_ID_RE = re.compile(r"^;\s*start printing object, unique label id:\s*(\d+)", re.IGNORECASE)
 _STOP_PRINTING_OBJ_RE = re.compile(r"^;\s*stop\s+printing\s+object\b", re.IGNORECASE)
 _FLUSH_MARKER_RE = re.compile(r"^;\s*FLUSH_(START|END)\s*$", re.IGNORECASE)
+_FEATURE_PREFIXES = (";TYPE:", "; FEATURE:", ";FEATURE:")
+_PRINT_START = ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END")
+_MACHINE_START = ("START_GCODE", "MACHINE_START", "MACHINE_START_GCODE")
+_MACHINE_END = ("END_GCODE", "MACHINE_END", "MACHINE_END_GCODE", "EXECUTABLE_BLOCK_END")
 _CONFIG_KV_RE = re.compile(r"^;\s*([a-z_][a-z0-9_]*)\s*=\s*(.*?)\s*$")
 SLICER_CONFIG_KEYS = frozenset(
     {
@@ -81,6 +85,7 @@ SLICER_CONFIG_KEYS = frozenset(
 )
 # Z slack above a marker layer (and below its bottom) that still counts as inside that layer.
 _LAYER_BAND_TOL_MM = 0.025
+_LEVEL_TOL_MM = 0.02  # Group close raw heights into one level.
 # Repeating absolute coordinates after relative travel can leave roundoff.
 _MOTION_EPS = 1e-9
 # Limit speculative decoding separately from the file and preview budgets.
@@ -137,14 +142,19 @@ class _StartupStroke:
         cross = (self.x1 - self.x0) * (other.y1 - other.y0) - (self.y1 - self.y0) * (other.x1 - other.x0)
         return abs(cross) <= _MOTION_EPS * max(self.length, other.length)
 
+    def same_flow(self, other: _StartupStroke) -> bool:
+        return (
+            self.flat_line and other.flat_line and self.uniform and other.uniform and self.tool == other.tool
+            and math.isclose(other.extrusion, self.extrusion * (other.length / self.length), abs_tol=1e-6)
+        )
+
     def extend(self, part: _StartupStroke) -> _StartupStroke | None:
         if not (self.flat_line and part.flat_line and self.tool == part.tool and self.parallel(part)):
             return None
         if self.dot(part) <= 0:
             return None
         # Never restart at a flow change and accidentally match just the last piece.
-        uniform = self.uniform and math.isclose(part.extrusion, self.extrusion * (part.length / self.length), abs_tol=1e-6)
-        return replace(self, x1=part.x1, y1=part.y1, extrusion=self.extrusion + part.extrusion, uniform=uniform)
+        return replace(self, x1=part.x1, y1=part.y1, extrusion=self.extrusion + part.extrusion, uniform=self.same_flow(part))
 
     def returns_along(self, previous: _StartupStroke, *, inset_start: float = 0, inset_end: float = 0) -> bool:
         if not (self.flat_line and previous.flat_line and self.uniform and previous.uniform and self.tool == previous.tool):
@@ -175,6 +185,21 @@ def _move_endpoint(
     return nx, ny, nz, amount if abs_e else e + amount, amount - e if abs_e else amount
 
 
+def _mesh_start(marker: str) -> bool:
+    return marker.startswith("MESH:") and marker.removeprefix("MESH:").strip() not in ("", "NONMESH")
+
+
+def _return_boundary(line: str) -> bool:
+    """Only comments that change the active path can end a return stroke."""
+    up = line.upper()
+    marker = up[1:].strip()
+    return bool(
+        up.startswith(_FEATURE_PREFIXES) or _LAYER_CHANGE_RE.match(marker) or _LAYER_Z_MARKER_RE.match(line)
+        or _mesh_start(marker) or _LABEL_ID_RE.match(line) or _PRINTING_OBJ_RE.match(line) or _STOP_PRINTING_OBJ_RE.match(line)
+        or _FLUSH_MARKER_RE.match(line) or marker in _PRINT_START or marker in _MACHINE_START or marker in _MACHINE_END
+    )
+
+
 def _complete_return(
     previous: _StartupStroke, corner: _StartupStroke | None, stroke: _StartupStroke,
     following: Iterator[str], e: float, abs_xyz: bool, abs_e: bool,
@@ -188,18 +213,25 @@ def _complete_return(
     for line in following:
         if len(line) > _RETURN_LINE_CHARS:
             return False
-        if not line.strip():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith(";"):
+            if _return_boundary(line):
+                break
             continue
         code = line.partition(";")[0].strip()
         if code[:2].upper() not in ("G0", "G1") or not code[2:3].isspace():
             break
         params = {k.upper(): float(v) for k, v in _NUM_RE.findall(code[2:])}
         nx, ny, nz, e, de = _move_endpoint(params, stroke.x1, stroke.y1, stroke.z, e, abs_xyz, abs_e)
-        if de == 0 and (nx, ny, nz) == (stroke.x1, stroke.y1, stroke.z):
-            continue  # feed only
-        if de <= 1e-6 or math.hypot(nx - stroke.x1, ny - stroke.y1) <= _MOTION_EPS:
+        moved_xy = math.hypot(nx - stroke.x1, ny - stroke.y1) > _MOTION_EPS
+        moved_z = abs(nz - stroke.z) > _MOTION_EPS
+        if de == 0 and not moved_xy and not moved_z:
+            continue  # Feed only, possibly repeating the current coordinates.
+        if de <= 1e-6 or not moved_xy:
             break
-        if abs(nz - stroke.z) > _MOTION_EPS:
+        if moved_z:
             return False
         part = _StartupStroke(stroke.x1, stroke.y1, nx, ny, nz, stroke.tool, de, True)
         if combined := stroke.extend(part):
@@ -720,6 +752,7 @@ def _parse_gcode_text(
     startup_only = True
     had_startup = False
     pending_wall = False
+    unmarked_level: tuple[float, float, float] | None = None
     startup_np_end = 0
     # Non-planar moves seen before any layer marker, re-judged after the fallback. Flat rows of
     # (z, nz, |dz|, angle_deg, x, y, run); a run is a back-to-back chain of such moves, np_run_lo/hi hold its Z span.
@@ -745,6 +778,7 @@ def _parse_gcode_text(
     feature_annotated = False
     last_startup: _StartupStroke | None = None
     corner_leg: _StartupStroke | None = None
+    confirmed_return = False
     reset_or_retracted = False
     brim_segs: list[tuple[float, float, float, float]] = []
 
@@ -876,9 +910,10 @@ def _parse_gcode_text(
             marker = up[1:].strip()
             if (m_fl := _FLUSH_MARKER_RE.match(line)) is not None:
                 # Whole-line match only: Bambu echoes `; change_filament_gcode = ...FLUSH_START...` in its config.
+                pending_wall = False
                 in_flush = m_fl.group(1).upper() == "START"
                 continue
-            if up.startswith(";TYPE:") or up.startswith("; FEATURE:") or up.startswith(";FEATURE:"):
+            if up.startswith(_FEATURE_PREFIXES):
                 label, separator, _ = line.split(":", 1)[1].partition(";")
                 label = label.strip()
                 feature_annotated = bool(separator)
@@ -886,9 +921,12 @@ def _parse_gcode_text(
                 role = _classify_role(label)
                 low_lbl = label.lower()
                 feature_label_low = low_lbl
+                if pending_wall and (feature != "model" or not re.search(r"\b(?:perimeter|wall)\b", low_lbl)):
+                    pending_wall = False
                 startup_label = not saw_model_marker and low_lbl in ("custom", "purge", "prime")
                 last_startup = None
                 corner_leg = None
+                confirmed_return = False
                 reset_or_retracted = False
                 if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
                     in_start_block = False
@@ -906,13 +944,15 @@ def _parse_gcode_text(
                 saw_model_marker = True
             elif marker.startswith(("LAYER_CHANGE", "CHANGE_LAYER")):
                 saw_layer_metadata = True
-            elif marker.startswith("MESH:") and marker.removeprefix("MESH:").strip() not in ("", "NONMESH"):
+            elif _mesh_start(marker):
                 in_start_block = False
                 saw_model_marker = True
             elif m_lz := _LAYER_Z_MARKER_RE.match(line):
                 if marker_z is not None:
                     prev_marker_z = marker_z
                 marker_z = float(m_lz.group(1))
+                if pending_wall and first_deposition is not None and abs(marker_z - first_deposition.z) > _MOTION_EPS:
+                    pending_wall = False
                 layer_seen = True
                 in_flush = False
                 marker_h = None
@@ -921,7 +961,7 @@ def _parse_gcode_text(
             elif m_lh := _LAYER_H_MARKER_RE.match(line):
                 h_val = float(m_lh.group(1))
                 marker_h = h_val if h_val > 0.0 else None
-            elif marker in ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END"):
+            elif marker in _PRINT_START:
                 has_start = True
                 if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_label:
                     saw_model_marker = True
@@ -929,10 +969,12 @@ def _parse_gcode_text(
                     # Bambu's executable block may begin with a Custom nozzle-load line.
                     saw_preamble = True
                 in_start_block = False
-            elif marker in ("START_GCODE", "MACHINE_START", "MACHINE_START_GCODE"):
+            elif marker in _MACHINE_START:
+                pending_wall = False
                 has_start = True
                 in_start_block = True
-            elif marker in ("END_GCODE", "MACHINE_END", "MACHINE_END_GCODE", "EXECUTABLE_BLOCK_END"):
+            elif marker in _MACHINE_END:
+                pending_wall = False
                 has_end = True
                 in_start_block = True
             continue
@@ -953,6 +995,9 @@ def _parse_gcode_text(
             continue
         if cmd == "M83":
             abs_e = False
+            continue
+        if cmd in ("G10", "G11"):  # A firmware retract or recover interrupts the wall.
+            pending_wall = False
             continue
         if cmd == "G92":
             pending_wall = False
@@ -1059,7 +1104,7 @@ def _parse_gcode_text(
             reset_or_retracted = True
         if pending_wall and (
             in_flush or in_start_block or abs(nz - z) > _MOTION_EPS
-            or (not extruding and (de != 0 or math.hypot(nx - x, ny - y) > _MOTION_EPS))
+            or (not extruding and (de != 0 or cmd in ("G2", "G3") or math.hypot(nx - x, ny - y) > _MOTION_EPS))
         ):
             pending_wall = False
 
@@ -1111,12 +1156,10 @@ def _parse_gcode_text(
                 if last_startup is not None:
                     moved_xy = math.hypot(x - last_startup.x1, y - last_startup.y1) > _MOTION_EPS
                     moved_z = abs(z - last_startup.z) > _MOTION_EPS
-                    # A turn at a new Z starts a wall even if the two paths share
-                    # an XY endpoint. A hop returning to the old Z does not.
-                    parallel = stroke.parallel(last_startup)
-                    new_height = moved_z and not parallel
-                    reverse = not moved_z and parallel and stroke.dot(last_startup) < 0
-                    if reset_or_retracted or stroke.tool != last_startup.tool or (flat and (moved_xy or new_height or reverse)):
+                    # Compare deposition heights regardless of direction. A hop
+                    # back to the original height can still be a return stroke.
+                    reverse = not moved_z and stroke.parallel(last_startup) and stroke.dot(last_startup) < 0
+                    if reset_or_retracted or stroke.tool != last_startup.tool or (flat and (moved_xy or moved_z or reverse)):
                         # Inspect a bounded prefix only. The main iterator still records
                         # every piece with its own speed, coordinates and extrusion.
                         matched = False
@@ -1126,7 +1169,18 @@ def _parse_gcode_text(
                             matched = _complete_return(last_startup, corner_leg, stroke, islice(ahead, limit), e, abs_xyz, abs_e)
                             del ahead
                         corner_leg = None
-                        if not matched:
+                        if matched:
+                            confirmed_return = True
+                        else:
+                            # A Z-only approach starts the next wall. If flow also
+                            # stayed constant, an unmarked Custom level could be
+                            # part of the same stack. Keep just its raw totals.
+                            if (
+                                startup_only and moved_z and not moved_xy and feature_label_low == "custom"
+                                and not confirmed_return and last_startup.same_flow(stroke)
+                            ):
+                                prior_z = round(last_startup.z, 2)
+                                unmarked_level = prior_z, layer_times.get(prior_z, 0.0), level_len.get(prior_z, 0.0)
                             _end_startup_label()
                             pending_wall = flat and startup_only and first_deposition is None and not saw_preamble
                     elif not moved_z and stroke.flat_line and last_startup.flat_line:
@@ -1198,25 +1252,20 @@ def _parse_gcode_text(
 
                 rz = round(marker_z, 2) if marker_z is not None and _in_marker_layer(nz) else round(nz, 2)
                 level_len.setdefault(rz, 0.0)  # Z+E-only moves still make a layer the fallback may fold
-                if not layer_zs or abs(layer_zs[-1] - rz) > 0.02:
+                if not layer_zs or abs(layer_zs[-1] - rz) > _LEVEL_TOL_MM:
                     layer_zs.append(rz)
 
                 seg_in_model = (not in_start_block) and saw_model_marker
-                if pending_wall and first_deposition is not None and (seg_in_model or feature != "model"):
-                    # A layer and perimeter label can arrive partway around the first wall.
-                    # Require uninterrupted deposition at the declared Z. Keep the actual
-                    # onset and its heater targets, even if preview thinning dropped it.
-                    if (
-                        seg_in_model and feature == "model" and marker_z is not None
-                        and re.search(r"\b(?:perimeter|wall)\b", feature_label_low)
-                        and abs(marker_z - first_deposition.z) <= _MOTION_EPS
-                    ):
-                        first_deposition = replace(first_deposition, in_model_block=True)
-                        for i in range(len(segments) - 1, -1, -1):
-                            segment = segments[i]
-                            if segment.feature != "model" or segment.z != round(first_deposition.z, 2):
-                                break
-                            segments[i] = replace(segment, in_model_block=True)
+                # Either label can arrive first. Incompatible labels cancel the
+                # pending wall as soon as they appear, even between two strokes.
+                if pending_wall and first_deposition is not None and seg_in_model and marker_z is not None and feature_label_low:
+                    # Keep the actual onset and targets even if preview thinning dropped it.
+                    first_deposition = replace(first_deposition, in_model_block=True)
+                    for i in range(len(segments) - 1, -1, -1):
+                        segment = segments[i]
+                        if segment.feature != "model" or segment.z != round(first_deposition.z, 2):
+                            break
+                        segments[i] = replace(segment, in_model_block=True)
                     pending_wall = False
                 if (
                     "brim" in feature_label_low
@@ -1270,6 +1319,14 @@ def _parse_gcode_text(
         if extruding or (nx, ny, nz) != (x, y, z):
             np_run_open = is_candidate  # travel or a planar extrusion ends a run; feed-rate-only or retract lines don't
         x, y, z = nx, ny, nz
+
+    if unmarked_level is not None and not saw_model_marker:
+        prior_z, seconds, length = unmarked_level
+        # Preserve a distinct raw level, never add prime time to a printed one.
+        if prior_z not in level_len and (not layer_zs or abs(layer_zs[0] - prior_z) > _LEVEL_TOL_MM):
+            layer_zs.append(prior_z)
+            layer_times[prior_z] = seconds
+            level_len[prior_z] = length
 
     if not layer_seen:
         # No `;Z:` / `; Z_HEIGHT:` markers (stripped or marker-less G-code): fold scarf-seam ramp steps into

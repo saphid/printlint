@@ -16,6 +16,10 @@ G1 E2
 G0 X15 Z0.2 E7 ; purge
 G0 X25 E4
 """
+WALL_APPROACH = (
+    START + "G0 X35 E4\nG0 X45 E4\nG0 X48 Z.05\nG0 X51 Z.2\nG92 E0\n"
+    "G1 E-.8\nG0 Z.4\nG0 X90 Y80\nG0 Z.2\nG1 E.8\n"
+)
 LAYER = ";LAYER_CHANGE\n;Z:0.2\n;HEIGHT:0.2\n;TYPE:Perimeter\n"
 LINE = "G0 X40 Y40 Z.2\nG1 X50 E1\n"
 DECLARE = "; printing object sample\n"
@@ -80,14 +84,12 @@ def test_first_deposit_before_a_delayed_layer_marker_keeps_its_heaters(tmp_path,
 @pytest.mark.parametrize(
     "markers",
     [
-        LAYER, "", "G0 X80 Y80\n" + LAYER, "G1 E-1\nG1 E1\n" + LAYER, "T1\n" + LAYER,
+        LAYER, "", ";Z:.2\n", ";TYPE:Perimeter\n", "G0 X80 Y80\n" + LAYER, "G1 E-1\nG1 E1\n" + LAYER, "T1\n" + LAYER,
         ";Z:.4\n;TYPE:Perimeter\n", ";Z:.2\n;TYPE:Unknown\n", ";Z:.2\n;TYPE:Firewall\n",
     ],
 )
 def test_late_layer_evidence_applies_only_to_the_same_continuous_wall(tmp_path, first_target, markers):
-    moves = START + "G0 X35 E4\nG0 X45 E4\nG0 X48 Z.05\nG0 X51 Z.2\nG92 E0\n"
-    moves += "G1 E-.8\nG0 Z.4\nG0 X90 Y80\nG0 Z.2\nG1 E.8\n"
-    moves += f"M109 R{first_target}\nG1 X40 E2\nM104 S215\nG1 Y30 E2\n" + markers + "G1 X90 E2\n"
+    moves = WALL_APPROACH + f"M109 R{first_target}\nG1 X40 E2\nM104 S215\nG1 Y30 E2\n" + markers + "G1 X90 E2\n"
     path = _job(tmp_path, moves)
     expected = markers == LAYER
     for budget in (1, 100):
@@ -98,6 +100,41 @@ def test_late_layer_evidence_applies_only_to_the_same_continuous_wall(tmp_path, 
         assert first.feature == "model" and first.in_model_block == job.has_model_markers == expected
     assert [s.in_model_block for s in job.segments[:6]] == [False] * 4 + [expected] * 2
     assert job.non_planar_moves == 0
+
+
+@pytest.mark.parametrize("layer_first", [True, False])
+@pytest.mark.parametrize("second", ["X20", "Y30"])
+@pytest.mark.parametrize(("nozzle", "bed"), [(215, 60), (200, 45)])
+def test_first_wall_accepts_staggered_labels_without_moving_its_onset(tmp_path, layer_first, second, nozzle, bed):
+    layer = ";LAYER_CHANGE\n;Z:.2 ; first layer\n;HEIGHT:.2\n"
+    wall = ";TYPE:Perimeter\n;WIDTH:.45\n"
+    early, late = (layer, wall) if layer_first else (wall, layer)
+    moves = WALL_APPROACH + f"M109 R{nozzle}\nM140 S{bed}\nG1 X40 E2\nM104 S215\nM140 S60\n"
+    path = _job(tmp_path, moves + early + f"G1 {second} E1\n" + late + "G1 X60 E1\n")
+    for budget in (1, 100):
+        job = parse_gcode(path, max_segments=budget)
+        first = job.first_deposition
+        assert (first.x0, first.y0, first.x1, first.y1, first.z) == (90, 80, 40, 80, 0.2)
+        assert (job.nozzle_temp_c, job.bed_temp_c) == (nozzle, bed)
+        assert first.in_model_block and job.has_model_markers
+    assert [s.in_model_block for s in job.segments] == [False] * 4 + [True] * 3
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        "G0 X45\nG0 X40", "G2 I5 J0", "G1 E-1\nG1 E1", "G92 E0", "T1\nT0", "G0 Z.3\nG0 Z.2",
+        "G10\nG11", "; FLUSH_START\n; FLUSH_END", "; MACHINE_START_GCODE\n; MACHINE_START_GCODE_END",
+        ";Z:.4", ";Z:.4\n;Z:.2", ";TYPE:Infill", ";TYPE:Support material\n;TYPE:Perimeter",
+    ],
+)
+def test_conflicting_or_interrupted_wall_cannot_be_confirmed_later(tmp_path, interruption):
+    moves = WALL_APPROACH + "G1 X40 E2\n;TYPE:Perimeter\n" + interruption + "\nG1 Y30 E2\n" + LAYER + "G1 X90 E2\n"
+    path = _job(tmp_path, moves)
+    for budget in (1, 100):
+        job = parse_gcode(path, max_segments=budget)
+        assert job.first_deposition.x0 == 90
+        assert not job.first_deposition.in_model_block and not job.has_model_markers
 
 
 @pytest.mark.parametrize("start_x", [235, 220])
@@ -237,11 +274,13 @@ def test_prime_reset_and_unretraction_preserve_six_printed_layers(tmp_path, mode
 
 
 @pytest.mark.parametrize("approach", ["G0 Z.2", "G1 E-1\nG0 Z.2\nG1 E1", "G92 E0\nG1 E-1\nG1 Z.2 E1"])
-def test_new_print_height_at_the_prime_endpoint_keeps_the_first_wall(tmp_path, approach):
-    moves = "G28\nM83\nM104 S210\nM140 S60\n;TYPE:Custom\nG0 X80 Y10 Z.4\nG1 Y80 E5\n"
-    moves += approach + "\nG1 X90 E.4 F60\nM104 S205\nM140 S50\n;TYPE:Perimeter\n"
+@pytest.mark.parametrize("direction", ["X90", "Y90", "Y70"])
+@pytest.mark.parametrize(("prime_z", "marker"), [(0.4, ";TYPE:Perimeter\n"), (0.28, "")])
+def test_new_print_height_at_the_prime_endpoint_keeps_the_first_wall(tmp_path, approach, direction, prime_z, marker):
+    moves = f"G28\nM83\nM104 S210\nM140 S60\n;TYPE:Custom\nG0 X80 Y10 Z{prime_z}\nG1 Y80 E5\n"
+    moves += approach + f"\nG1 {direction} E.4 F60\nM104 S205\nM140 S50\n" + marker
     for layer in range(2, 7):
-        moves += f"G0 X80 Z{layer / 5}\nG1 X90 E.4 F{600 if layer == 3 else 60}\n"
+        moves += f"G0 X80 Y80 Z{layer / 5}\nG1 {direction} E.4 F{600 if layer == 3 else 60}\n"
     path = _job(tmp_path, moves)
     job = parse_gcode(path)
     assert (job.first_deposition.x0, job.first_deposition.y0, job.first_deposition.z) == (80, 80, 0.2)
@@ -250,11 +289,28 @@ def test_new_print_height_at_the_prime_endpoint_keeps_the_first_wall(tmp_path, a
 
 
 @pytest.mark.parametrize("reset", ["", "G92 E0\n"])
-def test_vertical_travel_can_start_a_floating_wall(tmp_path, reset):
-    moves = "G28\nM83\n;TYPE:Custom\nG0 X2 Y10 Z.28\nG1 Y140 E10\n" + reset
-    moves += "G1 E-1\nG0 Z3\nG1 E1\nG1 X12 E.4\n;TYPE:Perimeter\nG0 X2 Z.2\nG1 X12 E.4\n"
-    report = check(_job(tmp_path, moves), printer="ender3")
+@pytest.mark.parametrize(("approach", "direction"), [("G1 E-1\nG0 Z3\nG1 E1", "X12"), ("G0 Z3", "Y150")])
+@pytest.mark.parametrize("marker", [";TYPE:Perimeter\n", ""])
+def test_vertical_travel_can_start_a_floating_wall(tmp_path, reset, approach, direction, marker):
+    moves = "G28\nM83\nM104 S210\nM140 S60\n;TYPE:Custom\nG0 X2 Y10 Z.28\nG1 Y140 E10\n" + reset
+    moves += f"{approach}\nG1 {direction} E.4\nM104 S205\nM140 S50\n{marker}G0 X2 Y140 Z.2\nG1 {direction} E.4\n"
+    path = _job(tmp_path, moves)
+    job = parse_gcode(path)
+    assert (job.layer_count, job.nozzle_temp_c, job.bed_temp_c) == (2, 210, 60)
+    report = check(path, printer="ender3")
     assert [f.location for f in report.findings if f.rule == "G003" and not f.ok] == [(2, 140, 3)]
+
+
+@pytest.mark.parametrize("boundary", ["", "G92 E0\n", LAYER])
+def test_wall_continuing_the_prime_direction_at_new_z_keeps_the_corner(tmp_path, boundary):
+    moves = "G28\nM83\nM104 S230\nM140 S70\n;TYPE:Custom\nG0 X40 Y27.8 Z.28\nG1 X20 E1.6\n"
+    moves += boundary + "G0 Z.2\nG1 X10 E.4\nM104 S225\nM140 S65\nG1 Y40 E.488\n"
+    path = _job(tmp_path, moves + ("" if boundary == LAYER else LAYER) + "G1 X40 E1.2\n")
+    job = parse_gcode(path)
+    assert (job.first_deposition.x0, job.first_deposition.x1, job.first_deposition.z) == (20, 10, 0.2)
+    assert (job.nozzle_temp_c, job.bed_temp_c) == (230, 70)
+    report = check(path, printer="p1s", material="petg")
+    assert [f.location for f in report.findings if f.rule == "G001" and not f.ok] == [(15, 27.8, 0.2)]
 
 
 @pytest.mark.parametrize("marker", [";Z:.2", "; Z_HEIGHT: 0.2"])
@@ -283,7 +339,13 @@ def test_annotated_height_preserves_the_full_scarf_band(tmp_path, markers):
 
 
 @pytest.mark.parametrize("outbound", ["G1 Y140 E10", "G1 Y62 E4\nG1 Y140 E6"])
-@pytest.mark.parametrize("inbound", ["G1 Y10 E10", "G1 Y75 E5 ; back\n\nG1 F1200\nG1 Y10 E5", "G91\nG1 Y-39 E3\nG1 Y-91 E7\nG90"])
+@pytest.mark.parametrize(
+    "inbound",
+    [
+        "G1 Y10 E10", "G1 Y75 E5 ; back\n\nG1 F1200\nG1 Y10 E5", "G91\nG1 Y-39 E3\nG1 Y-91 E7\nG90",
+        "G1 Y75 E5\n; second pass\nG1 Y10 E5", "G1 Y75 E5\nG1 X2.3 Y75 Z.28 F1200\nG1 Y10 E5",
+    ],
+)
 @pytest.mark.parametrize("coords", ["", " X2.3 Y140 Z.28"])
 def test_whole_return_pass_survives_splits_hops_and_stationary_recovery(tmp_path, outbound, inbound, coords):
     moves = "G28\nM83\n;TYPE:Custom\nG0 X2 Y10 Z.28\n" + outbound
@@ -296,6 +358,17 @@ def test_whole_return_pass_survives_splits_hops_and_stationary_recovery(tmp_path
     for analysis in (job, parse_gcode(path, max_segments=1)):
         assert analysis.layer_count == 1 and analysis.first_deposition.x0 == 40
         assert analysis.bbox_min == (40, 40, 0.2)
+
+
+@pytest.mark.parametrize("note", ["", "; continue\n", "; layer_change_gcode = G1 Z.4\n", "G1 F600\n"])
+def test_return_that_continues_past_the_start_of_the_prime_is_a_wall(tmp_path, note):
+    moves = "G28\nM83\nM104 S230\nM140 S70\n;TYPE:Custom\nG0 X20 Y28.2 Z.2\nG1 X10 E.4\nG92 E0\n"
+    moves += "G0 Y27.8\nG1 X20 E.4\n" + note + "G1 X30 E.4\nM104 S225\nM140 S65\n;TYPE:Perimeter\nG1 X40 E.4\n"
+    path = _job(tmp_path, moves)
+    job = parse_gcode(path)
+    assert (job.bbox_min[0], job.bbox_max[0], job.nozzle_temp_c, job.bed_temp_c) == (10, 40, 230, 70)
+    report = check(path, printer="p1s", material="petg")
+    assert [f.location for f in report.findings if f.rule == "G001" and not f.ok] == [(15, 27.8, 0.2)]
 
 
 @pytest.mark.parametrize(
@@ -312,6 +385,9 @@ def test_whole_return_pass_survives_splits_hops_and_stationary_recovery(tmp_path
         "G1 X222.5 E5\nG0 X221\nG1 X210 E5",
         "G1 X222.5 E5\nT1\nG1 X210 E5",
         "G1 X222.5 E5\n;Z:.2 ; wall\nG1 X210 E5",
+        "G1 X222.5 E5\n;LAYER_CHANGE ; first layer\nG1 X210 E5",
+        "G1 X222.5 E5\n;TYPE:External perimeter\nG1 X210 E5",
+        "G1 X222.5 E5\n;MESH:sample.stl\nG1 X210 E5",
     ],
 )
 def test_a_partial_or_interrupted_return_keeps_its_first_segment(tmp_path, wall):
@@ -348,6 +424,13 @@ def test_unresolved_return_keeps_first_piece_and_line_cap(tmp_path, monkeypatch)
     monkeypatch.setattr(printlint.gcode, "MAX_GCODE_LINES", 8)
     with pytest.raises(ValueError, match="8 line cap"):
         parse_gcode(path)
+
+
+@pytest.mark.parametrize(("notes", "start"), [(62, 40), (63, 2.3)])
+def test_skipped_comments_still_consume_the_return_lookahead(tmp_path, notes, start):
+    moves = _prime(0.28).replace("G1 Y10 E10", "G1 Y75 E5\n" + "; note\n" * notes + "G1 Y10 E5")
+    job = parse_gcode(_job(tmp_path, moves + LAYER + LINE), max_segments=1)
+    assert job.first_deposition.x0 == start
 
 
 @pytest.mark.parametrize("return_arm", ["G0 X18 E15\n", "G0 X120 E7\n", ""])
@@ -450,9 +533,36 @@ def test_features_without_layer_markers_end_startup_and_keep_their_levels(tmp_pa
 
 
 @pytest.mark.parametrize("prefix", ["", "; MACHINE_START_GCODE\n", ";TYPE:Custom\n"])
-def test_no_startup_boundary_keeps_raw_layers(tmp_path, prefix):
-    job = parse_gcode(_job(tmp_path, prefix + LINE + "G0 Z.4\nG1 X40 E1\n"))
-    assert job.layer_count == 2
+@pytest.mark.parametrize(("next_z", "count"), [(0.4, 2), (0.21, 1)])
+def test_no_startup_boundary_keeps_raw_layers(tmp_path, prefix, next_z, count):
+    job = parse_gcode(_job(tmp_path, prefix + LINE + f"G0 Z{next_z}\nG1 X40 E1\n"))
+    assert job.layer_count == count
+
+
+@pytest.mark.parametrize("next_z", [0.2, 0.4])
+def test_confirmed_prime_return_stays_out_of_markerless_layers(tmp_path, next_z):
+    # Same extrusion per mm as the return. It is still a separate wall.
+    job = parse_gcode(_job(tmp_path, _prime(0.28) + f"G0 Z{next_z}\nG1 X15.3 E1\n"))
+    assert job.layer_count == 1
+    assert job.first_deposition.z == next_z and not job.has_model_markers
+
+
+@pytest.mark.parametrize(("label", "layers", "minimum"), [("Custom", 6, 1), ("Prime", 5, None)])
+def test_markerless_vertical_stack_retains_ambiguous_custom_level(tmp_path, label, layers, minimum):
+    moves = f"G28\nM83\n;TYPE:{label}\nG0 X40 Y40 Z.6\nG1 X50 E1 F600\n"
+    for i, z in enumerate((0.2, 0.4, 0.8, 1, 1.2)):
+        moves += f"G0 Z{z}\nG1 X{40 if i % 2 == 0 else 50} E1 F60\n"
+    job = parse_gcode(_job(tmp_path, moves), max_segments=1)
+    assert (job.layer_count, job.min_layer_time_s) == (layers, minimum)
+    assert job.first_deposition.z == 0.2 and not job.has_model_markers
+
+
+def test_markerless_prime_time_cannot_mask_a_fast_layer_at_the_same_height(tmp_path):
+    moves = "G28\nM83\n;TYPE:Custom\nG0 X40 Y40 Z.6\nG1 X50 E1 F60\n"
+    for i in range(1, 7):
+        moves += f"G0 Z{i / 5}\nG1 X{40 if i % 2 else 50} E1 F{600 if i == 3 else 60}\n"
+    job = parse_gcode(_job(tmp_path, moves))
+    assert (job.layer_count, job.min_layer_time_s) == (6, 1)
 
 
 @pytest.mark.parametrize("prefix", ["; MACHINE_START_GCODE\n", "; EXECUTABLE_BLOCK_START\n; FEATURE: Custom\n"])
