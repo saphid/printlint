@@ -254,15 +254,18 @@ def test_quantity_counts_both_instances_for_mass_and_coverage(tmp_path):
     (["left/block.stl", "right/block.stl"], True),
     (["block.stl"], False),
     (["block.stl", "right/block.stl"], True),
+    (["block.stl", "left/block.stl"], True),
     (["block.stl", "extra/block.stl", "right/block.stl"], False),
     (["block.stl", "extra/block.stl"], False),
 ])
-def test_rebuild_matches_each_distinct_output_once(tmp_path, outputs, passed):
+@pytest.mark.parametrize("first", ["left/block.stl", "left/../left/block.stl"])
+def test_rebuild_matches_each_distinct_output_once(tmp_path, outputs, passed, first):
     parts = [{"file": "left/block.stl"}, {"file": "right/block.stl", "quantity": 2}]
     for part in parts:
         original = tmp_path / part["file"]
         original.parent.mkdir()
         _block(original)
+    parts[0]["file"] = first
     (tmp_path / "submission.json").write_text(json.dumps({"parts": parts}))
     (tmp_path / "model.py").write_text(
         "from pathlib import Path\nimport trimesh\n"
@@ -274,7 +277,23 @@ def test_rebuild_matches_each_distinct_output_once(tmp_path, outputs, passed):
     result = next(row for row in report.findings if row.rule == "M002")
     assert result.ok is passed
     if len(outputs) == 1 and outputs[0] in ("left/block.stl", "right/block.stl"):
-        assert next(part["file"] for part in parts if part["file"] not in outputs) in result.message
+        assert ("right/block.stl" if outputs[0] == "left/block.stl" else first) in result.message
+
+
+@pytest.mark.parametrize("linked", ["right/block.stl", "block.stl"])
+def test_rebuild_cannot_count_a_hard_link_as_another_export(tmp_path, linked):
+    files = ["left/block.stl", "right/block.stl"]
+    for name in files:
+        (tmp_path / name).parent.mkdir()
+        _block(tmp_path / name)
+    (tmp_path / "submission.json").write_text(json.dumps({"parts": [{"file": name} for name in files]}))
+    (tmp_path / "model.py").write_text(
+        "import os, trimesh\n"
+        "trimesh.creation.box((20, 20, 10)).apply_translation((0, 0, 5)).export('left/block.stl')\n"
+        f"os.link('left/block.stl', {linked!r})\n"
+    )
+    result = next(row for row in check(tmp_path, do_rebuild=True).findings if row.rule == "M002")
+    assert not result.ok and "right/block.stl" in result.message
 
 
 @pytest.mark.parametrize(

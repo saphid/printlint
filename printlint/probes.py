@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -848,21 +849,24 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
     if not ctx.meshes:
         return Finding("M002", False, "no valid meshes to compare against rebuild", tier=1)
     with tempfile.TemporaryDirectory() as td:
-        work = Path(td)
+        work = Path(td).resolve()
         _copy_sources(ctx.sub.root, work)
-        work_res = work.resolve()
         for part in ctx.sub.parts:
             # Declared outputs must be regenerated, never compared against a copied original
             # (_copy_sources keeps .step/.stp so model.py can read vendor CAD inputs).
             declared = (work / part.file).resolve()
-            if declared.is_relative_to(work_res) and declared.is_file():
+            if declared.is_relative_to(work) and declared.is_file():
                 try:
                     declared.unlink()
                 except OSError as e:
                     return Finding("M002", False, f"cannot clear declared output {part.file} before rebuild: {e}", tier=1)
         # Snapshot what was copied in, so the by-name fallback below never mistakes an untouched copied file
         # (e.g. a same-named vendor/part.step) for a rebuilt output.
-        copied_mtimes = {p: p.stat().st_mtime_ns for p in work.rglob("*") if p.is_file() and not p.is_symlink()}
+        copied_mtimes = set()
+        for path in work.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                info = path.stat()
+                copied_mtimes.add((info.st_dev, info.st_ino, info.st_mtime_ns))
 
         cmd = _detect_rebuild_cmd(work, ctx)
         if cmd is None:
@@ -901,25 +905,46 @@ def rebuild(ctx: Context, timeout_s: int = 300) -> Finding:
             err_tail = (r.stderr or r.stdout).strip()[-200:]
             return Finding("M002", False, f"rebuild failed: {err_tail}", tier=1)
 
-        outputs = {name: work / name for name in ctx.meshes if (work / name).is_file()}
+        def output_identity(path: Path) -> tuple[int, int] | None:
+            try:
+                resolved = path.resolve(strict=True)
+                if not resolved.is_relative_to(work) or resolved != Path(os.path.abspath(path)) or not resolved.is_file():
+                    return None
+                info = resolved.stat()
+            except (OSError, RuntimeError):
+                return None
+            if (info.st_dev, info.st_ino, info.st_mtime_ns) in copied_mtimes:
+                return None
+            return info.st_dev, info.st_ino
+
+        outputs: dict[str, Path] = {}
+        reserved: set[tuple[int, int]] = set()
         missing: dict[str, list[str]] = {}
         for name in ctx.meshes:
-            if name not in outputs:
+            identity = output_identity(work / name)
+            if identity is None or identity in reserved:
                 missing.setdefault(Path(name).name, []).append(name)
+            else:
+                outputs[name] = work / name
+                reserved.add(identity)
         if missing:
-            reserved = set(outputs.values())
-            candidates: dict[str, list[Path]] = {}
+            candidates: dict[str, dict[tuple[int, int], Path]] = {}
             for path in work.rglob("*"):
-                if path.name in missing and path not in reserved and path.is_file() and not path.is_symlink():
-                    if copied_mtimes.get(path) != path.stat().st_mtime_ns:
-                        candidates.setdefault(path.name, []).append(path)
+                if path.name in missing:
+                    identity = output_identity(path)
+                    if identity is not None and identity not in reserved:
+                        candidates.setdefault(path.name, {})[identity] = path
             for basename, names in missing.items():
-                matches = candidates.get(basename, [])
+                matches = candidates.get(basename, {})
                 if not matches:
                     return Finding("M002", False, f"rebuild did not produce {names[0]}", tier=1)
                 if len(names) != 1 or len(matches) != 1:
                     return Finding("M002", False, f"ambiguous rebuild outputs for {', '.join(names)}", tier=1)
-                outputs[names[0]] = matches[0]
+                identity, output = next(iter(matches.items()))
+                if identity in reserved:
+                    return Finding("M002", False, f"rebuild did not produce {names[0]}", tier=1)
+                reserved.add(identity)
+                outputs[names[0]] = output
 
         worst_vol = 0.0
         worst_dim = 0.0
