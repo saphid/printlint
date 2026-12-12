@@ -12,7 +12,7 @@ from array import array
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 
@@ -51,8 +51,9 @@ _NUM_RE = re.compile(r"([XYZEIJRFSPT])([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORE
 # Slicer layer markers: Prusa/Orca `;Z:0.4` + `;HEIGHT:0.2`, Bambu Studio `; Z_HEIGHT: 0.4` + `; LAYER_HEIGHT: 0.2`.
 _LAYER_Z_MARKER_RE = re.compile(r"^;\s*(?:Z|Z_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
 _LAYER_H_MARKER_RE = re.compile(r"^;\s*(?:HEIGHT|LAYER_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
-_CURA_LAYER_RE = re.compile(r"LAYER:\s*-?\d+")
-_PRIME_STROKE_RE = re.compile(r"\s*(?:prime|purge)\b", re.IGNORECASE)
+# Allow annotations after the event token, but reject setting names such as
+# layer_change_gcode and assignments before the next semicolon.
+_LAYER_CHANGE_RE = re.compile(r"(?:(?:LAYER_CHANGE|CHANGE_LAYER)(?:[\s:][^;=]*)?|LAYER:\s*-?\d+\s*)(?=;|$)")
 # Bambu/Orca per-object label ids ("; start printing object, unique label id: 16") and CONFIG_BLOCK settings
 _LABEL_ID_RE = re.compile(r"^;\s*start printing object, unique label id:\s*(\d+)", re.IGNORECASE)
 _STOP_PRINTING_OBJ_RE = re.compile(r"^;\s*stop\s+printing\s+object\b", re.IGNORECASE)
@@ -102,6 +103,42 @@ def _resolve_cap(name: str, local_val: int | float, default_val: int) -> int:
     if isinstance(local_val, float) and not math.isfinite(local_val):
         raise ValueError(f"{name} must be a finite cap, got {local_val!r}")
     return int(local_val)
+
+
+@dataclass(frozen=True, slots=True)
+class _StartupStroke:
+    """One lateral stroke, independent of the preview segment budget."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    z: float
+    tool: int
+    extrusion: float
+    flat_line: bool
+
+    def returns_along(self, previous: _StartupStroke) -> bool:
+        # A two-pass prime doubles back with the same tool and extrusion.
+        # Keep both endpoint gaps within 1 mm and shorter than either stroke.
+        if not (self.flat_line and previous.flat_line and self.tool == previous.tool):
+            return False
+        if not math.isclose(self.z, previous.z, abs_tol=1e-9):
+            return False
+        if not math.isclose(self.extrusion, previous.extrusion, abs_tol=1e-6):
+            return False
+        dx, dy = self.x1 - self.x0, self.y1 - self.y0
+        px, py = previous.x1 - previous.x0, previous.y1 - previous.y0
+        gap = max(
+            math.hypot(self.x0 - previous.x1, self.y0 - previous.y1),
+            math.hypot(self.x1 - previous.x0, self.y1 - previous.y0),
+        )
+        return (
+            dx * px + dy * py < 0
+            and math.isclose(dx * py, dy * px, abs_tol=1e-9)
+            and gap <= 1.0
+            and gap < min(math.hypot(dx, dy), math.hypot(px, py))
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -626,14 +663,17 @@ def _parse_gcode_text(
     flush_e = 0.0
     prime_e = 0.0
     feature_label_low = ""
-    startup_phase: Literal["labelled", "extruding", "primed", "positioned"] | None = None
+    startup_label = False
+    feature_annotated = False
+    last_startup: _StartupStroke | None = None
+    reset_after_stroke = False
     brim_segs: list[tuple[float, float, float, float]] = []
 
     def _end_startup_label() -> None:
-        nonlocal feature, role, feature_label_low, startup_phase
+        nonlocal feature, role, feature_label_low, startup_label
         feature, role = "model", "perimeter"
         feature_label_low = ""
-        startup_phase = None
+        startup_label = False
 
     def _in_marker_layer(zv: float) -> bool:
         if marker_z is None:
@@ -749,7 +789,7 @@ def _parse_gcode_text(
                     continue
                 if pending_object and _STOP_PRINTING_OBJ_RE.match(line):
                     pending_object = False
-                    if startup_phase:
+                    if startup_label:
                         _end_startup_label()
                     continue
             up = line.upper()
@@ -759,18 +799,22 @@ def _parse_gcode_text(
                 in_flush = m_fl.group(1).upper() == "START"
                 continue
             if up.startswith(";TYPE:") or up.startswith("; FEATURE:") or up.startswith(";FEATURE:"):
-                label = line.split(":", 1)[1].strip()
+                label, separator, _ = line.split(":", 1)[1].partition(";")
+                label = label.strip()
+                feature_annotated = bool(separator)
                 feature = _classify_feature(label)
                 role = _classify_role(label)
                 low_lbl = label.lower()
                 feature_label_low = low_lbl
-                startup_phase = "labelled" if not saw_model_marker and low_lbl in ("custom", "purge", "prime") else None
+                startup_label = not saw_model_marker and low_lbl in ("custom", "purge", "prime")
+                last_startup = None
+                reset_after_stroke = False
                 if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
                     in_start_block = False
                     saw_model_marker = True
                 if "support interface" in low_lbl and z > 0:
                     support_interface_zs.add(round(z, 2))
-            elif marker in ("LAYER_CHANGE", "CHANGE_LAYER") or _CURA_LAYER_RE.fullmatch(marker):
+            elif _LAYER_CHANGE_RE.match(marker):
                 # The Z marker follows; until then fall back to raw extrusion Z.
                 in_flush = False  # a flush never spans a layer change; guards against an unclosed FLUSH_START
                 if marker_z is not None:
@@ -798,7 +842,7 @@ def _parse_gcode_text(
                 marker_h = h_val if h_val > 0.0 else None
             elif marker in ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END"):
                 has_start = True
-                if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_phase:
+                if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_label:
                     saw_model_marker = True
                 else:
                     # Bambu's executable block may begin with a Custom nozzle-load line.
@@ -839,8 +883,8 @@ def _parse_gcode_text(
                 z = params["Z"]
             if "E" in params:
                 e = params["E"]
-                if startup_phase == "extruding" and e == 0:
-                    startup_phase = "primed"
+                if startup_label and last_startup is not None and e == 0:
+                    reset_after_stroke = True
             continue
         if cmd in ("EXCLUDE_OBJECT_DEFINE", "EXCLUDE_OBJECT_START", "EXCLUDE_OBJECT_END"):
             m_name = _EXCLUDE_OBJ_NAME_RE.search(code_part)
@@ -944,9 +988,6 @@ def _parse_gcode_text(
             x, y, z = nx, ny, nz
             continue
 
-        if startup_phase == "primed" and not in_start_block and not extruding and "Z" in params:
-            startup_phase = "positioned"
-
         is_candidate = False
         if extruding:
             dz = nz - z
@@ -974,18 +1015,23 @@ def _parse_gcode_text(
                 in_start_block = False
                 saw_model_marker = True
                 pending_object = False
-            if startup_phase and saw_model_marker:
-                _end_startup_label()
-
             depositing = (nz > 0.0 or nz < -0.5) and (xy_dist > 0.0 or dz != 0.0)
-            if depositing and startup_phase and xy_dist > 0.0:
-                if _PRIME_STROKE_RE.match(line.partition(";")[2]):
-                    startup_phase = "primed"
-                elif startup_phase == "positioned":
-                    _end_startup_label()
-                else:
-                    startup_phase = "extruding"
-            if depositing and not (startup_phase or in_start_block):
+            lateral = depositing and xy_dist > 0.0
+            if lateral and startup_label and saw_model_marker:
+                _end_startup_label()
+            elif lateral and startup_label and not in_start_block:
+                # Compare actual lateral strokes. Resets, Z hops and stationary
+                # unretractions between them can occur in either order.
+                flat = abs(dz) <= 1e-9
+                stroke = _StartupStroke(x, y, nx, ny, nz, current_tool or 0, de, cmd in ("G0", "G1") and flat)
+                if last_startup is not None:
+                    moved_xy = math.hypot(x - last_startup.x1, y - last_startup.y1) > 1e-9
+                    new_path = reset_after_stroke or stroke.tool != last_startup.tool or (moved_xy and flat)
+                    if new_path and not stroke.returns_along(last_startup):
+                        _end_startup_label()
+                last_startup = stroke
+                reset_after_stroke = False
+            if lateral and not (startup_label or in_start_block):
                 # Unlabelled deposition after the preamble still belongs to the print.
                 if saw_preamble:
                     saw_model_marker = True
@@ -1005,7 +1051,8 @@ def _parse_gcode_text(
             mk4_startup_purge = (
                 not (saw_model_marker or saw_preamble or saw_layer_metadata)
                 and seg_seen == 0
-                and (in_start_block or startup_phase is not None)
+                # G007 still requires the exact startup label or a machine block.
+                and (in_start_block or (startup_label and not feature_annotated))
                 and cmd in ("G0", "G1")
                 and (x, y, z) == (0.0, -4.0, 15.0)
                 and (nx, ny, nz) == (15.0, -4.0, 0.2)

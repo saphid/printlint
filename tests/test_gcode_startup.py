@@ -99,14 +99,42 @@ def test_delayed_wall_label_keeps_the_whole_wall(tmp_path, boundary, start_x):
 
 
 @pytest.mark.parametrize(
+    "marker", [";LAYER_CHANGE", "; CHANGE_LAYER", ";LAYER_CHANGE:0", ";LAYER:0", ";LAYER_CHANGE first", "; CHANGE_LAYER: 1/6"],
+)
+@pytest.mark.parametrize("start_x", [235, 220])
+def test_layer_comment_placement_preserves_the_first_wall(tmp_path, marker, start_x):
+    prime = "G28\nM83\nM104 S210\nM140 S60\n;TYPE:Custom\nG0 X2 Y10 Z.2\nG1 Y140 E10\nG92 E0\n"
+    wall = f"G0 X{start_x} Y80\nG1 X210 E.93\nM104 S205\nM140 S50\n;TYPE:External perimeter\nG1 X190 E.75\n"
+    for suffix in ("", " ; first layer", "\n; first layer"):
+        path = _job(tmp_path, prime + marker + suffix + "\n" + wall)
+        job = parse_gcode(path)
+        assert job.first_deposition.in_model_block
+        assert (job.bbox_min[0], job.bbox_max[0]) == (190, start_x)
+        assert (job.nozzle_temp_c, job.bed_temp_c) == (210, 60)
+        assert check(path, printer="ender3").by_check["G001"] == (start_x == 220)
+
+
+@pytest.mark.parametrize("comment", ["", " ; after prime", "; after purge"])
+def test_feature_comment_does_not_change_startup_or_hide_the_wall(tmp_path, comment):
+    moves = _prime(0.28).replace(";TYPE:Custom", ";TYPE:Custom" + comment)
+    moves += f";TYPE:External perimeter{comment}\nG0 X235 Y80 Z.2\nG1 X210 E1\n;TYPE:Perimeter\nG1 X190 E1\n"
+    path = _job(tmp_path, moves)
+    job = parse_gcode(path)
+    assert job.layer_count == 1
+    assert (job.first_deposition.x0, job.first_deposition.x1) == (235, 210)
+    assert not check(path, printer="ender3").by_check["G001"]
+
+
+@pytest.mark.parametrize(
     ("printer", "early", "rule", "location"),
     [
         ("ender3", "G0 X80 Y80 Z3\nG1 X90 E1\n", "G003", (80, 80, 3)),
         ("p1s", "G0 X4 Y6 Z.2\nG1 X14 E1\n", "G001", (9, 6, 0.2)),
     ],
 )
-def test_early_deposition_after_a_prime_keeps_plate_hazards_and_targets(tmp_path, printer, early, rule, location):
-    start = "G28\nM104 S210\nM140 S60\n" + _prime(0.28) + DECLARE + STOP
+@pytest.mark.parametrize("boundary", [DECLARE + STOP, "; CHANGE_LAYER ; layer 1/2\n"])
+def test_early_deposition_after_a_prime_keeps_plate_hazards_and_targets(tmp_path, printer, early, rule, location, boundary):
+    start = "G28\nM104 S210\nM140 S60\n" + _prime(0.28) + boundary
     later = "M104 S205\nM140 S50\n" + LAYER + LINE + "M104 S0\nM140 S0\nM84\n"
     path = tmp_path / "plates.gcode.3mf"
     with zipfile.ZipFile(path, "w") as archive:
@@ -134,21 +162,81 @@ def test_first_layer_before_a_late_feature_label_counts_for_cooling(tmp_path, bo
     assert [item.value for item in report.warnings if item.rule == "G005" and not item.ok] == [1]
 
 
+@pytest.mark.parametrize("first", ["", " ; prime the nozzle"])
 @pytest.mark.parametrize(
     ("step", "mark"),
     [
         ("G0 X2.3\nG92 E0\n", ""),
         ("G92 E0\nG0 X2.3\n", ""),
         ("G0 X2.3 Z.28\nG92 E0\n", " ; prime the nozzle"),
+        ("G0 X2.3 Z.28\nG92 E0\n", " ; second prime line"),
+        ("G92 E0\nG0 X2.3 Z.28\n", ""),
         ("G92 E0\nG0 X2.3 Z.28\n", " ; prime the nozzle"),
         ("G0 Z.28\nG0 X2.3\nG92 E0\n", " ; prime the nozzle"),
+        ("G91\nG0 Z.3\nG0 X.3 Z-.3\nG90\nG92 E0\n", ""),
     ],
 )
-def test_extruder_reset_between_prime_strokes_keeps_both_out_of_the_print(tmp_path, step, mark):
-    moves = DECLARE + STOP + f";TYPE:Custom\nG0 X2 Y10 Z.28\nG1 Y140 E10{mark}\n{step}G1 Y10 E10{mark}\n"
+def test_extruder_reset_between_prime_strokes_keeps_both_out_of_the_print(tmp_path, first, step, mark):
+    moves = DECLARE + STOP + f";TYPE:Custom\nG0 X2 Y10 Z.28\nG1 Y140 E10{first}\n{step}G1 Y10 E10{mark}\n"
     job = parse_gcode(_job(tmp_path, moves + "G92 E0\n" + LAYER + LINE))
     assert job.layer_count == 1
+    assert (job.bbox_min, job.bbox_max) == ((40, 40, 0.2), (50, 40, 0.2))
     assert [segment.in_model_block for segment in job.segments] == [False, False, True]
+
+
+@pytest.mark.parametrize("mode", ["M82", "M83"])
+@pytest.mark.parametrize(
+    "approach",
+    [
+        "G92 E0\nG0 X80 Y80 Z.2",
+        "G0 X80 Y80 Z.2\nG92 E0",
+        "G0 Z.6\nG0 X80 Y80\nG92 E0\nG0 Z.2\nG0 Z.2",
+        "G92 E0\nG1 E-1\nG0 X80 Y80\nG1 Z.2 E{recover}",
+        "G92 E0\nG1 E-1\nG0 X80 Y80\nG1 Z.2\nG1 E{recover}",
+        "G92 E0\n;LAYER_CHANGE ; first\nG1 E-1\nG0 X80 Y80\nG1 Z.7 E{recover}\nG0 Z.2",
+        "G92 E0\n;TYPE:Perimeter\nG1 E-1\nG0 X80 Y80\nG1 Z.7 E{recover}\nG0 Z.2",
+    ],
+)
+def test_prime_reset_and_unretraction_preserve_six_printed_layers(tmp_path, mode, approach):
+    moves = f"G28\n{mode}\nM104 S210\nM140 S60\n;TYPE:Custom\nG0 X2 Y10 Z.4\nG1 Y140 E10\n"
+    moves += approach.format(recover=0 if mode == "M82" else 1) + "\nG1 X90 E1 F60\nM104 S205\nM140 S50\n"
+    for layer in range(2, 7):
+        amount = layer if mode == "M82" else 1
+        moves += f";LAYER_CHANGE\nG0 X80 Z{layer / 5}\nG1 X90 E{amount} F{600 if layer == 3 else 60}\n"
+    path = _job(tmp_path, moves)
+    job = parse_gcode(path)
+    assert (job.first_deposition.x0, job.first_deposition.z) == (80, 0.2)
+    assert (job.nozzle_temp_c, job.bed_temp_c) == (210, 60)
+    assert (job.layer_count, job.min_layer_time_s) == (6, 1)
+    report = check(path, printer="ender3")
+    assert [item.value for item in report.warnings if item.rule == "G005" and not item.ok] == [1]
+
+
+@pytest.mark.parametrize("comment", ["", " ; prime the nozzle", " ; second prime line", " ; purge"])
+def test_inline_comment_cannot_hide_a_new_wall_after_repositioning(tmp_path, comment):
+    moves = "G28\nM83\n;TYPE:Custom\nG0 X2 Y10 Z.28\nG1 Y140 E10\nG92 E0\n"
+    moves += f"G0 X235 Y80 Z.2\nG1 X210 E1{comment}\n;TYPE:Perimeter\nG1 X190 E1\n"
+    path = _job(tmp_path, moves)
+    assert parse_gcode(path).first_deposition.x0 == 235
+    assert not check(path, printer="ender3").by_check["G001"]
+
+
+@pytest.mark.parametrize(
+    ("wall", "target"),
+    [
+        ("T1\nG0 Y80.3\nG1 X210 E10", 215),
+        ("G0 Y80.3\nG1 X210 E.93", 210),
+        ("G1 X210 E.93", 210),
+        ("G0 Y140\nG1 X210 E10", 210),
+        ("G0 Y80.3\n;LAYER_CHANGE ; first\nG1 X210 E10", 210),
+    ],
+)
+def test_reverse_wall_still_counts_after_a_tool_flow_or_location_change(tmp_path, wall, target):
+    moves = "G28\nM83\nM104 S210\nM104 T1 S215\n;TYPE:Custom\nG0 X210 Y80 Z.2\nG1 X235 E10\nG92 E0\n"
+    path = _job(tmp_path, moves + wall + " ; prime\nM104 S205\n;TYPE:Perimeter\nG1 X190 E1\n")
+    job = parse_gcode(path)
+    assert (job.first_deposition.x0, job.nozzle_temp_c) == (235, target)
+    assert not check(path, printer="ender3").by_check["G001"]
 
 
 @pytest.mark.parametrize("end", [" ; prime the nozzle\n", "\nG92 E0\nG1 E-1\nG1 E1\n"])
@@ -171,7 +259,12 @@ def test_a_late_marker_cannot_hide_an_unlabelled_first_move_in_a_keepout(tmp_pat
 
 @pytest.mark.parametrize(
     "setting",
-    ["; layer_change_gcode = ; layer num/total_layer_count: 1/6", "; change_layer_gcode = M73 L1", ";LAYER_COUNT:6"],
+    [
+        "; layer_change_gcode = ; layer num/total_layer_count: 1/6",
+        "; change_layer_gcode = M73 L1",
+        "; LAYER_CHANGE = M73 L1",
+        ";LAYER_COUNT:6",
+    ],
 )
 def test_settings_cannot_add_nozzle_load_time_to_a_printed_layer(tmp_path, setting):
     moves = f"{setting}\n; EXECUTABLE_BLOCK_START\n; FEATURE: Custom\nG28\nM83\n"
@@ -300,6 +393,8 @@ def test_in_bed_ramp_before_any_layer_or_without_markers(tmp_path, prefix, tail)
         "",
         ";TYPE:Perimeter\n",
         ";LAYER_CHANGE\n;TYPE:Custom\n",
+        ";LAYER_CHANGE ; first layer\n;TYPE:Custom\n",
+        ";TYPE:Custom ; annotated\n",
         "; layer_change_gcode = M73 L1\n;TYPE:Custom\n",
         DECLARE + STOP + ";TYPE:Custom\n",
     ],

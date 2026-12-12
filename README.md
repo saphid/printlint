@@ -277,9 +277,9 @@ For each G-code plate, `print_time_s` uses the first valid source in this order:
 
 The layer count, estimated layer height, and G005 cooling check exclude labelled startup primes once printing begins. The prime paths stay visible even when they share a height with a printed layer. Skirt, brim, and support moves count toward their layers.
 
-An empty object declaration preserves the name and ends an earlier startup label. A fresh prime can still follow it. Outside a machine start block, printlint recognises the end of a labelled prime stroke from an inline `prime` or `purge` comment or a following `G92 E0`. After a Z positioning move, the next unlabelled extrusion belongs to the print. Another explicitly marked prime stays in startup.
+An empty object declaration preserves the name and ends an earlier startup label. A fresh prime can still follow it. Outside a machine start block, printlint compares successive XY extrusion paths across travel, extruder resets and unretractions. A close parallel return at the same height with the same tool and extrusion can be the second prime stroke. Inline wording does not decide which moves count.
 
-Unlabelled deposition counts even before a late perimeter label. Cura’s numbered layers and named meshes mark print boundaries. Settings such as `layer_change_gcode` and `LAYER_COUNT` do not start a layer.
+Unlabelled deposition counts even before a late perimeter label. Layer markers keep their meaning with a trailing comment, as in `;LAYER_CHANGE ; first layer`. Cura’s numbered layers and named meshes also mark print boundaries. Settings such as `layer_change_gcode` and `LAYER_COUNT` do not start a layer.
 
 ### Epistemic Tiers
 
