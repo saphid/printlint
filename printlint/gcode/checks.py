@@ -599,12 +599,31 @@ def _check_single_plate(
             analysis.printer_settings_id,
             analysis.nozzle_diameter_mm is not None,
             analysis.declared_filament_types,
+            analysis.unresolved_deposition,
             analysis.has_invalid_density,
             analysis.slice_info_present,
         )
     )
     if has_drift_meta:
         g008_issues = 0
+        if analysis.unresolved_deposition is not None:
+            selector, line = analysis.unresolved_deposition
+            findings.append(
+                Finding(
+                    "G008",
+                    False,
+                    f"unresolved tool selection after {selector}. Filament deposition on line {line} has no reliable mass estimate.",
+                    src,
+                    severity="warning",
+                    tier=2,
+                    plain=(
+                        f"After {selector}, the active tool is unknown when this plate deposits filament on line {line}. "
+                        "Filament and waste mass are unavailable."
+                    ),
+                    fix="Check the filament selection in your slicer. Slice again with a supported tool selected before that move.",
+                )
+            )
+            g008_issues += 1
         if analysis.has_invalid_density:
             if analysis.ambiguous_invalid_density:
                 subject = "every possible filament slot (active slot unknown)"
