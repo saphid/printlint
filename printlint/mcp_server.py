@@ -1,8 +1,8 @@
 """Zero-dependency Model Context Protocol (MCP) stdio server for printlint.
 
-Exposes printlint_check, printlint_inspect, printlint_render, printlint_rules, and
-printlint_profiles over standard newline-delimited JSON-RPC 2.0 stdio transport.
-Successful results of check/inspect/rules/profiles carry the JSON payload as
+Exposes printlint_check, printlint_inspect, printlint_render, printlint_orient, printlint_rules,
+printlint_profiles and printlint_feedback (returns a pre-filled issue link; opens and posts nothing) over standard newline-delimited JSON-RPC 2.0 stdio transport.
+Successful results of check/inspect/orient/rules/profiles/feedback carry the JSON payload as
 `structuredContent` next to the text block (non-finite numbers become null).
 `printlint_render` returns the written PNG as an inline image block instead and has no
 outputSchema/structuredContent, because some clients (e.g. Codex) drop content blocks
@@ -18,8 +18,9 @@ import sys
 from pathlib import Path
 from typing import Any, TextIO
 
+from . import feedback
 from ._version import __version__
-from .check import check, inspect_target
+from .check import Report, check, inspect_target
 from .geometry import face_cap
 from .orient import orient
 from .probes import PROBES
@@ -34,6 +35,26 @@ MAX_RENDER_IMAGE_BYTES = 4 * 1024 * 1024  # raw PNG bytes (base64 adds ~33%)
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 SERVER_INFO = {"name": "printlint", "version": __version__}
 
+_CHECK_OPTIONS: dict[str, Any] = {
+    "brief": {"type": "string", "description": "Optional path to typed brief.toml"},
+    "rebuild": {"type": "boolean", "default": False, "description": "Re-run CAD source and compare (M002)"},
+    "printer": {"type": "string", "description": "Printer profile override (e.g. p2s, p1s, a1mini, mk4)"},
+    "material": {"type": "string", "description": "Material profile override (e.g. pla, pla_silk, petg, asa, tpu)"},
+    "nozzle_mm": {"type": "number", "description": "Nozzle diameter in mm (default 0.4)"},
+    "layer_height_mm": {"type": "number", "description": "Layer height in mm (default 0.2)"},
+    "bed": {"type": "string", "description": "Custom bed WxDxH in mm (e.g. 220x220x250)"},
+    "profile": {"type": "string", "description": "Optional custom TOML profile path"},
+    "slicer": {"type": "string", "enum": ["off", "auto", "prusa", "orca", "bambu"], "default": "off"},
+    "supports": {"type": "boolean", "default": False, "description": "Downgrade overhang/island errors to warnings"},
+    "mode": {
+        "type": "string",
+        "enum": ["cad", "advisory"],
+        "description": "Check mode: 'cad' (strict default) or 'advisory' (downgrade P005/P006/P007 to warnings)",
+    },
+    "advisory": {"type": "boolean", "default": False, "description": "Shorthand for mode='advisory'"},
+    "multicolor": {"type": "boolean", "description": "Allow intentional AMS/multicolor filament changes (G006); auto-detected when omitted"},
+}
+
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "printlint_check",
@@ -45,23 +66,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": "Path to mesh/STEP file, submission directory, or .gcode/.gcode.3mf"},
-                "brief": {"type": "string", "description": "Optional path to typed brief.toml"},
-                "rebuild": {"type": "boolean", "default": False, "description": "Re-run CAD source and compare (M002)"},
-                "printer": {"type": "string", "description": "Printer profile override (e.g. p2s, p1s, a1mini, mk4)"},
-                "material": {"type": "string", "description": "Material profile override (e.g. pla, pla_silk, petg, asa, tpu)"},
-                "nozzle_mm": {"type": "number", "description": "Nozzle diameter in mm (default 0.4)"},
-                "layer_height_mm": {"type": "number", "description": "Layer height in mm (default 0.2)"},
-                "bed": {"type": "string", "description": "Custom bed WxDxH in mm (e.g. 220x220x250)"},
-                "profile": {"type": "string", "description": "Optional custom TOML profile path"},
-                "slicer": {"type": "string", "enum": ["off", "auto", "prusa", "orca", "bambu"], "default": "off"},
-                "supports": {"type": "boolean", "default": False, "description": "Downgrade overhang/island errors to warnings"},
-                "mode": {
-                    "type": "string",
-                    "enum": ["cad", "advisory"],
-                    "description": "Check mode: 'cad' (strict default) or 'advisory' (downgrade P005/P006/P007 to warnings)",
-                },
-                "advisory": {"type": "boolean", "default": False, "description": "Shorthand for mode='advisory'"},
-                "multicolor": {"type": "boolean", "description": "Allow intentional AMS/multicolor filament changes (G006); auto-detected when omitted"},
+                **_CHECK_OPTIONS,
                 "strict": {"type": "boolean", "default": False, "description": "Treat warnings as failures"},
                 "plate": {"type": "integer", "minimum": 1, "description": "Only this plate of a multi-plate .gcode.3mf (plate_N)"},
                 "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
@@ -105,7 +110,10 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "kind": {"type": "string", "description": "Target kind: 'mesh' or 'gcode'"},
                 "profile": {"type": "object", "description": "Resolved printer/material profile"},
-                "parts": {"type": "array", "description": "Per-body measurements: extents_mm, volume_mm3, bed contact, suggested_orientations"},
+                "parts": {
+                    "type": "array",
+                    "description": "Per-file measurements: z_min_mm, current bed_contact_mm2, seated_bed_contact_mm2, suggested_orientations",
+                },
                 "objects": {"type": "array", "description": "Named scene objects found in the target (e.g. 3MF object names)"},
                 "est_total_mass_g": {"type": ["number", "null"], "description": "Estimated total mass in grams (null if not finite)"},
                 "gcode": {"type": "object", "description": "G-code stats for kind='gcode' targets"},
@@ -124,13 +132,13 @@ TOOLS: list[dict[str, Any]] = [
                 "out": {"type": "string", "default": "preview.png", "description": "Output PNG file path"},
                 "blind": {"type": "boolean", "default": False},
                 "explode": {"type": "boolean", "default": False},
-                "from_check": {"type": "boolean", "default": False, "description": "Run check first and mark every failing finding's location"},
+                "from_check": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Run check with the supplied settings and mark located failures. Zero markers does not mean a pass.",
+                },
                 "annotate": {"type": "string", "description": "Path to a saved `check --json` report whose failing locations to mark"},
-                "printer": {"type": "string", "description": "Printer profile for from_check"},
-                "material": {"type": "string", "description": "Material profile for from_check"},
-                "profile": {"type": "string", "description": "Custom TOML profile for from_check"},
-                "advisory": {"type": "boolean", "default": False, "description": "from_check in advisory mode"},
-                "supports": {"type": "boolean", "default": False, "description": "from_check with intentional supports"},
+                **_CHECK_OPTIONS,
                 "plate": {"type": "integer", "minimum": 1, "description": "Only this plate of a multi-plate .gcode.3mf (plate_N)"},
                 "max_faces": {"type": "integer", "minimum": 1, "description": "Raise the 500000 face safety cap for trusted high-poly files"},
             },
@@ -149,6 +157,11 @@ TOOLS: list[dict[str, Any]] = [
                 "target": {"type": "string", "description": "Path to .stl/.3mf/.obj (or .step/.stp with printlint[cad])"},
                 "out": {"type": "string", "description": "Write the re-oriented mesh here (.stl/.obj/.ply/.3mf); omit to only report"},
                 "index": {"type": "integer", "minimum": 0, "default": 0, "description": "Ranked suggestion to apply (0 = best)"},
+                "seat": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Keep the current orientation and only move the part onto the bed (Z=0); do not combine with index",
+                },
                 "printer": {"type": "string"},
                 "material": {"type": "string"},
                 "profile": {"type": "string"},
@@ -184,6 +197,36 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "printlint_feedback",
+        "description": (
+            "Build a pre-filled GitHub issue link so the user can report confusing output, a wrong result, an install "
+            "problem or an idea. Opens and posts nothing. Show the user the fields and privacy notice. "
+            "Opening the link sends those fields to GitHub. Only Create posts a public issue."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["confusing", "wrong", "install", "idea"], "default": "confusing"},
+                "message": {"type": "string", "description": "One line, in the user's words, on what happened"},
+                "command": {"type": "string", "description": "The printlint command that was run, if any"},
+                "output": {"type": "string", "description": "The text report (or error) printlint gave, if any"},
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Pre-filled github.com issue URL for the matching issue form"},
+                "kind": {"type": "string"},
+                "title": {"type": "string"},
+                "fields": {"type": "object", "description": "Form field id -> pre-filled (scrubbed) text"},
+                "trimmed_lines": {"type": "integer", "description": "Output lines cut to fit the URL; ask the user to paste the rest"},
+                "privacy": {"type": "string", "description": "What was removed and what the user should know before submitting"},
+            },
+            "required": ["url", "kind", "title", "fields", "trimmed_lines", "privacy"],
+            "additionalProperties": True,
+        },
+    },
+    {
         "name": "printlint_profiles",
         "description": "List built-in printer and material profiles.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -213,6 +256,32 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Execute one printlint MCP tool and return a JSON-serializable payload."""
     with face_cap(_opt_int(args, "max_faces")):
         return _call_tool(name, args)
+
+
+def _run_check(args: dict[str, Any]) -> Report:
+    bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
+    brief = load_brief(args["brief"]) if args.get("brief") else None
+    req_mode = args.get("mode")
+    if args.get("advisory"):
+        if req_mode is not None and str(req_mode).lower() == "cad":
+            raise ValueError("cannot combine advisory=True with mode='cad'")
+        req_mode = "advisory"
+    return check(
+        args["target"],
+        brief,
+        do_rebuild=bool(args.get("rebuild", False)),
+        printer=args.get("printer"),
+        material=args.get("material"),
+        nozzle_mm=args.get("nozzle_mm"),
+        layer_height_mm=args.get("layer_height_mm"),
+        bed_mm=bed_tuple,
+        slicer=str(args.get("slicer", "off")),
+        profile_file=args.get("profile"),
+        supports=bool(args.get("supports", False)),
+        mode=str(req_mode) if req_mode is not None else None,
+        multicolor=args.get("multicolor"),
+        plate=_opt_int(args, "plate"),
+    )
 
 
 def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -249,6 +318,8 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 for k, v in MATERIAL_PROFILES.items()
             },
         }
+    if name == "printlint_feedback":
+        return _feedback(args)
     if name == "printlint_render":
         findings: list[Any] | None = None
         if args.get("annotate") and args.get("from_check"):
@@ -256,15 +327,7 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if args.get("annotate"):
             findings = load_report_findings(str(args["annotate"]))
         elif args.get("from_check"):
-            findings = check(
-                args["target"],
-                printer=args.get("printer"),
-                material=args.get("material"),
-                profile_file=args.get("profile"),
-                mode="advisory" if args.get("advisory") else None,
-                supports=bool(args.get("supports", False)),
-                plate=_opt_int(args, "plate"),
-            ).findings
+            findings = _run_check(args).findings
         out, drawn = render_with_markers(
             args["target"],
             args.get("out", "preview.png"),
@@ -286,10 +349,11 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             printer=args.get("printer"),
             material=args.get("material"),
             profile_file=args.get("profile"),
+            seat=bool(args.get("seat", False)),
         )
     if name == "printlint_inspect":
         bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
-        return inspect_target(
+        info = inspect_target(
             args["target"],
             printer=args.get("printer"),
             material=args.get("material"),
@@ -299,35 +363,36 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             profile_file=args.get("profile"),
             plate=_opt_int(args, "plate"),
         )
+        if errors := info.get("load_errors"):
+            raise ValueError("could not load " + "; ".join(f"{filename}: {reason}" for filename, reason in errors.items()))
+        return info
     if name == "printlint_check":
-        bed_tuple = parse_bed_spec(args["bed"]) if args.get("bed") else None
-        brief = load_brief(args["brief"]) if args.get("brief") else None
-        req_mode = args.get("mode")
-        if args.get("advisory"):
-            if req_mode is not None and str(req_mode).lower() == "cad":
-                raise ValueError("cannot combine advisory=True with mode='cad'")
-            req_mode = "advisory"
-        rep = check(
-            args["target"],
-            brief,
-            do_rebuild=bool(args.get("rebuild", False)),
-            printer=args.get("printer"),
-            material=args.get("material"),
-            nozzle_mm=args.get("nozzle_mm"),
-            layer_height_mm=args.get("layer_height_mm"),
-            bed_mm=bed_tuple,
-            slicer=str(args.get("slicer", "off")),
-            profile_file=args.get("profile"),
-            supports=bool(args.get("supports", False)),
-            mode=str(req_mode) if req_mode is not None else None,
-            multicolor=args.get("multicolor"),
-            plate=_opt_int(args, "plate"),
-        )
-        data = rep.to_dict()
-        if args.get("strict"):
-            data["passed"] = rep.passed_strict
-        return data
+        rep = _run_check(args)
+        return rep.to_dict(strict=bool(args.get("strict")))
     raise ValueError(f"unknown tool: {name}")
+
+
+def _feedback(args: dict[str, Any]) -> dict[str, Any]:
+    kind = args.get("kind") or "confusing"
+    if kind not in feedback.KINDS:
+        raise ValueError(f"kind must be one of {', '.join(feedback.KINDS)}, got {kind!r}")
+    texts = {}
+    for key in ("message", "command", "output"):
+        val = args.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"{key} must be a string")
+        texts[key] = val or ""
+    command, known = feedback.scrub_external_command(texts["command"])
+    output = feedback.scrub_text(feedback.strip_hint(texts["output"]), known)
+    link = feedback.build_link(kind, feedback.scrub_text(texts["message"], known), command, output)
+    return {
+        "url": link.url,
+        "kind": link.kind,
+        "title": link.title,
+        "fields": link.fields,
+        "trimmed_lines": link.trimmed_lines,
+        "privacy": feedback.PRIVACY_NOTE,
+    }
 
 
 def _render_image_block(payload: dict[str, Any]) -> dict[str, Any] | None:

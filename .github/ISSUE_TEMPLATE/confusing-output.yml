@@ -1,0 +1,36 @@
+name: Confusing output
+description: printlint said something you could not understand.
+title: "Confusing output: "
+labels: ["feedback", "confusing-output"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for telling us. Plain words are fine; you do not need to know how printlint works.
+        Tip: `printlint check part.stl --printer a1 | printlint feedback` fills in this page for you.
+  - type: textarea
+    id: description
+    attributes:
+      label: What was hard to understand?
+      description: Which line, and what did you think it meant?
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command you ran
+      placeholder: printlint check part.stl --printer a1
+  - type: textarea
+    id: output
+    attributes:
+      label: What printlint printed
+      description: Paste the text. Folder names are not needed, just the file name.
+      render: text
+  - type: textarea
+    id: environment
+    attributes:
+      label: printlint version and computer
+      description: The output of `printlint --version`, and Windows, macOS or Linux.
+  - type: markdown
+    attributes:
+      value: If you can share the model, drag the file into any text box above (put it in a .zip first if GitHub does not accept it). This is optional.

@@ -155,6 +155,9 @@ class GcodeAnalysis:
     flush_mm: float = 0.0  # filament fed through AMS tool-change flushes (FLUSH_START..FLUSH_END) after layer 1 starts
     prime_tower_mm: float = 0.0  # filament fed into the prime/wipe tower
     brim_segments: tuple[tuple[float, float, float, float], ...] = ()  # first-layer brim moves (x0, y0, x1, y1)
+    first_deposition: ToolpathSegment | None = None
+    from_multi_plate: bool = False
+    plate_number: int = 1
 
     def _filament_g_per_mm(self) -> float:
         dens = _first_cfg_float(self.slicer_config.get("filament_density")) or 1.24
@@ -193,6 +196,7 @@ class GcodeAnalysis:
     def _plate_metrics(self) -> dict[str, Any]:
         return {
             "plate": self.plate_label or "plate_1",
+            "plate_number": self.plate_number,
             "source": self.source,
             "filament_g": round(self.filament_g, 2) if self.filament_g is not None else None,
             "print_time_s": round(self.print_time_s, 1) if self.print_time_s is not None else None,
@@ -292,19 +296,18 @@ def _read_zip_member_limited(
 
 def _classify_feature(type_label: str) -> str:
     low = type_label.lower()
-    if "support" in low:
+    if "support" in low or low.startswith("raft"):
         return "support"
-    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low or "custom" in low:
+    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low or "custom" in low or "wipe tower" in low:
         return "brim"
     return "model"
 
 
 def _classify_role(type_label: str) -> str:
     low = type_label.lower().strip()
-    if "support" in low:
-        return "support"
-    if "skirt" in low or "brim" in low or "prime" in low or "purge" in low or "custom" in low:
-        return "brim"
+    feature = _classify_feature(low)
+    if feature != "model":
+        return feature
     if "external perimeter" in low or "outer wall" in low or "wall-outer" in low:
         return "outer_wall"
     if "perimeter" in low or "wall" in low:
@@ -541,6 +544,9 @@ def _parse_gcode_text(
     current_tool: int | None = None
     has_start = False
     has_end = False
+    first_deposition: ToolpathSegment | None = None
+    started_before_deposition = False
+    first_in_start_block = False
     spiral_vase = False
     in_start_block = False
     saw_model_marker = False
@@ -690,6 +696,7 @@ def _parse_gcode_text(
                     saw_model_marker = True
                     continue
             up = line.upper()
+            marker = up[1:].strip()
             if (m_fl := _FLUSH_MARKER_RE.match(line)) is not None:
                 # Whole-line match only: Bambu echoes `; change_filament_gcode = ...FLUSH_START...` in its config.
                 in_flush = m_fl.group(1).upper() == "START"
@@ -731,14 +738,14 @@ def _parse_gcode_text(
             elif m_lh := _LAYER_H_MARKER_RE.match(line):
                 h_val = float(m_lh.group(1))
                 marker_h = h_val if h_val > 0.0 else None
-            elif "EXECUTABLE_BLOCK_START" in up:
+            elif marker in ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END"):
                 has_start = True
                 in_start_block = False
                 saw_model_marker = True
-            elif "START_GCODE" in up or "MACHINE_START" in up:
+            elif marker in ("START_GCODE", "MACHINE_START", "MACHINE_START_GCODE"):
                 has_start = True
                 in_start_block = True
-            elif "END_GCODE" in up or "MACHINE_END" in up or "EXECUTABLE_BLOCK_END" in up:
+            elif marker in ("END_GCODE", "MACHINE_END", "MACHINE_END_GCODE", "EXECUTABLE_BLOCK_END"):
                 has_end = True
                 in_start_block = True
             continue
@@ -945,6 +952,14 @@ def _parse_gcode_text(
                     if seg_len < 1e-5:
                         continue
                     if feature != "brim":
+                        if nz > 0:
+                            if first_deposition is None or (
+                                seg_in_model and not first_deposition.in_model_block and (first_in_start_block or layer_seen)
+                            ):
+                                first_deposition = ToolpathSegment(nz, sx0, sy0, sx1, sy1, feature, seg_in_model, role)
+                                started_before_deposition = has_start
+                                first_in_start_block = in_start_block
+                            has_end = False
                         min_x = min(min_x, sx0, sx1)
                         max_x = max(max_x, sx0, sx1)
                         min_y = min(min_y, sy0, sy1)
@@ -1137,8 +1152,9 @@ def _parse_gcode_text(
         nozzle_temp_c=nozzle_temp,
         bed_temp_c=bed_temp,
         tool_changes=actual_changes,
-        has_start_gcode=has_start,
+        has_start_gcode=started_before_deposition if first_deposition else has_start,
         has_end_gcode=has_end,
+        first_deposition=first_deposition,
         bbox_min=(round(min_x, 2), round(min_y, 2), round(min_z, 2)),
         bbox_max=(round(max_x, 2), round(max_y, 2), round(max_z, 2)),
         model_length_mm=round(model_len, 1),
@@ -1174,20 +1190,34 @@ def _parse_gcode_text(
     )
 
 
-def _gcode_members(names: list[str]) -> list[str]:
-    return sorted(
+def _gcode_members(names: list[str]) -> dict[str, int]:
+    """Assign the lowest free numbers to named members, then return all plates in number order."""
+    members = sorted(
         (
             n
             for n in names
             if n.lower().endswith(".gcode") and "__macosx/" not in n.lower() and not Path(n).name.startswith("._")
         ),
-        key=_plate_sort_key,
+        key=lambda name: (_plate_sort_key(name), name),
     )
-
-
-def _member_plate_numbers(members: list[str]) -> list[int]:
-    """Plate number per member: the `plate_N` index from its name, else its 1-based position."""
-    return [idx if (idx := _plate_index_from_name(m)) is not None else pos for pos, m in enumerate(members, start=1)]
+    if len(set(members)) != len(members):
+        raise ValueError("duplicate G-code member name")
+    numbers: dict[str, int] = {}
+    reserved: set[int] = set()
+    for member in members:
+        number = _plate_index_from_name(member)
+        if number is not None:
+            if number < 1:
+                raise ValueError("plate number must be positive")
+            if number in reserved:
+                raise ValueError(f"duplicate plate number {number} in G-code members")
+            reserved.add(number)
+            numbers[member] = number
+    available = (number for number in range(1, len(members) + 1) if number not in reserved)
+    for member in members:
+        if member not in numbers:
+            numbers[member] = next(available)
+    return dict(sorted(numbers.items(), key=lambda item: item[1]))
 
 
 def gcode_plate_numbers(path: str | Path) -> list[int]:
@@ -1197,7 +1227,7 @@ def gcode_plate_numbers(path: str | Path) -> list[int]:
         return [1]
     try:
         with zipfile.ZipFile(p, "r") as zf:
-            return _member_plate_numbers(_gcode_members(zf.namelist()))
+            return list(_gcode_members(zf.namelist()).values())
     except zipfile.BadZipFile as e:
         raise ValueError(f"{p.name}: invalid .gcode.3mf archive: {e}") from e
 
@@ -1234,12 +1264,10 @@ def parse_gcode_plates(
     try:
         with zipfile.ZipFile(p, "r") as zf:
             names = zf.namelist()
-            gcode_members = _gcode_members(names)
-            if not gcode_members:
+            numbers = _gcode_members(names)
+            if not numbers:
                 raise ValueError(f"{p.name}: no .gcode entry inside .gcode.3mf archive")
-            all_members = gcode_members
-            if plate is not None:
-                gcode_members = [m for m, n in zip(all_members, _member_plate_numbers(all_members), strict=True) if n == plate]
+            gcode_members = [member for member, number in numbers.items() if plate is None or number == plate]
 
             declared_total = sum(zf.getinfo(m).file_size for m in gcode_members)
             if declared_total > max_total_bytes:
@@ -1250,13 +1278,16 @@ def parse_gcode_plates(
 
             lower_map = {n.lower(): n for n in names}
             slice_by_idx: dict[int, _SlicePlateMeta] = {}
-            slice_ordered: list[_SlicePlateMeta] = []
             slice_name = lower_map.get("metadata/slice_info.config")
             if slice_name is not None:
                 raw_slice = _read_zip_member_limited(
                     zf, slice_name, max_meta_bytes, p.name, max_meta_bytes, "slice_info.config"
                 )
                 slice_by_idx, slice_ordered = _parse_slice_info_xml(raw_slice)
+                unmatched = [number for number in numbers.values() if number not in slice_by_idx]
+                unindexed = [record for record in slice_ordered if record.index is None]
+                if len(unmatched) == len(unindexed):
+                    slice_by_idx.update(zip(unmatched, unindexed, strict=True))
 
             proj_meta: _ProjectMeta | None = None
             proj_name = lower_map.get("metadata/project_settings.config")
@@ -1269,16 +1300,8 @@ def parse_gcode_plates(
             gcode_budget = max_total_bytes
             plates: list[GcodeAnalysis] = []
             for member in gcode_members:
-                pos = all_members.index(member)
                 plate_label = Path(member).stem
-                p_idx = _plate_index_from_name(member)
-                p_meta: _SlicePlateMeta | None = None
-                if p_idx is not None and p_idx in slice_by_idx:
-                    p_meta = slice_by_idx[p_idx]
-                elif pos < len(slice_ordered):
-                    p_meta = slice_ordered[pos]
-                elif len(slice_ordered) == 1:
-                    p_meta = slice_ordered[0]
+                p_meta = slice_by_idx.get(numbers[member])
 
                 raw_gcode = _read_zip_member_limited(
                     zf, member, gcode_budget, p.name, max_total_bytes, f"decompressed G-code ({plate_label})"
@@ -1295,6 +1318,8 @@ def parse_gcode_plates(
                         max_segments=max_segments,
                     )
                 )
+                plates[-1].from_multi_plate = len(numbers) > 1
+                plates[-1].plate_number = numbers[member]
             return plates
     except zipfile.BadZipFile as e:
         raise ValueError(f"{p.name}: invalid .gcode.3mf archive: {e}") from e

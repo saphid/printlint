@@ -14,9 +14,22 @@ from .geometry import (
     min_footprint_rect,
     suggest_print_orientations,
 )
+from .geometry.overhangs import _bed_contact
+from .plain import words
 from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
-from .rules import _ORIENT_FACE_CAP, Context, Finding, estimate_mass_g, eval_targets, load_scene_meshes, run_rules, scene_manifold_status
+from .rules import (
+    _ORIENT_FACE_CAP,
+    BED_TOL_MM,
+    Context,
+    Finding,
+    _body_checks,
+    estimate_mass_g,
+    eval_targets,
+    load_scene_meshes,
+    run_rules,
+    scene_manifold_status,
+)
 from .slicer import find_slicer, slice_stl
 from .spec import MODES, Brief, SpecError, is_cad_path, is_gcode_path, load_brief, load_submission
 
@@ -56,15 +69,18 @@ class Report:
         checks = self.by_check
         return round(10.0 * sum(checks.values()) / len(checks), 2) if checks else 0.0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, strict: bool = False) -> dict[str, Any]:
         serialized_findings: list[dict[str, Any]] = []
         for f in self.findings:
             fd = asdict(f)
-            if fd.get("hint") is None:
-                fd.pop("hint", None)
+            if not f.ok:
+                fd["plain"], fd["fix"] = words(f)
+            for key in ("hint", "plain", "fix"):
+                if fd.get(key) is None:
+                    fd.pop(key, None)
             serialized_findings.append(fd)
         return {
-            "passed": self.passed,
+            "passed": self.passed_strict if strict else self.passed,
             "score": self.score,
             "checks": self.by_check,
             "warnings": sum(1 for w in self.warnings if not w.ok),
@@ -84,7 +100,7 @@ def _resolve_effective_profile(
     profile_file: str | Path | None = None,
 ) -> PrintProfile:
     """Resolve the active PrintProfile, merging brief defaults, profile TOML, and explicit CLI overrides."""
-    base_printer = printer if printer is not None else (brief.printer if brief is not None else (None if profile_file else "p1s"))
+    base_printer = printer if printer is not None else (brief.printer if brief is not None else None)
     base_material = material if material is not None else (brief.material if brief is not None else (None if profile_file else "pla"))
     eff_nozzle = nozzle_mm if nozzle_mm is not None else (brief.nozzle_mm if brief is not None else None)
     eff_layer = layer_height_mm if layer_height_mm is not None else (brief.layer_height_mm if brief is not None else None)
@@ -95,7 +111,7 @@ def _resolve_effective_profile(
         material=base_material,
         nozzle_mm=eff_nozzle,
         layer_height_mm=eff_layer,
-        wall_loops=(brief.wall_loops if brief is not None else 4),
+        wall_loops=(brief.wall_loops if brief is not None else None),
         infill=(brief.infill if brief is not None else None),
         bed_mm=eff_bed,
         bed_margin_mm=(brief.bed_margin_mm if brief is not None else None),
@@ -119,8 +135,7 @@ def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
         mass_one = estimate_mass_g(m, prof.density, wall_mm=prof.wall_mm, infill=prof.effective_infill)
         tot_mass += mass_one * qty
         zmin = float(m.bounds[0][2])
-        down = (m.face_normals[:, 2] < -0.99) & (m.triangles[:, :, 2].max(axis=1) < zmin + 0.15)
-        contact = float(m.area_faces[down].sum())
+        contact = _bed_contact(m)
         fp_area, _, _ = min_footprint_rect(m)
         objs = ctx.scene_objects.get(f)
         obj_names = [name for name, _ in objs] if objs else [Path(f).stem]
@@ -212,14 +227,16 @@ def check(
 
     # Direct G-code readback path
     if target.is_file() and is_gcode_path(target):
+        if do_rebuild or (brief is not None and brief.probes):
+            raise SpecError("CAD probes and --rebuild cannot be evaluated on G-code; check the mesh or CAD submission instead")
         try:
             findings, analysis = check_gcode(
                 target,
                 prof,
                 max_mass_g=(brief.mass_limit_g if brief is not None else None),
                 multicolor=multicolor,
-                explicit_printer=(printer is not None),
-                explicit_nozzle=(nozzle_mm is not None),
+                explicit_printer=prof.explicit_printer,
+                explicit_nozzle=prof.explicit_nozzle,
                 plate=plate,
             )
         except Exception as e:
@@ -324,6 +341,9 @@ def inspect_target(
 
     sub = load_submission(target, require_manifest=False)
     meshes, scene_objects, load_errors = load_scene_meshes(sub)
+    for part in sub.parts:
+        if part.file not in meshes:
+            load_errors.setdefault(part.file, "file not found")
     brief = Brief.default(printer=printer or "p1s", material=material or "pla")
     ctx = Context(
         brief=brief,
@@ -337,6 +357,12 @@ def inspect_target(
     for part_m in metrics["parts"]:
         f_key = part_m["file"]
         if f_key in meshes:
+            part_m["seated_bed_contact_mm2"] = part_m["bed_contact_mm2"]
+            part_m["seated_bed_contact_ratio"] = part_m["bed_contact_ratio"]
+            part_m["on_bed"] = abs(float(meshes[f_key].bounds[0][2])) <= BED_TOL_MM
+            if not part_m["on_bed"]:
+                part_m["bed_contact_mm2"] = 0.0
+                part_m["bed_contact_ratio"] = 0.0
             unsup_tot = 0.0
             bridge_tot = 0.0
             isl_tot = 0
@@ -355,13 +381,19 @@ def inspect_target(
             part_m["unsupported_overhang_mm2"] = round(unsup_tot, 2)
             part_m["bridged_area_mm2"] = round(bridge_tot, 2)
             part_m["floating_islands"] = isl_tot
-            if len(targets) == 1 and len(targets[0][1].faces) <= _ORIENT_FACE_CAP:
+            if len(targets) == 1 and len(meshes[f_key].faces) <= _ORIENT_FACE_CAP:
+                checks = _body_checks(ctx, f_key)
+                if checks.incomplete:
+                    part_m["suggested_orientations"] = []
+                    continue
                 orientations = suggest_print_orientations(
-                    targets[0][1],
+                    meshes[f_key],
                     overhang_deg=prof.max_overhang_deg,
                     first_layers_mm=prof.first_layers_mm,
                     max_bridge_mm=prof.max_bridge_mm,
                     current_overhang_mm2=unsup_tot,
+                    usable_bed_mm=prof.usable_bed_mm,
+                    groups=checks.orientation_groups(),
                 )
                 part_m["suggested_orientations"] = [
                     {

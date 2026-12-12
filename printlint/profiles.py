@@ -6,10 +6,23 @@ reflect the actual printer, nozzle, layer height, and filament being used.
 
 from __future__ import annotations
 
+import math
 import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+
+
+class _DefaultName(str):
+    """Implicit Brief defaults retain their public values through dataclasses.replace."""
+
+
+class _DefaultScale(float):
+    """Nozzle or layer height filled in by Brief.default()."""
+
+
+class _DefaultLoops(int):
+    """Implicit wall count, not an override of a process preset."""
 
 
 @dataclass(frozen=True)
@@ -23,6 +36,7 @@ class PrinterProfile:
     exclusion_zones_mm: tuple[tuple[float, float, float, float], ...] = ()
     active_chamber_cooling: bool = False
     aux_fan_zones_mm: tuple[tuple[float, float, float, float], ...] = ()
+    base: str | None = None
 
 
 @dataclass(frozen=True)
@@ -36,6 +50,7 @@ class MaterialProfile:
     softening_c: float
     default_bed_c: float
     brittle_z_layers: bool = False
+    base: str | None = None
 
 
 PRINTER_PROFILES: dict[str, PrinterProfile] = {
@@ -152,6 +167,8 @@ class PrintProfile:
     max_bridge_mm_override: float | None = None
     min_wall_mm_override: float | None = None
     min_clearance_mm_override: float | None = None
+    explicit_printer: bool = field(default=False, compare=False, repr=False)
+    explicit_nozzle: bool = field(default=False, compare=False, repr=False)
 
     @property
     def bed_mm(self) -> tuple[float, float, float]:
@@ -242,7 +259,9 @@ class PrintProfile:
     def to_dict(self) -> dict[str, Any]:
         return {
             "printer": self.printer.name,
+            "printer_base": self.printer.base or self.printer.name,
             "material": self.material.name,
+            "material_base": self.material.base or self.material.name,
             "bed_mm": list(self.bed_mm),
             "bed_margin_mm": self.bed_margin_mm,
             "exclusion_zones_mm": [list(z) for z in self.exclusion_zones_mm],
@@ -262,16 +281,48 @@ class PrintProfile:
         }
 
 
+def _number(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be numeric")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} is too large") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    if name in {"nozzle_mm", "layer_height_mm", "bed_mm", "min_wall_mm", "density_g_cm3", "wall_loops"} and number <= 0:
+        raise ValueError(f"{name} must be positive")
+    if name in {"bed_margin_mm", "max_bridge_mm", "min_clearance_mm", "max_overhang_mm2"} and number < 0:
+        raise ValueError(f"{name} must be nonnegative")
+    if name in {"infill", "default_infill"} and not 0 <= number <= 1:
+        raise ValueError(f"{name} must be between 0 and 1")
+    if name == "max_overhang_deg" and not 0 <= number <= 90:
+        raise ValueError("max_overhang_deg must be between 0 and 90")
+    return number
+
+
+def _wall_loops(value: Any) -> int:
+    if not _number("wall_loops", value).is_integer():
+        raise ValueError("wall_loops must be an integer")
+    return int(value)
+
+
+def _bed_dimensions(values: Any) -> tuple[float, float, float]:
+    if not isinstance(values, (tuple, list)) or len(values) != 3:
+        raise ValueError("bed_mm must contain three dimensions")
+    width, depth, height = (_number("bed_mm", value) for value in values)
+    return width, depth, height
+
+
 def parse_bed_spec(spec: str) -> tuple[float, float, float]:
     """Parse '256x256x256' or '250,210,220' into (x, y, z) mm."""
+    if not isinstance(spec, str):
+        raise ValueError("bed size must be a WxDxH string")
     cleaned = spec.lower().replace(",", "x").replace(" ", "")
     parts = [p for p in cleaned.split("x") if p]
     if len(parts) != 3:
         raise ValueError(f"bed size must be WxDxH (e.g. 256x256x256), got {spec!r}")
-    vals = tuple(float(p) for p in parts)
-    if any(v <= 0 for v in vals):
-        raise ValueError(f"bed dimensions must be positive, got {vals}")
-    return vals  # type: ignore[return-value]
+    return _bed_dimensions([float(part) for part in parts])
 
 
 def _parse_zones(raw: Any, field_name: str = "exclusion_zones_mm") -> tuple[tuple[float, float, float, float], ...]:
@@ -282,7 +333,7 @@ def _parse_zones(raw: Any, field_name: str = "exclusion_zones_mm") -> tuple[tupl
     for item in raw:
         if not isinstance(item, (list, tuple)) or len(item) != 4:
             raise ValueError(f"each {field_name} entry must be [x_min, y_min, x_max, y_max], got {item!r}")
-        x0, y0, x1, y1 = (float(v) for v in item)
+        x0, y0, x1, y1 = (_number(field_name, value) for value in item)
         zones.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
     return tuple(zones)
 
@@ -290,16 +341,27 @@ def _parse_zones(raw: Any, field_name: str = "exclusion_zones_mm") -> tuple[tupl
 def load_profile_file(path: str | Path) -> dict[str, Any]:
     """Load custom printer/material/process overrides from a TOML profile file."""
     p = Path(path)
-    return tomllib.loads(p.read_text(encoding="utf-8"))
+    raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    for section in ("printer", "material", "process"):
+        settings = raw.get(section, {})
+        if not isinstance(settings, dict):
+            raise ValueError(f"[{section}] must be a table")
+        for key in ("base", "name"):
+            if key in settings and (not isinstance(settings[key], str) or not settings[key].strip()):
+                raise ValueError(f"{section}.{key} must be a nonempty string")
+        for key in ("enclosed", "active_chamber_cooling", "brittle_z_layers"):
+            if key in settings and not isinstance(settings[key], bool):
+                raise ValueError(f"{section}.{key} must be a boolean")
+    return raw
 
 
 def resolve_profile(
-    printer: str | None = "p1s",
-    material: str | None = "petg",
+    printer: str | None = None,
+    material: str | None = None,
     *,
     nozzle_mm: float | None = None,
     layer_height_mm: float | None = None,
-    wall_loops: int = 4,
+    wall_loops: int | None = None,
     infill: float | None = None,
     bed_mm: tuple[float, float, float] | None = None,
     bed_margin_mm: float | None = None,
@@ -310,8 +372,19 @@ def resolve_profile(
     profile_file: str | Path | None = None,
 ) -> PrintProfile:
     raw_file: dict[str, Any] = load_profile_file(profile_file) if profile_file else {}
-    p_sec = raw_file.get("printer", {})
-    m_sec = raw_file.get("material", {})
+    if isinstance(printer, _DefaultName):
+        printer = None
+    if isinstance(material, _DefaultName) and profile_file:
+        material = None
+    if isinstance(nozzle_mm, _DefaultScale):
+        nozzle_mm = None
+    if isinstance(layer_height_mm, _DefaultScale):
+        layer_height_mm = None
+    if isinstance(wall_loops, _DefaultLoops):
+        wall_loops = None
+
+    p_sec = raw_file.get("printer", {}) if printer is None else {}
+    m_sec = raw_file.get("material", {}) if material is None else {}
     proc = raw_file.get("process", {})
 
     # Explicit non-None printer/material overrides profile_file's base
@@ -319,21 +392,22 @@ def resolve_profile(
     if p_name not in PRINTER_PROFILES:
         raise ValueError(f"unknown printer '{p_name}' (known: {sorted(PRINTER_PROFILES)})")
     p_prof = PRINTER_PROFILES[p_name]
-    if p_sec and printer is None:
+    if p_sec:
         p_prof = replace(
             p_prof,
-            name=str(p_sec.get("name", p_prof.name)),
-            bed_mm=tuple(float(v) for v in p_sec["bed_mm"]) if "bed_mm" in p_sec else p_prof.bed_mm,  # type: ignore[arg-type]
-            bed_margin_mm=float(p_sec.get("bed_margin_mm", p_prof.bed_margin_mm)),
-            enclosed=bool(p_sec.get("enclosed", p_prof.enclosed)),
-            nozzle_mm=float(p_sec.get("nozzle_mm", p_prof.nozzle_mm)),
-            layer_height_mm=float(p_sec.get("layer_height_mm", p_prof.layer_height_mm)),
+            base=p_name,
+            name=p_sec.get("name", p_prof.name),
+            bed_mm=_bed_dimensions(p_sec["bed_mm"]) if "bed_mm" in p_sec else p_prof.bed_mm,
+            bed_margin_mm=_number("bed_margin_mm", p_sec.get("bed_margin_mm", p_prof.bed_margin_mm)),
+            enclosed=p_sec.get("enclosed", p_prof.enclosed),
+            nozzle_mm=_number("nozzle_mm", p_sec.get("nozzle_mm", p_prof.nozzle_mm)),
+            layer_height_mm=_number("layer_height_mm", p_sec.get("layer_height_mm", p_prof.layer_height_mm)),
             exclusion_zones_mm=(
                 _parse_zones(p_sec["exclusion_zones_mm"], "exclusion_zones_mm")
                 if "exclusion_zones_mm" in p_sec
                 else p_prof.exclusion_zones_mm
             ),
-            active_chamber_cooling=bool(p_sec.get("active_chamber_cooling", p_prof.active_chamber_cooling)),
+            active_chamber_cooling=p_sec.get("active_chamber_cooling", p_prof.active_chamber_cooling),
             aux_fan_zones_mm=(
                 _parse_zones(p_sec["aux_fan_zones_mm"], "aux_fan_zones_mm")
                 if "aux_fan_zones_mm" in p_sec
@@ -345,38 +419,47 @@ def resolve_profile(
     if m_name not in MATERIAL_PROFILES:
         raise ValueError(f"unknown material '{m_name}' (known: {sorted(MATERIAL_PROFILES)})")
     m_prof = MATERIAL_PROFILES[m_name]
-    if m_sec and material is None:
+    if m_sec:
         m_prof = replace(
             m_prof,
-            name=str(m_sec.get("name", m_prof.name)),
-            density_g_cm3=float(m_sec.get("density_g_cm3", m_prof.density_g_cm3)),
-            default_infill=float(m_sec.get("default_infill", m_prof.default_infill)),
-            max_overhang_deg=float(m_sec.get("max_overhang_deg", m_prof.max_overhang_deg)),
-            max_bridge_mm=float(m_sec.get("max_bridge_mm", m_prof.max_bridge_mm)),
-            min_clearance_mm=float(m_sec.get("min_clearance_mm", m_prof.min_clearance_mm)),
-            softening_c=float(m_sec.get("softening_c", m_prof.softening_c)),
-            default_bed_c=float(m_sec.get("default_bed_c", m_prof.default_bed_c)),
-            brittle_z_layers=bool(m_sec.get("brittle_z_layers", m_prof.brittle_z_layers)),
+            base=m_name,
+            name=m_sec.get("name", m_prof.name),
+            density_g_cm3=_number("density_g_cm3", m_sec.get("density_g_cm3", m_prof.density_g_cm3)),
+            default_infill=_number("default_infill", m_sec.get("default_infill", m_prof.default_infill)),
+            max_overhang_deg=_number("max_overhang_deg", m_sec.get("max_overhang_deg", m_prof.max_overhang_deg)),
+            max_bridge_mm=_number("max_bridge_mm", m_sec.get("max_bridge_mm", m_prof.max_bridge_mm)),
+            min_clearance_mm=_number("min_clearance_mm", m_sec.get("min_clearance_mm", m_prof.min_clearance_mm)),
+            softening_c=_number("softening_c", m_sec.get("softening_c", m_prof.softening_c)),
+            default_bed_c=_number("default_bed_c", m_sec.get("default_bed_c", m_prof.default_bed_c)),
+            brittle_z_layers=m_sec.get("brittle_z_layers", m_prof.brittle_z_layers),
         )
 
-    eff_nozzle = float(nozzle_mm if nozzle_mm is not None else proc.get("nozzle_mm", p_prof.nozzle_mm))
-    eff_layer = float(
-        layer_height_mm if layer_height_mm is not None else proc.get("layer_height_mm", p_prof.layer_height_mm)
+    eff_nozzle = _number("nozzle_mm", nozzle_mm if nozzle_mm is not None else proc.get("nozzle_mm", p_prof.nozzle_mm))
+    eff_layer = _number(
+        "layer_height_mm", layer_height_mm if layer_height_mm is not None else proc.get("layer_height_mm", p_prof.layer_height_mm)
     )
-    eff_loops = int(proc.get("wall_loops", wall_loops))
-    eff_infill = infill if infill is not None else (float(proc["infill"]) if "infill" in proc else None)
+    eff_loops = _wall_loops(wall_loops if wall_loops is not None else proc.get("wall_loops", 4))
+    eff_infill = infill if infill is not None else proc.get("infill")
 
-    return PrintProfile(
+    profile = PrintProfile(
         printer=p_prof,
         material=m_prof,
         nozzle_mm=eff_nozzle,
         layer_height_mm=eff_layer,
         wall_loops=eff_loops,
-        infill=eff_infill,
-        bed_mm_override=bed_mm,
-        bed_margin_mm_override=bed_margin_mm,
-        max_overhang_deg_override=max_overhang_deg,
-        max_bridge_mm_override=max_bridge_mm,
-        min_wall_mm_override=min_wall_mm,
-        min_clearance_mm_override=min_clearance_mm,
+        infill=_number("infill", eff_infill) if eff_infill is not None else None,
+        bed_mm_override=_bed_dimensions(bed_mm) if bed_mm is not None else None,
+        bed_margin_mm_override=_number("bed_margin_mm", bed_margin_mm) if bed_margin_mm is not None else None,
+        max_overhang_deg_override=_number("max_overhang_deg", max_overhang_deg) if max_overhang_deg is not None else None,
+        max_bridge_mm_override=_number("max_bridge_mm", max_bridge_mm) if max_bridge_mm is not None else None,
+        min_wall_mm_override=_number("min_wall_mm", min_wall_mm) if min_wall_mm is not None else None,
+        min_clearance_mm_override=_number("min_clearance_mm", min_clearance_mm) if min_clearance_mm is not None else None,
+        explicit_printer=printer is not None or "base" in p_sec,
+        explicit_nozzle=nozzle_mm is not None or "nozzle_mm" in proc or "nozzle_mm" in p_sec,
     )
+    derived_scales = (profile.wall_mm, profile.min_wall_mm, profile.first_layers_mm)
+    if profile.line_width_mm <= 0 or not all(math.isfinite(value) for value in derived_scales):
+        raise ValueError("nozzle, wall count or layer height is outside the representable range")
+    if not math.isfinite(math.prod(profile.bed_mm) / 1000 * profile.density):
+        raise ValueError("bed dimensions or material density are too large to estimate mass")
+    return profile

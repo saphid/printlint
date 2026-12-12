@@ -15,6 +15,7 @@ from PIL import Image
 from printlint import Brief, check, check_gcode
 from printlint.cli import main as cli_main
 from printlint.judge import build_packet, calibration, combined, parse_score
+from printlint.plain import where
 from printlint.profiles import resolve_profile
 from printlint.render import render
 
@@ -146,6 +147,37 @@ def test_zbuffered_render_single_multipart_and_gcode(tmp_path):
     assert out3.exists() and np.asarray(Image.open(out3)).std() > 5.0
 
 
+@pytest.mark.parametrize("kind", ["stl", "gcode"])
+def test_front_left_marker_matches_text_in_front_and_top_views(tmp_path, kind):
+    source = tmp_path / f"corner.{kind}"
+    if kind == "stl":
+        base = trimesh.creation.box(extents=[40, 30, 2]).apply_translation([120, 115, 1])
+        post = trimesh.creation.box(extents=[8, 10, 18]).apply_translation([104, 105, 11])
+        trimesh.util.concatenate([base, post]).export(source)
+        front, top = (682, 80, 320), (14, 436, 320)
+    else:
+        lines = ["G90", "M83", "G28"]
+        for layer in range(1, 101):
+            right, back = (140, 130) if layer <= 10 else (108, 110)
+            lines.extend([
+                f";Z:{layer / 5}", f"G0 X100 Y100 Z{layer / 5}", f"G1 X{right} E1", f"G1 Y{back} E1",
+                "G1 X100 E1", "G1 Y100 E1",
+            ])
+        source.write_text("\n".join(lines) + "\nM84\n", encoding="utf-8")
+        front, top = (14, 476, 360), (388, 476, 360)
+
+    point = (104, 105, 20)
+    assert "front-left" in where(point, (100, 100, 0), (140, 130, 20), layer=kind == "gcode")
+    finding = {"rule": "P008" if kind == "stl" else "G003", "ok": False, "severity": "error", "location": point}
+    output = render(source, tmp_path / f"{kind}.png", findings=[finding])
+    pixels = np.asarray(Image.open(output))
+    for left, upper, size in (front, top):
+        panel = pixels[upper : upper + size, left : left + size]
+        rows, cols = np.nonzero(np.all(panel == (239, 68, 68), axis=2))
+        assert len(cols) and cols.mean() < size / 2
+        assert rows.mean() < size / 2 if (left, upper, size) == front else rows.mean() > size / 2
+
+
 def test_judge_packet_anonymizes_overlapping_filenames(tmp_path):
     sub = tmp_path / "sub"
     sub.mkdir()
@@ -265,7 +297,7 @@ def test_mcp_stdio_server(tmp_path):
 
     resps = {r["id"]: r["result"] for r in (json.loads(line, parse_constant=_reject) for line in buf_out.getvalue().splitlines())}
     assert resps[1]["serverInfo"]["name"] == "printlint"
-    assert len(resps[2]["tools"]) == 6
+    assert len(resps[2]["tools"]) == 7
     assert resps[3]["isError"] is False and "P007" in resps[3]["content"][0]["text"]
     assert resps[4]["isError"] is False and "pla_silk" in resps[4]["content"][0]["text"]
     assert resps[5]["isError"] is False and json.loads(resps[5]["content"][0]["text"])["parts"][0]["extents_mm"] == [50.0, 40.0, 6.0]

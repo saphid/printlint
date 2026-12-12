@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 import trimesh
 
+from ._spatial import intersects_first
+
 
 @dataclass(frozen=True)
 class WallReport:
@@ -32,24 +34,7 @@ def analyze_wall_thickness(
     origins = pts - normals * 1e-3
     directions = -normals
 
-    try:
-        hit_faces = mesh.ray.intersects_first(ray_origins=origins, ray_directions=directions)
-    except Exception:
-        # Fallback to trimesh proximity if ray engine unavailable
-        t = trimesh.proximity.thickness(mesh, pts, normals=normals, method="ray")
-        valid = np.isfinite(t)
-        if not np.any(valid):
-            return WallReport(0.0, None, None, 0)
-        t_v = t[valid]
-        pts_v = pts[valid]
-        k = int(np.argmin(t_v))
-        return WallReport(
-            thin_fraction=float((t_v < min_wall_mm).mean()),
-            min_thickness_mm=round(float(t_v[k]), 3),
-            thinnest_location=(round(float(pts_v[k, 0]), 1), round(float(pts_v[k, 1]), 1), round(float(pts_v[k, 2]), 1)),
-            samples=int(len(t_v)),
-        )
-
+    hit_faces = intersects_first(mesh, origins, directions)
     valid_mask = hit_faces >= 0
     if not np.any(valid_mask):
         return WallReport(0.0, None, None, 0)

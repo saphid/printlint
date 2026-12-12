@@ -267,7 +267,7 @@ def test_p009_flags_bodies_closer_than_min_clearance(tmp_path, gap, ok):
         assert bad.hint["min_clearance_mm"] == 0.2 and bad.location is not None
         assert rep.by_check["P009"] is False
         adv = _findings(check(f, printer="p2s", mode="advisory"), "P009")
-        assert adv[0].severity == "warning"
+        assert adv[0].severity == "error"
 
 
 def test_p009_ignores_single_bodies_and_touching_shells_and_covers_3mf_objects(tmp_path):

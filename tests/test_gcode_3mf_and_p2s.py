@@ -6,8 +6,11 @@ import json
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from printlint import check, check_gcode, inspect_target, parse_gcode
 from printlint.cli import main as cli_main
+from printlint.gcode import gcode_plate_numbers
 from printlint.mcp_server import call_tool
 from printlint.profiles import PRINTER_PROFILES, resolve_profile
 
@@ -340,6 +343,103 @@ def test_ams_aware_g006_autodetect_and_flags(tmp_path):
 # --- 4. Slicer / profile drift (G008) --------------------------------------
 
 
+@pytest.mark.parametrize("indices", [(2, 1), (1, 2), (2,), ()])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_named_member_uses_a_free_plate_number(tmp_path, indices, reverse):
+    header = ["; printer_model = Bambu Lab P1S", "; nozzle_diameter = 0.6"]
+    members = [("plate_2.gcode", _make_box_gcode()), ("custom.gcode", _make_box_gcode(header_comments=header))]
+    records = []
+    for number in indices:
+        model, nozzle = ("C12", 0.6) if number == 1 else ("N1", 0.4)
+        records.append(
+            f'<plate><metadata key="index" value="{number}"/><metadata key="printer_model_id" value="{model}"/>'
+            f'<metadata key="nozzle_diameters" value="{nozzle}"/></plate>'
+        )
+    xml = "<config>" + "".join(records) + "</config>" if records else None
+    archive = _write_3mf(tmp_path / "mixed.gcode.3mf", dict(reversed(members) if reverse else members), slice_info_xml=xml)
+    assert gcode_plate_numbers(archive) == [1, 2]
+    for selection in (None, 1, 2):
+        report = check(archive, printer="a1mini", nozzle_mm=0.4, plate=selection)
+        expected = [(1, "custom"), (2, "plate_2")]
+        plates = report.metrics["gcode"]["plates"]
+        assert [(row["plate_number"], row["plate"]) for row in plates] == [pair for pair in expected if selection in (None, pair[0])]
+        assert report.passed_strict is (selection == 2)
+        errors = [row for row in report.errors if row.rule == "G008"]
+        assert len(errors) == (0 if selection == 2 else 2)
+        assert all(row.part.endswith(":custom") for row in errors)
+
+
+def test_duplicate_plate_numbers_are_ambiguous(tmp_path):
+    members = {name: _make_box_gcode() for name in ("plate_2.gcode", "Metadata/plate_02.gcode")}
+    archive = _write_3mf(tmp_path / "duplicate.gcode.3mf", members)
+    with pytest.raises(ValueError, match="duplicate plate number 2"):
+        gcode_plate_numbers(archive)
+    for selection in (None, 2):
+        with pytest.raises(ValueError, match="duplicate plate number 2"):
+            parse_gcode(archive, plate=selection)
+    record = '<plate><metadata key="index" value="2"/></plate>'
+    archive = _write_3mf(archive, {"plate_2.gcode": _make_box_gcode()}, slice_info_xml=f"<config>{record}{record}</config>")
+    with pytest.raises(ValueError, match="duplicate plate number 2"):
+        parse_gcode(archive)
+
+
+@pytest.mark.parametrize("missing", [1, 2])
+def test_indexed_slice_metadata_cannot_override_another_plate(tmp_path, missing):
+    present = 3 - missing
+    header = ["; printer_model = Bambu Lab P1S", "; nozzle_diameter = 0.6"]
+    plates = {
+        f"Metadata/plate_{present}.gcode": _make_box_gcode(),
+        f"Metadata/plate_{missing}.gcode": _make_box_gcode(header_comments=header),
+    }
+    xml = (
+        f'<config><plate><metadata key="index" value="{present}"/>'
+        '<metadata key="printer_model_id" value="N1"/><metadata key="nozzle_diameters" value="0.4"/></plate></config>'
+    )
+    archive = _write_3mf(tmp_path / "pair.gcode.3mf", plates, slice_info_xml=xml)
+    assert not parse_gcode(archive, plate=missing).slice_info_present
+    assert check(archive, printer="a1mini", nozzle_mm=0.4, plate=present).passed_strict
+    for selection in (None, missing):
+        report = check(archive, printer="a1mini", nozzle_mm=0.4, plate=selection)
+        errors = [row for row in report.errors if row.rule == "G008"]
+        assert len(errors) == 2 and all(row.part.endswith(f":plate_{missing}") for row in errors)
+        assert any("P1S" in row.message for row in errors)
+        assert any("0.6" in row.message for row in errors)
+
+
+@pytest.mark.parametrize("metadata", [((2, "C12"), (1, "N1")), ((None, "N1"), (None, "C12")), ((2, "C12"), (None, "N1"))])
+def test_slice_records_follow_indices_before_positional_fallback(tmp_path, metadata):
+    records = []
+    for index, model in metadata:
+        key = f'<metadata key="index" value="{index}"/>' if index is not None else ""
+        records.append(f'<plate>{key}<metadata key="printer_model_id" value="{model}"/></plate>')
+    plates = {f"Metadata/plate_{number}.gcode": _make_box_gcode() for number in (2, 1)}
+    archive = _write_3mf(tmp_path / "pair.gcode.3mf", plates, slice_info_xml="<config>" + "".join(records) + "</config>")
+    assert [parse_gcode(archive, plate=number).printer_model_id for number in (1, 2)] == ["N1", "C12"]
+
+
+@pytest.mark.parametrize("model_id", [None, "", "  ", "N1"])
+def test_named_slice_record_requires_a_printer_id(tmp_path, model_id):
+    header = _make_box_gcode(header_comments=["; printer_model = Bambu Lab A1 mini"])
+    plain = tmp_path / "single.gcode"
+    plain.write_text(header)
+    assert check(plain, printer="a1mini").passed_strict
+    record = '<metadata key="printer_model" value="Bambu Lab A1 mini"/>'
+    if model_id is not None:
+        record += f'<metadata key="printer_model_id" value="{model_id}"/>'
+    archive = _write_3mf(
+        tmp_path / "named.gcode.3mf", {"Metadata/plate_1.gcode": header}, slice_info_xml=f"<config><plate>{record}</plate></config>"
+    )
+    report = check(archive, printer="a1mini")
+    assert report.passed and report.passed_strict is (model_id == "N1")
+    warnings = [row for row in report.warnings if not row.ok]
+    if model_id != "N1":
+        warning, = warnings
+        assert warning.rule == "G008" and "printer_model_id" in warning.message
+        assert "A1 mini" in warning.plain
+    else:
+        assert not warnings
+
+
 def test_g008_printer_mismatch_dropped_id_nozzle_and_material_drift(tmp_path):
     # 1. Printer mismatch: sliced for P1S (C12), checked against explicit --printer p2s -> error!
     p1s_xml = """<?xml version="1.0" encoding="UTF-8"?>
@@ -404,6 +504,22 @@ def test_g008_printer_mismatch_dropped_id_nozzle_and_material_drift(tmp_path):
     g008_drop = next(f for f in rep_drop.warnings if f.rule == "G008" and not f.ok)
     assert g008_drop.tier == 2
     assert "printer_model_id" in g008_drop.message
+    assert g008_drop.plain and "cannot verify the target by ID" in g008_drop.plain
+
+    named = _write_3mf(
+        tmp_path / "named.gcode.3mf",
+        {"Metadata/plate_1.gcode": _make_box_gcode(header_comments=["; printer_model = Bambu Lab P1S"])},
+        slice_info_xml=dropped_xml,
+    )
+    for printer in ("p1s", "p2s"):
+        report = check(named, printer=printer)
+        missing_id = next(f for f in report.warnings if f.rule == "G008" and not f.ok)
+        assert missing_id.plain and "Bambu Lab P1S" in missing_id.plain and "printer_model_id" in missing_id.plain
+        assert "refuse" not in missing_id.plain and "not a printer mismatch" in missing_id.plain
+        assert report.passed == (printer == "p1s")
+        if printer == "p2s":
+            mismatch = next(f for f in report.errors if f.rule == "G008" and not f.ok)
+            assert mismatch.plain and "Bambu Lab P1S" in mismatch.plain and "p2s" in mismatch.plain
 
     # 3. Nozzle mismatch: 0.6 mm sliced vs 0.4 mm profile -> G008 error
     nozzle_xml = p2s_xml.replace('value="0.4"', 'value="0.6"')

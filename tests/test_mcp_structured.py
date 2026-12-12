@@ -74,7 +74,7 @@ def test_initialize_negotiates_protocol_version(requested: Any, expected: str):
 
 
 def test_structured_tools_declare_output_schemas_and_render_does_not():
-    assert {t["name"] for t in TOOLS} == {"printlint_check", "printlint_inspect", "printlint_render", "printlint_orient", "printlint_rules", "printlint_profiles"}
+    assert {t["name"] for t in TOOLS} == {"printlint_check", "printlint_inspect", "printlint_render", "printlint_orient", "printlint_rules", "printlint_profiles", "printlint_feedback"}
     for tool in TOOLS:
         if tool["name"] == "printlint_render":
             assert "outputSchema" not in tool  # Codex drops image blocks when structuredContent is present
