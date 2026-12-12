@@ -1,3 +1,5 @@
+import zipfile
+
 import pytest
 
 from printlint import check, parse_gcode
@@ -72,6 +74,113 @@ def test_first_deposit_before_a_delayed_layer_marker_keeps_its_heaters(tmp_path,
     assert job.first_deposition.z == 0.2
     assert job.first_deposition.in_model_block == bool(opening)
     assert (job.nozzle_temp_c, job.bed_temp_c) == (210, 60)
+
+
+@pytest.mark.parametrize("start_x", [235, 220])
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        DECLARE + STOP,
+        DECLARE + STOP + "M486 S0\n",
+        DECLARE + "G0 Z5\nG1 E1\n" + STOP,
+        DECLARE + "G1 E1\n;TYPE:Custom\n",
+        DECLARE + STOP + _prime(0.28) + ";LAYER_CHANGE\n",
+    ],
+)
+def test_delayed_wall_label_keeps_the_whole_wall(tmp_path, boundary, start_x):
+    moves = "G28\nM83\n" + _prime(0.28) + boundary
+    moves += f"G0 X{start_x} Y80 Z.2\nG1 X210 E1\n;TYPE:External perimeter\nG1 X190 E1\n"
+    path = _job(tmp_path, moves)
+    job = parse_gcode(path)
+    assert job.layer_count == 1
+    assert (job.bbox_min[0], job.bbox_max[0]) == (190, start_x)
+    assert [(seg.x0, seg.x1) for seg in job.segments if seg.in_model_block] == [(start_x, 210), (210, 190)]
+    assert check(path, printer="ender3").by_check["G001"] == (start_x == 220)
+
+
+@pytest.mark.parametrize(
+    ("printer", "early", "rule", "location"),
+    [
+        ("ender3", "G0 X80 Y80 Z3\nG1 X90 E1\n", "G003", (80, 80, 3)),
+        ("p1s", "G0 X4 Y6 Z.2\nG1 X14 E1\n", "G001", (9, 6, 0.2)),
+    ],
+)
+def test_early_deposition_after_a_prime_keeps_plate_hazards_and_targets(tmp_path, printer, early, rule, location):
+    start = "G28\nM104 S210\nM140 S60\n" + _prime(0.28) + DECLARE + STOP
+    later = "M104 S205\nM140 S50\n" + LAYER + LINE + "M104 S0\nM140 S0\nM84\n"
+    path = tmp_path / "plates.gcode.3mf"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("Metadata/plate_2.gcode", start + LINE + later)
+        archive.writestr("Metadata/plate_12.gcode", start + early + later)
+    job = parse_gcode(path, plate=12)
+    assert (job.nozzle_temp_c, job.bed_temp_c) == (210, 60)
+    assert check(path, printer=printer, plate=2).by_check[rule]
+    for plate in (12, None):
+        report = check(path, printer=printer, plate=plate)
+        assert [item.location for item in report.findings if item.rule == rule and not item.ok] == [location]
+
+
+@pytest.mark.parametrize("boundary", [DECLARE + STOP, ";LAYER:0\n", ";LAYER:-1\n", ";MESH:sample.stl\n", "G92 E0\n"])
+def test_first_layer_before_a_late_feature_label_counts_for_cooling(tmp_path, boundary):
+    moves = "G28\nM104 S210\nM140 S60\n" + _prime(0.2) + boundary + LINE
+    moves += "M104 S205\nM140 S50\n;TYPE:WALL-OUTER\n"
+    for layer in range(2, 7):
+        moves += f"G0 X40 Z{layer / 5}\nG1 X50 E1 F{600 if layer == 3 else 60}\n"
+    path = _job(tmp_path, moves)
+    job = parse_gcode(path)
+    assert (job.layer_count, job.min_layer_time_s) == (6, 1)
+    assert (job.nozzle_temp_c, job.bed_temp_c) == (210, 60)
+    report = check(path, printer="ender3")
+    assert [item.value for item in report.warnings if item.rule == "G005" and not item.ok] == [1]
+
+
+@pytest.mark.parametrize(
+    ("step", "mark"),
+    [
+        ("G0 X2.3\nG92 E0\n", ""),
+        ("G92 E0\nG0 X2.3\n", ""),
+        ("G0 X2.3 Z.28\nG92 E0\n", " ; prime the nozzle"),
+        ("G92 E0\nG0 X2.3 Z.28\n", " ; prime the nozzle"),
+        ("G0 Z.28\nG0 X2.3\nG92 E0\n", " ; prime the nozzle"),
+    ],
+)
+def test_extruder_reset_between_prime_strokes_keeps_both_out_of_the_print(tmp_path, step, mark):
+    moves = DECLARE + STOP + f";TYPE:Custom\nG0 X2 Y10 Z.28\nG1 Y140 E10{mark}\n{step}G1 Y10 E10{mark}\n"
+    job = parse_gcode(_job(tmp_path, moves + "G92 E0\n" + LAYER + LINE))
+    assert job.layer_count == 1
+    assert [segment.in_model_block for segment in job.segments] == [False, False, True]
+
+
+@pytest.mark.parametrize("end", [" ; prime the nozzle\n", "\nG92 E0\nG1 E-1\nG1 E1\n"])
+def test_new_z_approach_after_a_completed_prime_keeps_early_model_evidence(tmp_path, end):
+    moves = "G28\nM83\nM104 S230\nM140 S70\n;TYPE:Custom\nG0 X2 Y10 Z.28\nG1 Y140 E10" + end
+    moves += "G0 Z.2\nG0 X4 Y6\nG1 X14 E1\nM104 S225\nM140 S65\n" + LAYER + LINE
+    path = _job(tmp_path, moves)
+    job = parse_gcode(path)
+    assert (job.nozzle_temp_c, job.bed_temp_c) == (230, 70)
+    assert not check(path, printer="p1s", material="petg").by_check["G001"]
+
+
+@pytest.mark.parametrize("marker", [";LAYER:1\n", ";MESH:sample.stl\n", ";LAYER_CHANGE\n"])
+def test_a_late_marker_cannot_hide_an_unlabelled_first_move_in_a_keepout(tmp_path, marker):
+    moves = "G28\nG0 X4 Y6 Z.2\nG1 X14 E1\n" + marker + LINE
+    path = _job(tmp_path, moves)
+    assert not parse_gcode(path).first_deposition.in_model_block
+    assert not check(path, printer="p1s").by_check["G001"]
+
+
+@pytest.mark.parametrize(
+    "setting",
+    ["; layer_change_gcode = ; layer num/total_layer_count: 1/6", "; change_layer_gcode = M73 L1", ";LAYER_COUNT:6"],
+)
+def test_settings_cannot_add_nozzle_load_time_to_a_printed_layer(tmp_path, setting):
+    moves = f"{setting}\n; EXECUTABLE_BLOCK_START\n; FEATURE: Custom\nG28\nM83\n"
+    moves += "G0 X18 Y1 Z.28\nG1 X218 E15 F2000\n; MACHINE_START_GCODE_END\n"
+    for layer, height in enumerate((0.12, 0.2, 0.28, 0.36, 0.44, 0.52), 1):
+        moves += f"; CHANGE_LAYER\n; Z_HEIGHT: {height}\nG0 X40 Y40 Z{height}\nG1 X50 E1 F{600 if layer == 3 else 60}\n"
+    job = parse_gcode(_job(tmp_path, moves))
+    assert not job.segments[0].in_model_block
+    assert (job.layer_count, job.min_layer_time_s) == (6, 1)
 
 
 @pytest.mark.parametrize("declaration", [DECLARE + STOP, MACHINE_DECLARATION])
@@ -185,7 +294,16 @@ def test_in_bed_ramp_before_any_layer_or_without_markers(tmp_path, prefix, tail)
     assert analysis.non_planar_moves == 1
 
 
-@pytest.mark.parametrize("prefix", ["", ";TYPE:Perimeter\n", ";LAYER_CHANGE\n;TYPE:Custom\n", DECLARE + STOP + ";TYPE:Custom\n"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        ";TYPE:Perimeter\n",
+        ";LAYER_CHANGE\n;TYPE:Custom\n",
+        "; layer_change_gcode = M73 L1\n;TYPE:Custom\n",
+        DECLARE + STOP + ";TYPE:Custom\n",
+    ],
+)
 def test_front_edge_geometry_alone_is_not_a_startup_block(tmp_path, prefix):
     path = _job(tmp_path, "G28\n" + prefix + "G0 X0 Y-4 Z15\nG0 X15 Z.2 E7 ; purge\n" + LAYER + LINE)
     assert parse_gcode(path).first_non_planar_loc == (15, -4, 0.2)

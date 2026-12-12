@@ -275,7 +275,11 @@ printlint feedback --last --kind wrong -m "P003 flags a part that printed fine" 
 
 For each G-code plate, `print_time_s` uses the first valid source in this order: `total estimated time`, PrusaSlicer's normal-mode or unqualified `estimated printing time`, the plate's `slice_info.config` prediction, then `model printing time`. Multi-plate reports sum available estimates and return `null` if none are available.
 
-The layer count, estimated layer height, and G005 cooling check exclude labelled startup primes once printing begins. The prime paths stay visible even when they share a height with a printed layer. Skirt, brim, and support moves count toward their layers. Empty object declarations preserve names, and unlabelled extrusion before a late layer marker still counts.
+The layer count, estimated layer height, and G005 cooling check exclude labelled startup primes once printing begins. The prime paths stay visible even when they share a height with a printed layer. Skirt, brim, and support moves count toward their layers.
+
+An empty object declaration preserves the name and ends an earlier startup label. A fresh prime can still follow it. Outside a machine start block, printlint recognises the end of a labelled prime stroke from an inline `prime` or `purge` comment or a following `G92 E0`. After a Z positioning move, the next unlabelled extrusion belongs to the print. Another explicitly marked prime stays in startup.
+
+Unlabelled deposition counts even before a late perimeter label. Cura’s numbered layers and named meshes mark print boundaries. Settings such as `layer_change_gcode` and `LAYER_COUNT` do not start a layer.
 
 ### Epistemic Tiers
 

@@ -12,7 +12,7 @@ from array import array
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -51,6 +51,8 @@ _NUM_RE = re.compile(r"([XYZEIJRFSPT])([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORE
 # Slicer layer markers: Prusa/Orca `;Z:0.4` + `;HEIGHT:0.2`, Bambu Studio `; Z_HEIGHT: 0.4` + `; LAYER_HEIGHT: 0.2`.
 _LAYER_Z_MARKER_RE = re.compile(r"^;\s*(?:Z|Z_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
 _LAYER_H_MARKER_RE = re.compile(r"^;\s*(?:HEIGHT|LAYER_HEIGHT)\s*:\s*(\d+(?:\.\d*)?|\.\d+)\s*$")
+_CURA_LAYER_RE = re.compile(r"LAYER:\s*-?\d+")
+_PRIME_STROKE_RE = re.compile(r"\s*(?:prime|purge)\b", re.IGNORECASE)
 # Bambu/Orca per-object label ids ("; start printing object, unique label id: 16") and CONFIG_BLOCK settings
 _LABEL_ID_RE = re.compile(r"^;\s*start printing object, unique label id:\s*(\d+)", re.IGNORECASE)
 _STOP_PRINTING_OBJ_RE = re.compile(r"^;\s*stop\s+printing\s+object\b", re.IGNORECASE)
@@ -573,6 +575,7 @@ def _parse_gcode_text(
     in_start_block = False
     saw_model_marker = False
     saw_preamble = False
+    saw_layer_metadata = False
     pending_object = False
     named_objects: list[str] = []
     named_objects_seen: set[str] = set()
@@ -623,8 +626,14 @@ def _parse_gcode_text(
     flush_e = 0.0
     prime_e = 0.0
     feature_label_low = ""
-    startup_label = False
+    startup_phase: Literal["labelled", "extruding", "primed", "positioned"] | None = None
     brim_segs: list[tuple[float, float, float, float]] = []
+
+    def _end_startup_label() -> None:
+        nonlocal feature, role, feature_label_low, startup_phase
+        feature, role = "model", "perimeter"
+        feature_label_low = ""
+        startup_phase = None
 
     def _in_marker_layer(zv: float) -> bool:
         if marker_z is None:
@@ -740,6 +749,8 @@ def _parse_gcode_text(
                     continue
                 if pending_object and _STOP_PRINTING_OBJ_RE.match(line):
                     pending_object = False
+                    if startup_phase:
+                        _end_startup_label()
                     continue
             up = line.upper()
             marker = up[1:].strip()
@@ -753,24 +764,24 @@ def _parse_gcode_text(
                 role = _classify_role(label)
                 low_lbl = label.lower()
                 feature_label_low = low_lbl
-                startup_label = not saw_model_marker and low_lbl.strip() in ("custom", "purge", "prime")
+                startup_phase = "labelled" if not saw_model_marker and low_lbl in ("custom", "purge", "prime") else None
                 if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
                     in_start_block = False
                     saw_model_marker = True
                 if "support interface" in low_lbl and z > 0:
                     support_interface_zs.add(round(z, 2))
-            elif (
-                up.startswith("; LAYER_CHANGE")
-                or up.startswith(";LAYER_CHANGE")
-                or up.startswith("; CHANGE_LAYER")
-                or up.startswith(";CHANGE_LAYER")
-            ):
+            elif marker in ("LAYER_CHANGE", "CHANGE_LAYER") or _CURA_LAYER_RE.fullmatch(marker):
                 # The Z marker follows; until then fall back to raw extrusion Z.
                 in_flush = False  # a flush never spans a layer change; guards against an unclosed FLUSH_START
                 if marker_z is not None:
                     prev_marker_z = marker_z
                 marker_z = None
                 marker_h = None
+                in_start_block = False
+                saw_model_marker = True
+            elif marker.startswith(("LAYER_CHANGE", "CHANGE_LAYER")):
+                saw_layer_metadata = True
+            elif marker.startswith("MESH:") and marker.removeprefix("MESH:").strip() not in ("", "NONMESH"):
                 in_start_block = False
                 saw_model_marker = True
             elif m_lz := _LAYER_Z_MARKER_RE.match(line):
@@ -787,7 +798,7 @@ def _parse_gcode_text(
                 marker_h = h_val if h_val > 0.0 else None
             elif marker in ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END"):
                 has_start = True
-                if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_label:
+                if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_phase:
                     saw_model_marker = True
                 else:
                     # Bambu's executable block may begin with a Custom nozzle-load line.
@@ -828,6 +839,8 @@ def _parse_gcode_text(
                 z = params["Z"]
             if "E" in params:
                 e = params["E"]
+                if startup_phase == "extruding" and e == 0:
+                    startup_phase = "primed"
             continue
         if cmd in ("EXCLUDE_OBJECT_DEFINE", "EXCLUDE_OBJECT_START", "EXCLUDE_OBJECT_END"):
             m_name = _EXCLUDE_OBJ_NAME_RE.search(code_part)
@@ -931,6 +944,9 @@ def _parse_gcode_text(
             x, y, z = nx, ny, nz
             continue
 
+        if startup_phase == "primed" and not in_start_block and not extruding and "Z" in params:
+            startup_phase = "positioned"
+
         is_candidate = False
         if extruding:
             dz = nz - z
@@ -958,13 +974,18 @@ def _parse_gcode_text(
                 in_start_block = False
                 saw_model_marker = True
                 pending_object = False
-            if startup_label and saw_model_marker:
-                feature, role = "model", "perimeter"
-                feature_label_low = ""
-                startup_label = False
+            if startup_phase and saw_model_marker:
+                _end_startup_label()
 
             depositing = (nz > 0.0 or nz < -0.5) and (xy_dist > 0.0 or dz != 0.0)
-            if depositing and not (startup_label or in_start_block):
+            if depositing and startup_phase and xy_dist > 0.0:
+                if _PRIME_STROKE_RE.match(line.partition(";")[2]):
+                    startup_phase = "primed"
+                elif startup_phase == "positioned":
+                    _end_startup_label()
+                else:
+                    startup_phase = "extruding"
+            if depositing and not (startup_phase or in_start_block):
                 # Unlabelled deposition after the preamble still belongs to the print.
                 if saw_preamble:
                     saw_model_marker = True
@@ -982,9 +1003,9 @@ def _parse_gcode_text(
             # Ramps that stay inside the current marker layer (scarf seams) are planar-layer moves.
             in_layer_ramp = _in_marker_layer(z) and _in_marker_layer(nz)
             mk4_startup_purge = (
-                not (saw_model_marker or saw_preamble)
+                not (saw_model_marker or saw_preamble or saw_layer_metadata)
                 and seg_seen == 0
-                and (in_start_block or startup_label)
+                and (in_start_block or startup_phase is not None)
                 and cmd in ("G0", "G1")
                 and (x, y, z) == (0.0, -4.0, 15.0)
                 and (nx, ny, nz) == (15.0, -4.0, 0.2)
@@ -1291,7 +1312,7 @@ def _parse_gcode_text(
         flush_mm=round(flush_e, 2),
         prime_tower_mm=round(prime_e, 2),
         brim_segments=tuple(brim_segs),
-        has_model_markers=saw_model_marker,
+        has_model_markers=saw_model_marker and (first_deposition is None or first_deposition.in_model_block),
         spiral_vase=spiral_vase,
         non_planar_moves=non_planar_moves,
         max_non_planar_dz_mm=round(max_non_planar_dz, 3),
