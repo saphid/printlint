@@ -26,6 +26,7 @@ from .orient import orient
 from .probes import PROBES
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .project import DESCRIPTION, PRESET, project, unique_fields
+from .project.handoff import handoff
 from .render import load_report_findings, render_with_markers
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
@@ -89,6 +90,25 @@ TOOLS: list[dict[str, Any]] = [
                 "status": {"type": "string", "enum": ["design-only", "vendor-handoff", "design-failed", "review-required", "checked"]},
                 "page": {"type": "string"}, "design": {"type": "object"}, "jobs": {"type": "object"},
                 "operator": {"type": "object"}, "next": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "printlint_handoff",
+        "description": "Prepare a new labeled Folio STL pair for manual P1S/PETG slicing, or verify it against the original. Never slices or sends.",
+        "inputSchema": {
+            "type": "object", "required": ["target", "directory"], "additionalProperties": False,
+            "properties": {
+                "target": {"type": "string", "description": "Original Folio project directory (read only)"},
+                "directory": {"type": "string", "description": "New independent folder, or an existing pair to verify"},
+                "verify": {"type": "boolean", "default": False, "description": "Compare the pair and manifest without writing"},
+            },
+        },
+        "outputSchema": {
+            "type": "object", "required": ["action", "manifest", "next"], "additionalProperties": True,
+            "properties": {
+                "action": {"type": "string", "enum": ["prepared", "verified"]},
+                "manifest": {"type": "object"}, "next": {"type": "string"},
             },
         },
     },
@@ -321,6 +341,8 @@ def _run_check(args: dict[str, Any]) -> Report:
 
 
 def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "printlint_handoff":
+        return handoff(**args)
     if name == "printlint_project":
         if any(value is None for value in args.values()):
             raise ValueError("Omit unused project fields instead of sending null.")

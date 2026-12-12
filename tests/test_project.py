@@ -103,6 +103,8 @@ def test_vendor_handoff_and_bad_requests(tmp_path, capsys):
     assert "INSIDE" in capsys.readouterr().err and not root.exists()
     result = _call(root, request=REQUEST, printer="p2s")["structuredContent"]
     assert result["status"] == "vendor-handoff" and result["available_alias"] is None
+    assert main(["handoff", str(root), str(tmp_path / "pair")]) == 2
+    assert not (tmp_path / "pair").exists()
     assert _call(root, preset=maker.PRESET)["isError"]
     assert "vendor slicer" in _page(root, 1)
     assert _call(root, preset="unknown")["isError"]

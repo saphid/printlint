@@ -21,6 +21,7 @@ from printlint.design.folio_fit import GAUGES, measure
 from printlint.geometry import load_mesh_strict, manifold_to_trimesh, slice_xy_polygon, trimesh_to_manifold
 from printlint.mcp_server import serve_stdio
 from printlint.project import PRESET, project
+from printlint.project.handoff import handoff
 
 BRIEF = Path(__file__).parents[1] / "examples/briefs/usb_sd_travel_case.toml"
 
@@ -29,9 +30,9 @@ def _hashes(root):
     return {path.relative_to(root): hashlib.sha256(path.read_bytes()).hexdigest() for path in root.rglob("*") if path.is_file()}
 
 
-def _mcp(root, **options):
+def _mcp(root, tool="printlint_project", **options):
     message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-        "name": "printlint_project", "arguments": {"target": str(root), **options},
+        "name": tool, "arguments": {"target": str(root), **options},
     }}
     output = StringIO()
     serve_stdio(StringIO(json.dumps(message) + "\n"), output)
@@ -146,6 +147,156 @@ def test_edit_and_resume(folio, tmp_path):
     assert _hashes(copy) == updated
     (copy / "design/fit.json").write_text("{}")
     assert _mcp(copy)["isError"] and "Stop." in (copy / "index.html").read_text()
+
+
+def _snapshot(root):
+    return {name: (digest, (root / name).stat().st_mtime_ns, (root / name).stat().st_ino) for name, digest in _hashes(root).items()}
+
+
+def test_handoff_revision_and_relocation(folio, tmp_path, capsys):
+    edited = tmp_path / "personal revision"
+    project(str(edited), source=str(folio), sd_push=17.5)
+    (edited / ".assembly.lock").unlink()
+    before = _snapshot(edited)
+    pair = tmp_path / "pair"
+    assert main(["handoff", str(edited), str(pair), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    manifest = json.loads((pair / "manifest.json").read_bytes())
+    assert result["manifest"] == manifest and result["action"] == "prepared"
+    assert "personal revision" not in json.dumps(manifest) and str(tmp_path) not in json.dumps(manifest)
+    assert re.fullmatch("[0-9a-f]{32}", manifest["pair_id"])
+    assert manifest["project"]["design_sha256"] == json.loads((edited / "project.json").read_bytes())["design"]
+    for role in ("tray", "lid"):
+        data = (edited / "design" / f"{role}.stl").read_bytes()
+        assert (data == (folio / "design" / f"{role}.stl").read_bytes()) == (role == "lid")
+        filename = f"folio-{manifest['pair_id']}-{role}.stl"
+        assert manifest["parts"][role] == {"file": filename, "sha256": hashlib.sha256(data).hexdigest()}
+        assert (pair / filename).read_bytes() == data and filename in result["next"]
+    moved = pair.rename(tmp_path / "moved")
+    args = {"directory": str(moved), "verify": True}
+    checked = _mcp(edited, "printlint_handoff", **args)
+    assert checked["structuredContent"] == {**result, "action": "verified"}
+    assert _mcp(folio, "printlint_handoff", **args)["isError"]
+    assert main(["handoff", str(edited), str(moved), "--verify"]) == 0
+    assert result["next"] in capsys.readouterr().out
+    assert _snapshot(edited) == before
+
+
+def test_handoff_mixups(folio, tmp_path):
+    original = _snapshot(folio)
+    first, second = tmp_path / "one", tmp_path / "two"
+    one = handoff(str(folio), str(first))["manifest"]
+    two = _mcp(folio, "printlint_handoff", directory=str(second))["structuredContent"]["manifest"]
+    assert one["pair_id"] != two["pair_id"]
+    before = _snapshot(first)
+    with pytest.raises(FileExistsError):
+        handoff(str(folio), str(first))
+    assert _snapshot(first) == before
+    for case in ("swap", "splice", "manifest", "extra", "edited", "missing", "duplicate", "malformed", "hardlink"):
+        folder = shutil.copytree(first, tmp_path / case)
+        lid = folder / one["parts"]["lid"]["file"]
+        tray = folder / one["parts"]["tray"]["file"]
+        record = folder / "manifest.json"
+        if case == "swap":
+            data = lid.read_bytes()
+            lid.write_bytes(tray.read_bytes())
+            tray.write_bytes(data)
+        elif case == "splice":
+            lid.rename(folder / two["parts"]["lid"]["file"])
+        elif case == "manifest":
+            shutil.copyfile(second / record.name, record)
+        elif case == "extra":
+            shutil.copy(next(second.glob("*-tray.stl")), folder)
+        elif case == "edited":
+            tray.write_bytes(tray.read_bytes() + b"!")
+        elif case == "missing":
+            lid.unlink()
+        elif case == "duplicate":
+            record.write_text('{"parts": {},' + record.read_text()[1:])
+        elif case == "malformed":
+            record.write_text(json.dumps({**one, "pair_id": "../unsafe"}))
+        else:
+            lid.unlink()
+            lid.hardlink_to(second / two["parts"]["lid"]["file"])
+        with pytest.raises((ValueError, OSError)):
+            handoff(str(folio), str(folder), verify=True)
+    assert _snapshot(folio) == original
+
+
+def test_handoff_directory_boundaries(folio, tmp_path):
+    before = _snapshot(folio)
+    existing = tmp_path / "empty"
+    existing.mkdir()
+    for path in (existing, folio, folio / "pair", folio / "design/pair", folio / "design/../pair"):
+        with pytest.raises((OSError, ValueError)):
+            handoff(str(folio), str(path))
+        assert not (path / "manifest.json").exists()
+    for value in (1, "false", None):
+        assert _mcp(folio, "printlint_handoff", directory=str(tmp_path / "pair"), verify=value)["isError"]
+    assert not (tmp_path / "pair").exists() and _snapshot(folio) == before
+
+
+def test_handoff_rejects_links(folio, tmp_path):
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    output = tmp_path / "out"
+    source = shutil.copytree(folio, tmp_path / "source")
+    for root, destination in ((alias / "source", output), (source, alias / "out"), (source, alias)):
+        with pytest.raises((ValueError, OSError)):
+            handoff(str(root), str(destination))
+    pair = tmp_path / "pair"
+    handoff(str(source), str(pair))
+    for path in (pair / "manifest.json", next(pair.glob("*-lid.stl")), source / "project.json", source / "design/tray.stl", source / "design"):
+        original = path.rename(tmp_path / "saved")
+        path.symlink_to(original, target_is_directory=original.is_dir())
+        with pytest.raises((ValueError, OSError)):
+            handoff(str(source), str(pair), verify=True)
+        if path.is_relative_to(source):
+            with pytest.raises((ValueError, OSError)):
+                handoff(str(source), str(output))
+        path.unlink()
+        original.rename(path)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("case", ["missing", "stale", "jobs", "extra", "duplicate", "role", "strict", "warning", "context", "swapped"])
+def test_handoff_invalid_source(folio, tmp_path, case, capsys):
+    source = shutil.copytree(folio, tmp_path / "source")
+    record = source / "project.json"
+    state = json.loads(record.read_bytes())
+    if case == "missing":
+        record.unlink()
+    elif case == "stale":
+        (source / "design/fit.json").write_text("{}")
+    elif case == "duplicate":
+        record.write_text('{"jobs": null,' + record.read_text()[1:])
+    elif case in ("jobs", "extra"):
+        state["jobs" if case == "jobs" else "preset"] = PRESET
+        record.write_text(json.dumps(state))
+    else:
+        path = source / "design" / ("check.json" if case in ("strict", "context") else "parts.json")
+        data = json.loads(path.read_bytes())
+        if case == "strict":
+            data["passed"] = False
+        elif case == "context":
+            data["metrics"]["profile"]["printer"] = "p2s"
+        elif case == "role":
+            data["lid"]["passed"] = False
+        elif case == "warning":
+            data["tray"]["findings"][-1]["ok"] = False
+        else:
+            data["lid"], data["tray"] = data["tray"], data["lid"]
+        path.write_text(json.dumps(data))
+        state["design"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        record.write_text(json.dumps(state))
+    before = _snapshot(source)
+    output = tmp_path / "output"
+    assert main(["handoff", str(source), str(output), "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] and not output.exists()
+    assert _snapshot(source) == before
 
 
 @pytest.mark.parametrize("options", [

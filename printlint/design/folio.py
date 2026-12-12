@@ -165,6 +165,10 @@ def write_parts(design: Folio, root: Path) -> dict[str, Any]:
         if not mesh.is_volume or mesh.body_count != 1:
             raise ValueError(f"Folio {name} must be a single closed solid.")
         mesh.export(root / f"{name}.stl")
+    return submission()
+
+
+def submission() -> dict[str, Any]:
     return {
         "parts": [{"file": f"{name}.stl", "quantity": 1, "role": name, "bodies": 1} for name in ("tray", "lid")],
         "fasteners": [],
