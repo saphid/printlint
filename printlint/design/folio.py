@@ -80,23 +80,47 @@ class Folio:
 
 
 STOP = "Stop. Resolve the failed geometry checks in a new revision."
-HANDOFF = ("Choose files under Parts and preparation in index.html. Checking returned Bambu Studio plates, where supported, "
-           "requires a labeled pair. Direct STLs are for manual slicing only.")
-PAIR_SETUP = ("If your build supports checking returned plates, it needs this pair. "
-              "Run from the project root containing project.json and index.html. "
-              "Choose an unused sibling folder. Replace studio-pair in both commands if needed.")
-PAIR_COMMAND = "printlint handoff . ../studio-pair"
-PAIR_CHECK = ("The first command requires a strict pass for the project and both parts. It copies both STLs with one fresh ID. "
-              "Keep just these copies and manifest.json together. Before import, --verify compares all three with this revision. Stop on any error.")
-PAIR_NAMES = ("folio-<id>-tray.stl", "folio-<id>-lid.stl")
-PAIR_EDIT = ("After any design edit, get a fresh labeled pair from the new revision and re-slice both plates, "
-             "even if the lid file is identical.")
-PAIR_LIMITS = ("Labels help catch mixups but cannot prove origin or print readiness. "
-               "Neither command changes the project, slices, sends files or checks returned jobs.")
-DIRECT = "These unlabeled files are for manual slicing only. They lack the ID needed for returned plate review."
-STUDIO = ("For either route, import one tray and one lid on separate plates. Match both to your P1S, nozzle, PETG and build plate. "
-          "Keep both flat as exported, tray wells up and lid roof down with hooks up. Slice with supports off. "
-          "Check each preview’s first layer, rails, openings and toolpaths before printing manually.")
+SUPPORT = ("Check printlint --help for project, handoff and folio-return. "
+           "If an older installation lacks one, skip to file inspection.")
+HANDOFF = ("For returned jobs, prepare a labeled pair under Parts and preparation in index.html. "
+           "Direct downloads are unlabeled. " + SUPPORT)
+PAIR_SETUP = ("Run these commands from the project root containing project.json. Choose an unused sibling folder. "
+              "If you already have this revision's pair, skip the first command.")
+PAIR_PATHS = ('Use your actual paths. Quote paths with spaces, like "../Studio pair". '
+              "Keep the same pair path for handoff, verification and return.")
+PAIR_FOLDER = "../studio-pair"
+PAIR_COMMAND = f"printlint handoff . {PAIR_FOLDER}"
+PAIR_CHECK = ("The project and both parts must pass strict checks. Keep only the two labeled STLs and manifest.json together. "
+              "Run --verify before import to check all three against this revision. Stop on any error.")
+PAIR_EDIT = ("After an edit, issue a fresh labeled pair from the new revision and re-slice both parts, "
+             "even if the lid is byte-for-byte identical.")
+STUDIO_SETUP = ("In Bambu Studio 02.09.02.65 select P1S (C12), a 0.4 mm standard flow nozzle and Textured PEI Plate. "
+                "Use only Bambu PETG HF in slot 1. Select 0.20mm Standard @BBL X1C for the 0.20 mm Standard process. "
+                "Check that the printer is still P1S.")
+STUDIO_POSITION = ("Turn auto-rotation and supports off. Keep the original scale (100%) and orientation, "
+                   "tray wells up and lid roof down with hooks up.")
+STUDIO_EXPORT = ("Studio can save several plates in one archive named after a single part. It may suggest an old filename. "
+                 "Export one sliced .gcode.3mf per part, with one plate and one labeled object. "
+                 "Use fresh filenames outside both the project and the pair folder.")
+STUDIO_IMPORT = ("Start with a single empty plate each time. Import from the verified pair. "
+                 "Keep the full object names, including the same 32-character ID and .stl.")
+TRAY_JOB = "../tray.gcode.3mf"
+LID_JOB = "../lid.gcode.3mf"
+EXPORTS = (("folio-<id>-tray.stl", TRAY_JOB), ("folio-<id>-lid.stl", LID_JOB))
+RETURN_COMMAND = f"printlint folio-return . {PAIR_FOLDER} --tray {TRAY_JOB} --lid {LID_JOB} --out ../review"
+RETURN_PATHS = ("Match --tray and --lid to your exports. Give --out a new report folder outside the project and pair every time. "
+                "Only its parent should already exist.")
+RETURN_ERROR = "On error (exit 2), there is no new report. Check the paths and verify the pair again."
+RETURN_STOP = "Check the roles and pair. Resolve the findings before retrying. Renaming an archive cannot fix an internal label."
+RETURN_CONSISTENT = "The labels, setup, sampled geometry and strict readback agree."
+RETURN_LIMITS = ("This read-only comparison cannot prove origin, print readiness or physical fit. "
+                 "It never slices, sends jobs or changes the project. Folio stays a vendor handoff.")
+INSPECT = "For other setups, missing labels or older installations, inspect either file without comparing it to a pair."
+INSPECT_COMMAND = f"printlint inspect {TRAY_JOB} --json"
+DIRECT = ("These unlabeled STLs are for manual slicing only. They lack the ID needed for return review. "
+          "Use separate plates with supports off and the orientation in step 2.")
+MANUAL_CHECK = ("Before printing manually, confirm the actual printer, nozzle, build plate and filament. "
+                "Check both Studio previews for warnings, first layers, ten openings, rails, hooks and the lid stop.")
 STEPS = (
     "Inspect cooled parts and clear debris. Keep the tray upright, two drive wells nearest you. Try the empty slide first.",
     "With the cap off, load from above: four microSD cards across the far row, four SD cards in the middle and two USB-C drives near you. "
@@ -111,6 +135,7 @@ STEPS = (
 def guide(passed: bool) -> str:
     if not passed:
         return f"# Folio · Design checks failed\n\n{STOP}\n\n[Project checks](check.json) · [Part checks](parts.json)\n"
+    exports = "\n".join(f"- Slice `{stl}` alone and export `{job}`." for stl, job in EXPORTS)
     instructions = "\n".join(f"{number}. {step}" for number, step in enumerate(STEPS, 1))
     return f"""# Folio · P1S / PETG · vendor handoff only
 
@@ -118,12 +143,15 @@ Virtual gauges and cylindrical probes only. Not sliced, printed or physically te
 
 **Standalone design export.** Without the original project, skip all commands and use the direct STLs only.
 
-**Managed project.** This guide is `design/assembly.md`. From the project root one level up,
-run `printlint project .` and reload `index.html`. Stop on any error.
+**Managed project.** {SUPPORT}
+This guide is `design/assembly.md`. From the project root one level up, run `printlint project .`
+and reload `index.html`. Stop on any error.
 
-## Labeled pair for returned plates
+## 1. Issue and verify a labeled pair
 
 {PAIR_SETUP}
+
+{PAIR_PATHS}
 
 ```sh
 {PAIR_COMMAND}
@@ -132,22 +160,50 @@ run `printlint project .` and reload `index.html`. Stop on any error.
 
 {PAIR_CHECK}
 
-Import only the issued `{PAIR_NAMES[0]}` and `{PAIR_NAMES[1]}`.
-Check that Studio keeps both full object names, including the same 32-character ID and `.stl`.
-
 **{PAIR_EDIT}**
 
-{PAIR_LIMITS}
+## 2. Export two sliced plates in Bambu Studio
+
+{STUDIO_SETUP}
+
+{STUDIO_POSITION}
+
+{STUDIO_EXPORT}
+
+{STUDIO_IMPORT}
+
+{exports}
+
+## 3. Compare the returned jobs
+
+{RETURN_PATHS}
+
+```sh
+{RETURN_COMMAND}
+```
+
+{RETURN_ERROR} Otherwise, open `../review/index.html` in your report folder.
+
+- `stop` (exit 1) · {RETURN_STOP}
+- `consistent` (exit 0) · {RETURN_CONSISTENT}
+
+{RETURN_LIMITS}
+
+## File inspection only
+
+{INSPECT}
+
+```sh
+{INSPECT_COMMAND}
+```
 
 ## Direct STLs
 
-[tray.stl](tray.stl) · [lid.stl](lid.stl)
-
 {DIRECT}
 
-## In Bambu Studio
+[tray.stl](tray.stl) · [lid.stl](lid.stl)
 
-{STUDIO}
+{MANUAL_CHECK}
 
 ## Manual assembly
 

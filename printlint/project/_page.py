@@ -156,18 +156,30 @@ def _folio_views(root: Path, result: dict[str, Any], preview: str) -> str:
 
 
 def _folio_handoff(cards: str) -> str:
-    tray, lid = map(escape, folio.PAIR_NAMES)
-    return f'''<div class="card stack"><h3>Labeled pair for returned plates</h3>
-    <p>{escape(folio.PAIR_SETUP)}</p>
+    exports = "".join(f"<li>Slice <code>{escape(stl)}</code> alone and export <code>{escape(job)}</code>.</li>"
+                      for stl, job in folio.EXPORTS)
+    return f'''<div class="card stack"><h3>1. Issue and verify a labeled pair</h3>
+    <p>{escape(folio.PAIR_SETUP)}</p><p>{escape(folio.PAIR_PATHS)}</p>
     <div><code class="cmd">{escape(folio.PAIR_COMMAND)}</code>
     <code class="cmd">{escape(folio.PAIR_COMMAND)} --verify</code></div>
     <p>{escape(folio.PAIR_CHECK)}</p>
-    <p>Import only the issued <code>{tray}</code> and <code>{lid}</code>.
-    Check that Studio keeps both full object names, including the same 32-character ID and <code>.stl</code>.</p>
-    <p><strong>{escape(folio.PAIR_EDIT)}</strong></p><p class="sub">{escape(folio.PAIR_LIMITS)}</p></div>
+    <p><strong>{escape(folio.PAIR_EDIT)}</strong></p>
+    <h3>2. Export two sliced plates in Bambu Studio</h3>
+    <p>{escape(folio.STUDIO_SETUP)}</p><p>{escape(folio.STUDIO_POSITION)}</p>
+    <p>{escape(folio.STUDIO_EXPORT)}</p><p>{escape(folio.STUDIO_IMPORT)}</p>
+    <ul>{exports}</ul>
+    <h3>3. Compare the returned jobs</h3>
+    <p>{escape(folio.RETURN_PATHS)}</p>
+    <code class="cmd">{escape(folio.RETURN_COMMAND)}</code>
+    <p>{escape(folio.RETURN_ERROR)} Otherwise, open <code>../review/index.html</code> in your report folder.</p>
+    <ul><li><code>stop</code> (exit 1) · {escape(folio.RETURN_STOP)}</li>
+    <li><code>consistent</code> (exit 0) · {escape(folio.RETURN_CONSISTENT)}</li></ul>
+    <p class="sub">{escape(folio.RETURN_LIMITS)}</p></div>
+    <h3>File inspection only</h3><p>{escape(folio.INSPECT)}</p>
+    <code class="cmd">{escape(folio.INSPECT_COMMAND)}</code>
     <h3>Direct STL downloads</h3><p>{escape(folio.DIRECT)} Older guides may show only this option.</p>
     {cards}
-    <h3>In Bambu Studio</h3><p>{escape(folio.STUDIO)}</p>'''
+    <p>{escape(folio.MANUAL_CHECK)}</p>'''
 
 
 def _box_views(result: dict[str, Any], preview: str) -> str:
@@ -219,7 +231,7 @@ def page(root: Path, result: dict[str, Any]) -> str:
         Requires local PrusaSlicer 2.7.2 and PrusaResearch 1.11.12 on Linux. Run from this project folder:</p>
         <code class="cmd">printlint project . --preset {result['available_alias']}</code>'''
     if is_folio and stop:
-        prep = '<p>Review the <a href="design/check.json">project checks</a> and <a href="design/parts.json">part checks</a>.</p>'
+        prep = '<p>See the <a href="design/check.json">project checks</a> and <a href="design/parts.json">part checks</a>.</p>'
     else:
         cards = f'''<div class="grid">{''.join(_part(root, result, part) for part in result['parts'])}</div>'''
         if is_folio:
