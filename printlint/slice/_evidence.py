@@ -1,11 +1,16 @@
 """Check vendor evidence independently of the general-purpose G-code linter."""
 
 import hashlib
+import math
 import re
 from pathlib import Path
 from typing import Any
 
-from ..gcode import MAX_GCODE_LINES, MAX_GCODE_TOTAL_BYTES
+import numpy as np
+import trimesh
+from shapely.geometry import MultiPoint
+
+from ..gcode import MAX_GCODE_LINES, MAX_GCODE_TOTAL_BYTES, GcodeAnalysis
 from ._prusa import IDENTITY, VERSION, SliceError, require, verify_identity
 
 CONFIG_SHA256 = "3a02cd8e1ac03b53f5f16f334dc538018d6840de04550279a1b9304262f49c26"
@@ -14,6 +19,54 @@ _END = "; prusaslicer_config = end"
 _CLAIMS = {*IDENTITY, "printer_model_id", "printer_notes", "printer_settings_id", "filament_settings_id", "print_settings_id"}
 _SETTING = re.compile(r";\s*(\w+)\s*[:=]\s*(.*)")
 _LINE_CAP = 64 * 1024
+_HEATER = re.compile(r"(M104|M109|M140|M190)\s+(?:T0\s+)?([SR])([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:\s+T0)?")
+
+
+def verify_targets(analysis: GcodeAnalysis, settings: dict[str, str]) -> dict[str, float | None]:
+    first = analysis.first_deposition
+    if first is None or not first.in_model_block or first.feature != "model":
+        raise SliceError("Unknown first model deposition: missing Prusa extrusion evidence")
+    require("first model nozzle target", analysis.nozzle_temp_c, float(settings["first_layer_temperature"]))
+    require("first model bed target", analysis.bed_temp_c, float(settings["first_layer_bed_temperature"]))
+    return {"nozzle_c": analysis.nozzle_temp_c, "bed_c": analysis.bed_temp_c}
+
+
+def verify_model(analysis: GcodeAnalysis, mesh: trimesh.Trimesh) -> dict[str, Any]:
+    """Compare centerlines in both bed axes and the STL's minimum-area footprint frame."""
+    vertices = np.asarray(mesh.vertices[:, :2])
+    rectangle = MultiPoint(vertices).minimum_rotated_rectangle
+    start, end = list(rectangle.exterior.coords)[:2]
+    angle = math.remainder(math.atan2(end[1] - start[1], end[0] - start[0]), math.pi / 2)
+    cosine, sine = math.cos(angle), math.sin(angle)
+    footprint = np.ptp(vertices @ [[cosine, -sine], [sine, cosine]], axis=0).tolist()
+    xmin = ymin = umin = vmin = float("inf")
+    xmax = ymax = umax = vmax = top = float("-inf")
+    for segment in analysis.segments:
+        if not segment.in_model_block or segment.feature != "model":
+            continue
+        for xpos, ypos in ((segment.x0, segment.y0), (segment.x1, segment.y1)):
+            along = xpos * cosine + ypos * sine
+            across = ypos * cosine - xpos * sine
+            xmin, xmax = min(xmin, xpos), max(xmax, xpos)
+            ymin, ymax = min(ymin, ypos), max(ymax, ypos)
+            umin, umax = min(umin, along), max(umax, along)
+            vmin, vmax = min(vmin, across), max(vmax, across)
+        top = max(top, segment.z)
+    if top <= 0:
+        raise SliceError("Unknown model geometry: no model deposition")
+    extents = mesh.extents.tolist()
+    observed = [xmax - xmin, ymax - ymin, top]
+    projected = [umax - umin, vmax - vmin]
+    width = max(float(IDENTITY[key]) for key in ("first_layer_extrusion_width", "external_perimeter_extrusion_width"))
+    bed_allowance = 2 * width * (abs(cosine) + abs(sine))
+    tolerances = (bed_allowance, bed_allowance, float(IDENTITY["layer_height"]), 2 * width, 2 * width)
+    for axis, actual, expected, tolerance in zip("XYZUV", observed + projected, extents + footprint, tolerances, strict=True):
+        if abs(actual - expected) > tolerance + 1e-5:
+            raise SliceError(f"Model {axis} mismatch: STL {expected:g} mm, deposition {actual:g} mm (tolerance {tolerance:g} mm)")
+    return {
+        "input_extents_mm": extents, "model_span_and_top_mm": observed,
+        "footprint_angle_deg": math.degrees(angle), "input_uv_mm": footprint, "model_uv_mm": projected,
+    }
 
 
 def verify_output(path: Path, model: Path) -> dict[str, Any]:
@@ -26,7 +79,7 @@ def verify_output(path: Path, model: Path) -> dict[str, Any]:
     settings: dict[str, str] = {}
     expected = {"M486 A": f"M486 A{model.name}", "M862.3": 'M862.3 P "MK4"', "M862.1": "M862.1 P0.4"}
     seen: set[str] = set()
-    in_config = complete = False
+    in_config = complete = relative_e = False
     with path.open("rb") as source:
         for number, raw in enumerate(iter(lambda: source.readline(_LINE_CAP + 1), b""), 1):
             if number > MAX_GCODE_LINES or len(raw) > _LINE_CAP:
@@ -57,7 +110,18 @@ def verify_output(path: Path, model: Path) -> dict[str, Any]:
             if not command:
                 continue
             commands.update(command.encode("ascii") + b"\n")
-            if command.upper().startswith(("M486", "M862")) and command not in ("M486 S0", "M486 S-1"):
+            opcode = command.split()[0].upper()
+            if opcode == "M83":
+                relative_e = True
+            elif opcode in ("M82", "G91") or (opcode.startswith("T") and opcode != "T0"):
+                raise SliceError("Unsupported tool or motion mode")
+            elif opcode.startswith(("M104", "M109", "M140", "M190")):
+                match = _HEATER.fullmatch(command.upper())
+                if not match or (match[2] == "R" and opcode not in ("M109", "M190")) or not math.isfinite(float(match[3])):
+                    raise SliceError(f"Unknown heater target: {command}")
+            elif not relative_e and opcode in ("G0", "G1", "G2", "G3") and "E" in command.upper():
+                raise SliceError("Unknown extrusion mode before extrusion")
+            if opcode.startswith(("M486", "M862")) and command not in ("M486 S0", "M486 S-1"):
                 prefix = next((key for key in expected if command.startswith(key)), None)
                 if not prefix or prefix in seen:
                     raise SliceError("Conflicting or duplicate machine or object check")
