@@ -411,7 +411,7 @@ def test_gcode_prusaslicer_cube_passes_G001_G002_G003(tmp_path):
     box.export(stl)
 
     subprocess.run(
-        ["prusa-slicer", "--export-gcode", "--center", "128,128", "-o", str(gc), str(stl)],
+        ["prusa-slicer", "--export-gcode", "--center", "128,128", "--filament-density", "1.24", "-o", str(gc), str(stl)],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
