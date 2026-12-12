@@ -8,6 +8,20 @@ printlint checks a 3D model before you print it and tells you what is likely to 
 
 It works on the files you already have: STL, 3MF or OBJ from any design tool (Fusion, Onshape, Tinkercad, OpenSCAD, Blender) or from a download site. It is free and open source (MIT license), and it runs on your own computer without uploading anything.
 
+## Make a box with a fitted lid
+
+With this checkout installed (`python -m pip install .` in a virtual environment), start here:
+
+```sh
+printlint project box "a box with a lid, inside 80 x 50 x 25 mm" --printer mk4
+```
+
+Open **`box/index.html`** locally. Check the closed dimensions, see how the pieces fit and get both STLs. No server, account or slicer is needed for this step. Change `mk4` to your geometry profile or omit it for a generic bed. `printlint project box` resumes the project; reload the page after each command.
+
+For a **non-IS Original Prusa MK4, 0.4 mm nozzle, 0.20 mm QUALITY, Prusament PLA** with the [qualified local slicer](docs/slicing.md), run `printlint project box --preset mk4-quality-pla`. This prepares and independently checks two jobs. It never starts a printer. For another machine, use the STLs with its vendor slicer.
+
+[Revise the box, check the toolpaths, record prints and test the fit](docs/project.md). This workflow is in the source tree, not the published 0.7.0 package.
+
 ## Try it
 
 printlint is a command-line program, with no app or website: you type commands into a terminal window (PowerShell on Windows, Terminal on macOS and Linux). It runs on Windows, macOS and Linux and needs Python 3.11 or newer. Follow the steps for your computer, then go on to step 2.
@@ -149,7 +163,7 @@ If the assistant says it cannot start printlint, replace `"printlint"` with the 
 
 If you installed with `py -m pip` and `where printlint` finds nothing (the "not recognized" case above), use `"command": "py"` and `"args": ["-m", "printlint", "mcp"]` instead.
 
-Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets seven tools: check, inspect (sizes, weight, bed contact), render (the picture), orient (suggest a print orientation or move the part to Z=0), rules, profiles and feedback (a pre-filled issue link that opens and posts nothing).
+Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets check, inspect (sizes, weight, bed contact), render (the picture), orient (suggest a print orientation or move the part to Z=0), rules, profiles and feedback (a pre-filled issue link that opens and posts nothing). The source build also exposes project (a local fitted box workflow).
 
 There is also an Agent Skill, a short instruction file that tells an assistant when to run printlint and how to read the results. Setup for Claude Code, Codex and Hermes Agent is in [Agent Skill and MCP Setup](#agent-skill-and-mcp-setup).
 
@@ -356,7 +370,7 @@ mcp_servers:
 
 Start a new session (or reload MCP servers with `/reload-mcp` or `/reload mcp`, depending on your Hermes version). Hermes exposes the tools as `mcp_printlint_printlint_check`, `mcp_printlint_printlint_inspect`, and so on. Check the connection with `hermes mcp test printlint`.
 
-Every successful MCP result from `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules` and `printlint_profiles` includes the full JSON payload as `structuredContent` next to the text block. `printlint_render` returns the rendered PNG as an inline image block for agents that can see images (it has no `structuredContent`, because some clients, such as Codex, drop image blocks when it is present).
+Every successful MCP result from `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules`, `printlint_profiles` and `printlint_project` includes the full JSON payload as `structuredContent` next to the text block. `printlint_render` returns the rendered PNG as an inline image block for agents that can see images (it has no `structuredContent`, because some clients, such as Codex, drop image blocks when it is present).
 
 **One copy for Codex, Claude Code and Hermes** — from a checkout of the tag:
 

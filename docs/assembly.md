@@ -1,0 +1,93 @@
+# Keep a local assembly sheet
+
+Use a directory with `submission.json` and its part files. Choose a separate,
+private build directory that you control. Run the same command to start or resume:
+
+```sh
+python -m printlint.assembly box box-build
+```
+
+Open `box-build/sheet.html` locally and print it from your browser. It contains the
+illustrations, filenames, hardware, design poses and recorded counts. No server,
+account or printer is involved. Keep the directory private. The sheet is a
+snapshot: rerun the command before using an old copy and reload the page.
+
+The first sheet starts with zero usable parts and fit pending. A drawing, a
+static check or a sliced file is not evidence of a print or a successful fit.
+The views show geometry, not toolpaths. Quantities come from `parts`, not the
+number of bodies or assembly instances. Use the design's own instructions for
+joint details, hardware placement and any unspecified assembly order.
+
+## Record what happened
+
+Record **one action per invocation**. To correct two files, run `--counts`
+separately for each one. Repeating an action or combining actions exits 2
+without changing the record or sheet.
+
+Use `--counts FILE USABLE FAILED` with the exact file name in the manifest.
+Both numbers are **totals**, not increments. In this example the project needs
+one body and one lid. The first lid failed and its replacement was usable:
+
+```sh
+python -m printlint.assembly box box-build --counts body.stl 1 0
+python -m printlint.assembly box box-build --counts lid.stl 0 1
+python -m printlint.assembly box box-build --counts lid.stl 1 1
+```
+
+If the manifest lists hardware, gather it all and use `--hardware ready`.
+Use `--hardware pending` to undo that confirmation. Failed prints never count
+toward the required quantity. Correct a mistaken entry by setting both totals
+again. If you reject a previously usable part, reduce the usable count too.
+
+Once all pieces and hardware are present, test the fit by hand:
+
+- If the fit fails, use `--fit failed`. Stop rather than forcing the parts.
+- After a correction or reprint, try again. Record `--fit assembled` **only**
+  after physically assembling and checking the complete build.
+- Use `--fit pending` to retract a fit entry. Changing counts or hardware also
+  clears fit. Repeating identical totals does not.
+
+For a body or base and lid, check the rim and closing path. The measured
+open-tray reference prints both pieces open-side up. Its lid rotates 180°
+about X and translates to Z = 29 mm in design coordinates. That is not a
+travel distance or a general rule for lids. The sheet reads poses from
+`assembly_instances` and gives a general checklist for other assemblies.
+
+## Resume safely
+
+Each run checks a SHA-256 fingerprint of the exact manifest bytes and every
+part and instance file before applying saved counts. Even a manifest formatting
+change makes the whole record stale. Keep the old directory and choose a new
+one for revised files, or use `--restart` to discard all confirmations.
+Do not edit inputs during a run. Missing files and malformed records fail
+without silently starting over. Even `--restart` refuses a malformed record
+or duplicate JSON keys at any level. Keep the original for recovery and
+choose a new directory.
+
+The tool locks the local build directory across processes. It atomically replaces
+`progress.json` first, then `sheet.html`. If interrupted, rerun without an action
+to read the last committed totals and regenerate the sheet. A printed page or
+old HTML file is never the source of progress. Use only a trusted local record:
+it is not signed and does not independently verify an operator's entries.
+
+## Python API
+
+```python
+from printlint.assembly import build_sheet
+
+sheet = build_sheet("box", "box-build")
+print(sheet.path, sheet.counts, sheet.printed, sheet.hardware_ready, sheet.fit)
+```
+
+`build_sheet(root, work, *, counts=None, hardware=None, fit=None, restart=False)`
+returns a `BuildSheet` with the parsed `submission`, input `fingerprint`, HTML
+`path`, a file-to-`(usable, failed)` mapping, and operator status. `printed`
+means all required usable counts are present, not that the parts fit.
+Supply at most one action: `counts=(file, usable, failed)`, `hardware=True` or
+`False`, `fit="pending"`, `"failed"` or `"assembled"`, or `restart=True`.
+
+`ChangedInputs` is a `ValueError` for stale or changing inputs. Invalid counts,
+transitions, manifests and records raise `ValueError`; filesystem errors may
+raise `OSError`. The CLI prints a diagnostic and exits 2 for these errors.
+The manifest and record each have a 1 MiB limit. A sheet accepts at most 256
+part and instance entries combined. Normal mesh and CAD limits still apply.

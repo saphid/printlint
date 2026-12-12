@@ -25,6 +25,7 @@ from .geometry import face_cap
 from .orient import orient
 from .probes import PROBES
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
+from .project import DESCRIPTION, PRESET, project, unique_fields
 from .render import load_report_findings, render_with_markers
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
@@ -56,6 +57,38 @@ _CHECK_OPTIONS: dict[str, Any] = {
 }
 
 TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "printlint_project",
+        "description": (
+            "Create a local box with a lid, revise into a new folder with source, or resume with target alone. "
+            "Slice only with an explicit matching preset. Record counts or fit only at the operator's request. Never prints."
+        ),
+        "inputSchema": {
+            "type": "object", "required": ["target"], "additionalProperties": False,
+            "properties": {
+                "target": {"type": "string", "description": "Project directory"},
+                "request": {"type": "string", "description": "Example: box with lid inside 80x50x25 mm"},
+                "source": {"type": "string", "description": "Original project directory for a new revision"},
+                "printer": {"type": "string", "enum": sorted(PRINTER_PROFILES)},
+                "preset": {"type": "string", "enum": [PRESET], "description": DESCRIPTION},
+                **{key: {"type": "number", "description": "Inside mm; revisions only"} for key in ("length", "width", "height")},
+                "wall": {"type": "number", "description": "Wall, floor and roof in mm"},
+                "clearance": {"type": "number", "description": "Lateral gap per side in mm"},
+                "engagement": {"type": "number", "description": "Skirt depth in mm"},
+                "counts": {"type": "array", "minItems": 3, "maxItems": 3, "description": "[body or lid, usable total, failed total]",
+                           "prefixItems": [{"enum": ["body", "lid"]}, {"type": "integer"}, {"type": "integer"}]},
+                "fit": {"type": "string", "enum": ["pending", "failed", "assembled"]},
+            },
+        },
+        "outputSchema": {
+            "type": "object", "required": ["status", "page", "design", "jobs", "operator", "next"], "additionalProperties": True,
+            "properties": {
+                "status": {"type": "string", "enum": ["design-only", "vendor-handoff", "design-failed", "review-required", "checked"]},
+                "page": {"type": "string"}, "design": {"type": "object"}, "jobs": {"type": "object"},
+                "operator": {"type": "object"}, "next": {"type": "string"},
+            },
+        },
+    },
     {
         "name": "printlint_check",
         "description": (
@@ -285,6 +318,10 @@ def _run_check(args: dict[str, Any]) -> Report:
 
 
 def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "printlint_project":
+        if any(value is None for value in args.values()):
+            raise ValueError("Omit unused project fields instead of sending null.")
+        return project(**args)
     if name == "printlint_rules":
         return {
             "rules": describe_detailed(),
@@ -510,8 +547,8 @@ def serve_stdio(stdin: TextIO | None = None, stdout: TextIO | None = None) -> in
             continue
         resp: dict[str, Any] | None
         try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as e:
+            msg = json.loads(line, object_pairs_hook=unique_fields)
+        except (ValueError, RecursionError) as e:
             resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"parse error: {e}"}}
         else:
             if not isinstance(msg, dict):

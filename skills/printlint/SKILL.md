@@ -31,7 +31,9 @@ pip install "git+https://github.com/saphid/printlint@v0.7.0"
 pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.7.0"  # adds .step/.stp
 ```
 
-Optional MCP server (same checks as tools instead of shell calls): run `printlint mcp` as a stdio server named `printlint`. It exposes `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_orient`, `printlint_rules`, `printlint_profiles` and `printlint_feedback`. Hermes registers them as `mcp_printlint_printlint_check` and so on. Setup snippets for Hermes, Claude Code and Codex are in the printlint README, section "Agent Skill and MCP Setup".
+Optional MCP server (same checks as tools instead of shell calls): run `printlint mcp` as a stdio server named `printlint`. It exposes `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_orient`, `printlint_rules`, `printlint_profiles`, `printlint_project` and `printlint_feedback`. Hermes registers them as `mcp_printlint_printlint_check` and so on. Setup snippets for Hermes, Claude Code and Codex are in the printlint README, section "Agent Skill and MCP Setup".
+
+For a fitted box, call `printlint_project` with a new `target` directory, `request` such as “box with lid inside 80x50x25 mm” and the maker's `printer`. Return the local page path. Resume with `target` alone. Only slice with explicit agreement on the exact `preset`; only record `counts` or `fit` when the operator reports the actual outcome. `checked` is a software result, never proof of printing or assembly.
 
 ## How to Run
 

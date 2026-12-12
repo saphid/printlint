@@ -140,7 +140,7 @@ _FALLBACK: dict[str, tuple[str, str]] = {
     "curved_face": ("The curved face does not match the brief", "Change the curve to match the brief."),
     "cavity": ("The inner cavity does not match the brief", "Make the cavity match the size the brief asks for."),
     "clearance": ("The gap between two parts is outside the range the brief asks for", "Change the gap to fit that range."),
-    "sweep_clearance": ("A part hits another while it moves into place", "Add room along the path the part moves on."),
+    "sweep_clearance": ("The movement check failed", "Add room along the path the part moves on."),
 }
 _GENERIC = ("A check failed", "Change the model so this check passes.")
 _NOT_PROBES = frozenset({"G000", "M000", "S000", "M002"})
