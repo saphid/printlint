@@ -769,6 +769,7 @@ def _parse_gcode_text(
     abs_xyz = True
     abs_e = False
     x = y = z = e = 0.0
+    retracted_mm = 0.0
     total_e = 0.0
     feed_mm_min = 1800.0
     feature = "model"
@@ -816,11 +817,20 @@ def _parse_gcode_text(
     reset_or_retracted = False
     brim_segs: list[tuple[float, float, float, float]] = []
 
-    def _end_startup_label() -> None:
+    def _reset_feature() -> None:
         nonlocal feature, role, feature_label_low, startup_label
         feature, role = "model", "perimeter"
         feature_label_low = ""
         startup_label = False
+
+    def _begin_model_block() -> None:
+        nonlocal in_start_block, saw_model_marker
+        in_start_block = False
+        saw_model_marker = True
+        # A shutdown Custom label can outlast the block it describes. The next
+        # object or layer may start printing before its first wall label arrives.
+        if feature_label_low == "custom":
+            _reset_feature()
 
     def _in_marker_layer(zv: float) -> bool:
         if marker_z is None:
@@ -920,8 +930,7 @@ def _parse_gcode_text(
                     if m_lid.group(1) not in label_ids_seen:
                         label_ids_seen.add(m_lid.group(1))
                         label_ids.append(m_lid.group(1))
-                    in_start_block = False
-                    saw_model_marker = True
+                    _begin_model_block()
                     continue
                 m_obj = _PRINTING_OBJ_RE.match(line)
                 if m_obj:
@@ -938,7 +947,7 @@ def _parse_gcode_text(
                 if pending_object and _STOP_PRINTING_OBJ_RE.match(line):
                     pending_object = False
                     if startup_label:
-                        _end_startup_label()
+                        _reset_feature()
                     continue
             up = line.upper()
             marker = up[1:].strip()
@@ -963,8 +972,7 @@ def _parse_gcode_text(
                 confirmed_return = False
                 reset_or_retracted = False
                 if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
-                    in_start_block = False
-                    saw_model_marker = True
+                    _begin_model_block()
                 if "support interface" in low_lbl and z > 0:
                     support_interface_zs.add(round(z, 2))
             elif _LAYER_CHANGE_RE.match(marker):
@@ -974,13 +982,11 @@ def _parse_gcode_text(
                     prev_marker_z = marker_z
                 marker_z = None
                 marker_h = None
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
             elif marker.startswith(("LAYER_CHANGE", "CHANGE_LAYER")):
                 saw_layer_metadata = True
             elif _mesh_start(marker):
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
             elif m_lz := _LAYER_Z_MARKER_RE.match(line):
                 if marker_z is not None:
                     prev_marker_z = marker_z
@@ -990,19 +996,17 @@ def _parse_gcode_text(
                 layer_seen = True
                 in_flush = False
                 marker_h = None
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
             elif m_lh := _LAYER_H_MARKER_RE.match(line):
                 h_val = float(m_lh.group(1))
                 marker_h = h_val if h_val > 0.0 else None
             elif marker in _PRINT_START:
                 has_start = True
-                if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_label:
-                    saw_model_marker = True
+                if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_label or saw_model_marker:
+                    _begin_model_block()
                 else:
-                    # Bambu's executable block may begin with a Custom nozzle-load line.
+                    # The initial executable block may begin with a Custom nozzle-load line.
                     saw_preamble = True
-                in_start_block = False
             elif marker in _MACHINE_START:
                 pending_wall = False
                 has_start = True
@@ -1056,16 +1060,14 @@ def _parse_gcode_text(
                     named_objects_seen.add(obj_name)
                     named_objects.append(obj_name)
             if cmd == "EXCLUDE_OBJECT_START":
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
             continue
         if cmd == "M624":
             payload = code_part[4:].strip()
             if payload and payload not in m624_objects_seen:
                 m624_objects_seen.add(payload)
                 m624_objects.append(payload)
-            in_start_block = False
-            saw_model_marker = True
+            _begin_model_block()
             continue
         if cmd == "M625":
             continue
@@ -1117,6 +1119,7 @@ def _parse_gcode_text(
             tools.select(cmd)
             if tools.active != prior:
                 pending_wall = False
+                retracted_mm = 0.0
             continue
 
         if cmd not in ("G0", "G1", "G2", "G3"):
@@ -1128,6 +1131,11 @@ def _parse_gcode_text(
 
         nx, ny, nz, e, de = _move_endpoint(params, x, y, z, e, abs_xyz, abs_e)
         extruding = de > 1e-6
+        # A Z hop can end on the same move that restores a retraction. Track
+        # E deltas in either mode, independently of the extruder coordinate.
+        recovering = extruding and de <= retracted_mm + 1e-6
+        if de < -1e-6 or retracted_mm:
+            retracted_mm = max(0.0, retracted_mm - de)
         if extruding:
             total_e += de
             if in_flush:
@@ -1176,13 +1184,12 @@ def _parse_gcode_text(
             if not has_xy:
                 pending_wall = False
             if pending_object and has_xy:
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
                 pending_object = False
-            depositing = (nz > 0.0 or nz < -0.5) and (has_xy or abs(dz) > _MOTION_EPS)
+            depositing = (nz > 0.0 or nz < -0.5) and (has_xy or (not recovering and abs(dz) > _MOTION_EPS))
             lateral = depositing and has_xy
             if lateral and startup_label and saw_model_marker:
-                _end_startup_label()
+                _reset_feature()
             elif lateral and startup_label and not in_start_block:
                 # Compare actual lateral strokes. Resets, Z hops and stationary
                 # unretractions between them can occur in either order.
@@ -1216,7 +1223,7 @@ def _parse_gcode_text(
                             ):
                                 prior_z = round(last_startup.z, 2)
                                 unmarked_level = prior_z, layer_times.get(prior_z, 0.0), level_len.get(prior_z, 0.0)
-                            _end_startup_label()
+                            _reset_feature()
                             pending_wall = flat and startup_only and first_deposition is None and not saw_preamble
                     elif not moved_z and stroke.flat_line and last_startup.flat_line:
                         extended = last_startup.extend(stroke)
@@ -1229,8 +1236,9 @@ def _parse_gcode_text(
                 last_startup = stroke
                 reset_or_retracted = False
             if lateral and not (startup_label or in_start_block):
-                # Unlabelled deposition after the preamble still belongs to the print.
-                if saw_preamble:
+                # The first stroke outside a provisional machine block anchors
+                # the print and its heater targets, even before a feature label.
+                if saw_preamble or first_in_start_block:
                     saw_model_marker = True
                 if startup_only:
                     # Only the initial run of explicit startup moves is provisional. If its

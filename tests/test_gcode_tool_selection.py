@@ -199,3 +199,138 @@ def test_unresolved_plate_withholds_all_mass_totals_but_keeps_sibling_and_coolin
     assert bad["min_layer_time_s"] == 1 and metrics["layer_count"] == 7
     assert check(path, printer="p2s", plate=2).passed_strict
     assert not check(path, printer="p2s", plate=7).passed_strict
+
+
+WALL = "; total filament weight [g] = 6.5\nG28\nM83\nT0\nM104 S215\nG0 X80 Y80 Z.2\n; FEATURE: Outer wall\nG1 X110 E1\n"
+SHUTDOWN = "; FEATURE: Custom\n; MACHINE_END_GCODE_START\nT65535\n"
+RESUME = "; CHANGE_LAYER\n; Z_HEIGHT: 0.4\n; start printing object, unique label id: 7\n"
+RETURN = "T65535\nG1 E-.8\nG0 Z.6\nG0 X120\nG1 Z.2 E.8\n"
+START = "G28\nM83\n; MACHINE_START_GCODE\nG0 X80 Y80 Z.32\nG1 X100 E1\n; MACHINE_END_GCODE\n"
+
+
+@pytest.mark.parametrize("boundary", [
+    RESUME,
+    "; EXECUTABLE_BLOCK_END\n; EXECUTABLE_BLOCK_START\n; MACHINE_START_GCODE_END\n" + RESUME + "M624 AQAAAAAAAAA=\n",
+    "; EXECUTABLE_BLOCK_END\n; EXECUTABLE_BLOCK_START\n",
+    "; CHANGE_LAYER\n; Z_HEIGHT: 0.4\n",
+    "M624 AQAAAAAAAAA=\n",
+    "; start printing object, unique label id: 7\n",
+])
+@pytest.mark.parametrize("late", [False, True])
+def test_resumed_object_retires_custom_shutdown_before_the_first_wall(tmp_path, boundary, late):
+    path = tmp_path / "resumed.gcode"
+    wall, label = "G1 X95 E.5\n", "; FEATURE: Outer wall\n"
+    code = WALL + SHUTDOWN + boundary + "G0 Z.4\n" + (wall + label if late else label + wall) + "T0\nG1 X80 E.5\nM84\n"
+    path.write_text(code)
+    job = parse_gcode(path)
+    assert job.model_length_mm == 60 and job.nozzle_temp_c == 215
+    assert all(s.feature == "model" and s.in_model_block for s in job.segments)
+    line = code.splitlines().index(wall.strip()) + 1
+    report = check(path, printer="p2s")
+    (review,) = [f for f in report.findings if not f.ok]
+    assert review.rule == "G008" and f"line {line} " in review.message
+    assert not report.passed_strict and all(report.metrics["gcode"][k] is None for k in MASSES)
+
+
+def test_resumed_stroke_alone_sets_the_extreme_and_fails_bounds(tmp_path):
+    path = tmp_path / "outside.gcode"
+    path.write_text(WALL + SHUTDOWN + "M624 AQAAAAAAAAA=\nG1 X300 E1\nG0 X95\n;TYPE:Perimeter\nT0\nG1 X80 E1\nM84\n")
+    report = check(path, printer="p2s")
+    assert report.metrics["gcode"]["extents_mm"] == [220, 0, 0]
+    assert not report.by_check["G001"]
+    assert [f.rule for f in report.warnings if not f.ok] == ["G008"]
+
+
+@pytest.mark.parametrize("feature", ["Brim", "Skirt", "Prime tower", "Purge"])
+def test_real_non_model_moves_stay_excluded_across_object_markers(tmp_path, feature):
+    path = tmp_path / "auxiliary.gcode"
+    path.write_text(WALL + SHUTDOWN + f"; FEATURE: {feature}\n" + RESUME + "G0 Z.4\nG1 X95 E.5\nM84\n")
+    job = parse_gcode(path)
+    assert job.model_length_mm == 30 and job.filament_g == 6.5
+    assert job.segments[-1].feature == "brim" and job.unresolved_deposition is None
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("after", ["", "G1 Y110", "G2 I10 J0"])
+def test_z_return_restores_retraction_without_depositing(tmp_path, absolute, split, after):
+    path = tmp_path / "return.gcode"
+    code = WALL + RETURN
+    if absolute:
+        code = code.replace("M83", "M82").replace("E-.8", "E.2").replace("E.8", "E1")
+    if split:
+        code = code.replace("Z.2 E", "Z.2\nG1 E")
+    line = len(code.splitlines()) + 1
+    if after:
+        code += f"{after} E{2 if absolute else 1}\n"
+    path.write_text(code + "M84\n")
+    job = parse_gcode(path)
+    assert job.nozzle_temp_c == 215 and job.layer_count == 1
+    assert job.linear_moves == 1 + int(after.startswith("G1"))
+    assert job.arc_moves == int(after.startswith("G2"))
+    report = check(path, printer="p2s")
+    if after:
+        (review,) = [f for f in report.findings if not f.ok]
+        assert review.rule == "G008" and f"line {line} " in review.message and not report.passed_strict
+        assert all(report.metrics["gcode"][k] is None for k in MASSES)
+    else:
+        assert report.passed_strict and [report.metrics["gcode"][k] for k in MASSES] == [6.5, 0, 0]
+
+
+@pytest.mark.parametrize("motion", ["G1 Z.2 E.81", "G1 X125 Z.2 E.8", "G3 I10 J0 Z.2 E.8", "G1 E.8\nG1 Z.2 E.8"])
+def test_retraction_cannot_mask_extra_extrusion_or_a_printed_path(tmp_path, motion):
+    path = tmp_path / "more.gcode"
+    path.write_text(WALL + RETURN.replace("G1 Z.2 E.8", motion) + "M84\n")
+    job = parse_gcode(path)
+    assert job.unresolved_deposition is not None and job.filament_g is None
+
+
+def test_recovery_before_first_wall_does_not_establish_use_of_an_invalid_slot(tmp_path):
+    path = tmp_path / "before.gcode"
+    start = "; filament_density = 1.26,0\nG28\nM83\nM104 T0 S215\nG0 X80 Y80 Z.2\n"
+    path.write_text(start + RETURN.replace("T65535", "T1") + "T0\nG1 X110 E1\nM84\n")
+    report = check(path, printer="p2s", multicolor=True)
+    assert report.passed_strict and report.metrics["gcode"]["nozzle_temp_c"] == 215
+
+
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize(("selection", "expected"), [("T65535", None), ("T0\nM104 S215", 215)])
+def test_first_wall_after_machine_block_anchors_both_targets(tmp_path, late, selection, expected):
+    path = tmp_path / "targets.gcode"
+    label = ";TYPE:Perimeter\n"
+    moves = "G1 X95 E.5\nT1\nM104 S245\nM140 S42\n"
+    code = START + selection + "\nM140 S74\nG0 X80 Y100 Z.2\n" + (moves + label if late else label + moves)
+    path.write_text(code + "G1 X110 E.5\nM84\n")
+    for limit in (1, 100):
+        job = parse_gcode(path, max_segments=limit)
+        first = job.first_deposition
+        assert (first.x0, first.y0, first.x1, first.z) == (80, 100, 95, .2)
+        assert first.in_model_block and (job.nozzle_temp_c, job.bed_temp_c) == (expected, 74)
+    assert [s.in_model_block for s in job.segments] == [False, True, True]
+    report = check(path, printer="p1s", multicolor=True)
+    assert {f.rule for f in report.findings if not f.ok} == ({"G004", "G008"} if expected is None else {"G004"})
+
+
+@pytest.mark.parametrize(("affected", "warnings", "nozzle"), [
+    (WALL + SHUTDOWN + RESUME + "G0 Z.4\nG1 X95 E.5\n;TYPE:Perimeter\nT0\nG1 X80 E.5\n", {"G008"}, 215),
+    (WALL + RETURN, set(), 215),
+    (START + "T65535\nM140 S74\nG0 X80 Y100 Z.2\nG1 X95 E.5\nT1\nM104 S245\nM140 S42\n;TYPE:Perimeter\nG1 X110 E.5\n",
+     {"G004", "G008"}, None),
+])
+def test_resumed_plate_is_independent_of_healthy_plate(tmp_path, affected, warnings, nozzle):
+    path = tmp_path / "mixed.gcode.3mf"
+    good = WALL.replace("6.5", "8.4").replace("S215", "S226")
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("Metadata/plate_9.gcode", affected + "M84\n")
+        archive.writestr("Metadata/plate_2.gcode", good + "T65535\nM84\n")
+    report = check(path, printer="p1s")
+    assert {(f.rule, f.part) for f in report.findings if not f.ok} == {(w, f"{path.name}:plate_9") for w in warnings}
+    assert report.passed_strict == (not warnings)
+    m = report.metrics["gcode"]
+    sibling, plate = m["plates"]
+    assert m["nozzle_temp_c"] == sibling["nozzle_temp_c"] == 226 and plate["nozzle_temp_c"] == nozzle
+    assert [sibling[k] for k in MASSES] == [8.4, 0, 0]
+    assert [plate[k] for k in MASSES] == ([None] * 3 if warnings else [6.5, 0, 0])
+    assert [m[k] for k in MASSES] == ([None] * 3 if warnings else [14.9, 0, 0])
+    assert check(path, printer="p1s", plate=2).passed_strict
+    assert check(path, printer="p1s", plate=9).passed_strict == (not warnings)
