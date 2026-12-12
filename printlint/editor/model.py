@@ -130,6 +130,28 @@ def _destination(parent: Path, name: str, source: SavedDesign | None) -> Path:
     return parent / name
 
 
+def _write_export(path: Path, data: bytes, written: dict[Path, tuple[int, ...]]) -> None:
+    with path.open("xb") as stream:
+        try:
+            stream.write(data)
+            stream.flush()
+        finally:
+            created = os.fstat(stream.fileno())
+            written[path] = _stamp(created)
+
+    # Windows can report different timestamps on an open handle and a closed path.
+    # Only adopt the final stamp for the same file with the exact bytes we wrote.
+    closed = path.lstat()
+    if _stamp(closed) == written[path]:
+        return
+    if not os.path.samestat(created, closed):
+        raise OSError("The destination file was replaced while saving.")
+    with path.open("rb") as check:
+        if check.read(len(data) + 1) != data:
+            raise OSError("The destination file changed while saving.")
+    written[path] = _stamp(closed)
+
+
 def publish(preview: Preview, parent: Path, name: str, source: SavedDesign | None = None) -> SavedDesign:
     """Reserve a new directory atomically on every OS. Publish project.json last."""
     if not preview.passed or not preview.files:
@@ -150,13 +172,7 @@ def publish(preview: Preview, parent: Path, name: str, source: SavedDesign | Non
                 source.verify()
             if any(not os.path.samestat(info, path.lstat()) for path, info in directories.items()):
                 raise OSError("The destination changed while saving. Choose another name.")
-            path = root / filename
-            with path.open("xb") as stream:
-                try:
-                    stream.write(preview.files[filename])
-                    stream.flush()
-                finally:
-                    written[path] = _stamp(os.fstat(stream.fileno()))
+            _write_export(root / filename, preview.files[filename], written)
         saved = inspect_design(root)
         if not os.path.samestat(directories[root], root.lstat()) or saved.box != preview.box:
             raise OSError("The saved project was replaced. Choose another name.")

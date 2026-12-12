@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -160,6 +162,37 @@ def test_interruption_preserves_a_replaced_export(preview, tmp_path, monkeypatch
         publish(preview, tmp_path, folder.name)
     assert replaced.read_text() == "another writer's data"
     assert not (folder / "project.json").exists()
+
+
+@pytest.mark.parametrize("on_close", ["timestamp", "changed", "replaced"])
+def test_rollback_after_file_timestamps_settle_on_close(preview, tmp_path, monkeypatch, on_close):
+    folder = tmp_path / "Interrupted"
+    first = folder / "design/design.json"
+    foreign = b"x" * len(preview.files["design/design.json"])
+    original = Path.open
+
+    @contextmanager
+    def delayed_timestamp(path, mode="r", *args, **kwargs):
+        if path == folder / "design/lid.stl" and mode == "xb":
+            raise OSError("interrupted")
+        with original(path, mode, *args, **kwargs) as stream:
+            yield stream
+        if path == first and mode == "xb":
+            if on_close == "changed":
+                path.write_bytes(foreign)
+            elif on_close == "replaced":
+                path.rename(tmp_path / "Moved")
+                path.write_bytes(preview.files["design/design.json"])
+            # Windows can finalize the last-write time only when the writer closes.
+            os.utime(path, (1_000_000_000, 1_000_000_000))
+
+    monkeypatch.setattr(Path, "open", delayed_timestamp)
+    with pytest.raises(OSError, match="interrupted" if on_close == "timestamp" else on_close):
+        publish(preview, tmp_path, folder.name)
+    if on_close == "timestamp":
+        assert not folder.exists()
+    else:
+        assert first.read_bytes() == (foreign if on_close == "changed" else preview.files["design/design.json"])
 
 
 def test_source_changes_mid_revision(preview, tmp_path, monkeypatch):
