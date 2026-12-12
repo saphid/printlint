@@ -6,6 +6,8 @@ import json
 import zipfile
 from pathlib import Path
 
+import pytest
+
 from printlint import check, check_gcode, inspect_target, parse_gcode
 from printlint.cli import main as cli_main
 from printlint.mcp_server import call_tool
@@ -338,6 +340,40 @@ def test_ams_aware_g006_autodetect_and_flags(tmp_path):
 
 
 # --- 4. Slicer / profile drift (G008) --------------------------------------
+
+
+@pytest.mark.parametrize("missing", [1, 2])
+def test_indexed_slice_metadata_cannot_override_another_plate(tmp_path, missing):
+    present = 3 - missing
+    header = ["; printer_model = Bambu Lab P1S", "; nozzle_diameter = 0.6"]
+    plates = {
+        f"Metadata/plate_{present}.gcode": _make_box_gcode(),
+        f"Metadata/plate_{missing}.gcode": _make_box_gcode(header_comments=header),
+    }
+    xml = (
+        f'<config><plate><metadata key="index" value="{present}"/>'
+        '<metadata key="printer_model_id" value="N1"/><metadata key="nozzle_diameters" value="0.4"/></plate></config>'
+    )
+    archive = _write_3mf(tmp_path / "pair.gcode.3mf", plates, slice_info_xml=xml)
+    assert not parse_gcode(archive, plate=missing).slice_info_present
+    assert check(archive, printer="a1mini", nozzle_mm=0.4, plate=present).passed_strict
+    for selection in (None, missing):
+        report = check(archive, printer="a1mini", nozzle_mm=0.4, plate=selection)
+        errors = [row for row in report.errors if row.rule == "G008"]
+        assert len(errors) == 2 and all(row.part.endswith(f":plate_{missing}") for row in errors)
+        assert any("P1S" in row.message for row in errors)
+        assert any("0.6" in row.message for row in errors)
+
+
+@pytest.mark.parametrize("metadata", [((2, "C12"), (1, "N1")), ((None, "N1"), (None, "C12")), ((2, "C12"), (None, "N1"))])
+def test_slice_records_follow_indices_before_positional_fallback(tmp_path, metadata):
+    records = []
+    for index, model in metadata:
+        key = f'<metadata key="index" value="{index}"/>' if index is not None else ""
+        records.append(f'<plate>{key}<metadata key="printer_model_id" value="{model}"/></plate>')
+    plates = {f"Metadata/plate_{number}.gcode": _make_box_gcode() for number in (2, 1)}
+    archive = _write_3mf(tmp_path / "pair.gcode.3mf", plates, slice_info_xml="<config>" + "".join(records) + "</config>")
+    assert [parse_gcode(archive, plate=number).printer_model_id for number in (1, 2)] == ["N1", "C12"]
 
 
 def test_g008_printer_mismatch_dropped_id_nozzle_and_material_drift(tmp_path):

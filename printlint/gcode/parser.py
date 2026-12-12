@@ -1252,8 +1252,9 @@ def parse_gcode_plates(
             if not gcode_members:
                 raise ValueError(f"{p.name}: no .gcode entry inside .gcode.3mf archive")
             all_members = gcode_members
+            numbers = dict(zip(all_members, _member_plate_numbers(all_members), strict=True))
             if plate is not None:
-                gcode_members = [m for m, n in zip(all_members, _member_plate_numbers(all_members), strict=True) if n == plate]
+                gcode_members = [member for member in all_members if numbers[member] == plate]
 
             declared_total = sum(zf.getinfo(m).file_size for m in gcode_members)
             if declared_total > max_total_bytes:
@@ -1264,13 +1265,16 @@ def parse_gcode_plates(
 
             lower_map = {n.lower(): n for n in names}
             slice_by_idx: dict[int, _SlicePlateMeta] = {}
-            slice_ordered: list[_SlicePlateMeta] = []
             slice_name = lower_map.get("metadata/slice_info.config")
             if slice_name is not None:
                 raw_slice = _read_zip_member_limited(
                     zf, slice_name, max_meta_bytes, p.name, max_meta_bytes, "slice_info.config"
                 )
                 slice_by_idx, slice_ordered = _parse_slice_info_xml(raw_slice)
+                unmatched = [number for number in numbers.values() if number not in slice_by_idx]
+                unindexed = [record for record in slice_ordered if record.index is None]
+                if len(unmatched) == len(unindexed):
+                    slice_by_idx.update(zip(unmatched, unindexed, strict=True))
 
             proj_meta: _ProjectMeta | None = None
             proj_name = lower_map.get("metadata/project_settings.config")
@@ -1283,16 +1287,8 @@ def parse_gcode_plates(
             gcode_budget = max_total_bytes
             plates: list[GcodeAnalysis] = []
             for member in gcode_members:
-                pos = all_members.index(member)
                 plate_label = Path(member).stem
-                p_idx = _plate_index_from_name(member)
-                p_meta: _SlicePlateMeta | None = None
-                if p_idx is not None and p_idx in slice_by_idx:
-                    p_meta = slice_by_idx[p_idx]
-                elif pos < len(slice_ordered):
-                    p_meta = slice_ordered[pos]
-                elif len(slice_ordered) == 1:
-                    p_meta = slice_ordered[0]
+                p_meta = slice_by_idx.get(numbers[member])
 
                 raw_gcode = _read_zip_member_limited(
                     zf, member, gcode_budget, p.name, max_total_bytes, f"decompressed G-code ({plate_label})"
