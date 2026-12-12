@@ -102,13 +102,13 @@ def test_sliding_face_touch_and_positive_interference(frame, shift):
     assert not tiny.ok and tiny.hint["instance"] == 6 and tiny.value != 0
 
 
-def _slide_past_bar(root, corner, shift, angles, center, *, seat=-2, travel=10):
+def _slide_past_bar(root, corner, shift, angles, center, *, seat=-2, travel=10, drift=(0, 0)):
     bar = trimesh.creation.box(bounds=[corner, np.add(corner, (12, 12, 4))])
     obstacle = Instance("bar.obj", (shift, 0, 0), angles)
     sub = Submission(root, (Part("bar.obj", role="bar"),), 0, (obstacle,))
     return _probe(
         Context(GLUED, sub, {"bar.obj": bar}),
-        size_mm=[2, 2, 2], seated_center_mm=[*center, seat], incoming_offset_mm=[0, 0, travel], already_in_place=["bar"],
+        size_mm=[2, 2, 2], seated_center_mm=[*center, seat], incoming_offset_mm=[*drift, travel], already_in_place=["bar"],
     )
 
 
@@ -142,9 +142,67 @@ def test_rotated_edge_contact_at_y_five(tmp_path, angles):
     assert not tiny.ok and tiny.hint["instance"] == 0
 
 
+@pytest.mark.parametrize("angles", [(0, 0, 30), (180, 180, -150)])
+def test_rotated_face_contact_at_local_x_four(tmp_path, angles):
+    """At (0, 8) the cube reaches local X = (√3 X + Y)/2 = 4 inside the face."""
+
+    def slide(y):
+        return _slide_past_bar(tmp_path, (4, 0, 0), 0, angles, (-1, y))
+
+    assert slide(7).ok and slide(7 - 1 / 64).ok and slide(math.nextafter(7, -math.inf)).ok
+    tiny = slide(math.nextafter(7, math.inf))
+    assert not tiny.ok and tiny.hint["surface_interval_mm"] == [3, 9]
+    bite = slide(7 + 1 / 64)
+    assert not bite.ok and bite.value == pytest.approx(1 / (math.sqrt(3) * 64**2))
+
+
+def test_diagonal_witness_on_the_rotated_face(tmp_path):
+    # The cube clears the face when the remaining offset adds 1 to √3 X + Y.
+    root = math.sqrt(3)
+    hit = _slide_past_bar(tmp_path, (4, 0, 0), 0, (0, 0, 30), (-1, 6), drift=(1, root))
+    length = math.hypot(1, root, 10)
+    enter, leave = 0.3 * length, (1 - 1 / (2 * root)) * length
+    assert not hit.ok and hit.hint["surface_interval_mm"] == pytest.approx([enter, leave])
+    assert hit.hint["witness_travel_mm"] == pytest.approx((enter + leave) / 2)
+    x, y, z = hit.location
+    assert root * x + y == pytest.approx(8) and 0 < z < 4
+
+
+@pytest.mark.parametrize("angles", [(0, 90, 0), (15, 90, 15), (17.25, -90, -17.25)])
+@pytest.mark.parametrize("shift, contact, intrusion", [(0, 3, math.nextafter(3, math.inf)), (-16, 0, -(2**-124))])
+def test_dependent_outer_turns_at_vertical_pitch(tmp_path, angles, shift, contact, intrusion):
+    """The outer turns cancel. The bar occupies 4 ≤ Y ≤ 15 or, shifted, −12 ≤ Y ≤ −1."""
+    bar = trimesh.creation.box(bounds=[[0, 4, 0], [13, 15, 5]])
+    pose = Instance("bar.obj", (0, shift, 0), angles)
+    sub = Submission(tmp_path, (Part("bar.obj", role="bar"),), 0, (pose,))
+    ctx = Context(GLUED, sub, {"bar.obj": bar})
+    sign = 1 if angles[1] == 90 else -1
+
+    def slide(y):
+        return _probe(
+            ctx, size_mm=[2, 2, 2], seated_center_mm=[2 * sign, y, -16 * sign],
+            incoming_offset_mm=[0, 0, 20 * sign], already_in_place=["bar"],
+        )
+
+    assert slide(contact).ok
+    hit = slide(intrusion)
+    assert not hit.ok and hit.hint["surface_interval_mm"] == [3, 18]
+    bite = slide(contact + math.copysign(1 / 64, intrusion - contact))
+    assert not bite.ok and bite.value == pytest.approx(1 / 16)
+
+
+def test_vertical_pitch_keeps_a_one_step_difference_between_outer_turns(tmp_path):
+    def slide(yaw):
+        return _slide_past_bar(tmp_path, (0, 4, 0), 0, (15, 90, yaw), (2, 3), seat=-16, travel=20)
+
+    assert slide(math.nextafter(15, math.inf)).ok
+    hit = slide(math.nextafter(15, -math.inf))
+    assert not hit.ok and hit.hint["instance"] == 0
+
+
 @pytest.mark.parametrize(
     "yaw, left, shift, center, blocked_above",
-    [(45, 0, 10, (5, 3), True), (30, 10, 0, (9, 4), False), (30, -8, 0, (-7, -5), True)],
+    [(45, 0, 10, (5, 3), True), (30, 10, 0, (9, 4), False), (30, -8, 0, (-7, -5), True), (30, 4, 0, (-1, 7), True)],
 )
 def test_adjacent_angles_do_not_snap_to_contact(tmp_path, yaw, left, shift, center, blocked_above):
     for direction, blocked in [(math.inf, blocked_above), (-math.inf, not blocked_above)]:
@@ -172,10 +230,10 @@ def test_first_representable_position_inside_a_rotated_edge(tmp_path, yaw, left,
 
 @pytest.mark.parametrize(
     "angle,corner,center_y,minimum_x",
-    [(45, (0, -8, 0), -6, -4), (45, (0, 8, 0), 6, 4), (30, (-2, 0, 4), -2, 0), (30, (2, 0, -4), 2, 0)],
+    [(45, (0, -8, 0), -6, -4), (45, (0, 8, 0), 6, 4), (30, (-2, 0, 4), -2, 0), (30, (2, 0, -4), 2, 0), (15, (0, 0, 8), -2, 2)],
 )
 def test_contact_after_two_turns(tmp_path, angle, corner, center_y, minimum_x):
-    """At 45° X = u/√2 + (v + w)/2. At 30° X = (√3 (2u + w) + v)/4."""
+    """At 45° X = u/√2 + (v + w)/2. At 30° X = (√3 (2u + w) + v)/4. At 15° the corner has X = w/4."""
 
     def slide(center_x):
         return _slide_past_bar(tmp_path, corner, 0, (angle, angle, 0), (center_x, center_y), seat=-20, travel=40)
@@ -350,6 +408,7 @@ def test_unknown_roles_and_incomplete_or_bad_members_fail_closed(frame):
         (*original.instances, original.instances[0]),
         (*original.instances, Instance("absent.obj")),
         (original.instances[1], *original.instances[1:]),
+        (replace(original.instances[1], rotate_deg=(180, 180, 180)), *original.instances[1:]),
     ):
         hit = _probe(replace(frame, sub=replace(original, instances=instances)), already_in_place=["rail", "jamb", "ledge"])
         assert not hit.ok and hit.fix and hit.location is None

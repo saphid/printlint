@@ -59,10 +59,11 @@ Contact is allowed. Any positive overlap blocks insertion. The limits are
 256 placements and 500,000 selected triangles counting copies.
 
 The check uses the parsed binary coordinates without a clearance allowance.
-It keeps shared factors in 30° and 45° turns through rotation, then uses
-128 fractional bits for irrational factors. If a nonzero turn is too small
-to distinguish its cosine from 1 at that precision, the check reports an
-error. An overlap still blocks insertion when its volume is too small to measure.
+At ±90° pitch it combines the outer turns first. Multiples of 15° use exact
+arithmetic through the contact test. Other turns use 128 fractional bits
+for sine and cosine. If a nonzero residual turn is too small to distinguish
+its cosine from 1 at that precision, the check reports an error. An overlap
+still blocks insertion when its volume is too small to measure.
 
 Use `--json` or the MCP `printlint_check` tool with the same `target` and
 `brief` paths. For each blocker, `hint.surface_interval_mm` gives the first
