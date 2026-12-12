@@ -1,4 +1,4 @@
-"""Editable, local two-piece box projects."""
+"""Editable, local two-piece designs."""
 
 from .box import Box, load_design, parse_request
 from .project import generate

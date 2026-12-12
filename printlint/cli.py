@@ -145,10 +145,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--version", action="version", version=f"printlint {__version__}")
     sp = ap.add_subparsers(dest="cmd", required=True)
 
-    maker = sp.add_parser("project", help="create, revise or resume a local box and lid",
-                          epilog='Start: printlint project box "box with lid inside 80x50x25 mm" --printer mk4')
+    maker = sp.add_parser("project", help="create, revise or resume a fitted box or Folio media case",
+                          epilog='Start: printlint project box "box with lid inside 80x50x25 mm" --printer mk4, or printlint project media --design folio')
     maker.add_argument("target", help="new project folder, or existing folder to resume")
-    maker.add_argument("request", nargs="?", help="box with lid inside LENGTH x WIDTH x HEIGHT mm")
+    maker.add_argument("request", nargs="?", help="box with lid inside LENGTH x WIDTH x HEIGHT mm, or sliding case for 4 SD cards, 4 microSD cards and 2 USB-C drives")
+    maker.add_argument("--design", choices=["folio"], action=_ProjectOption, help="Folio: fixed 4 SD / 4 microSD / 2 USB-C, P1S/PETG vendor handoff")
+    maker.add_argument("--sd-push", type=float, action=_ProjectOption, help="Folio SD push opening diameter in mm (15–18)")
+    maker.add_argument("--rail-gap", type=float, action=_ProjectOption, help="Folio horizontal gap per rail in mm (0.38–0.55)")
     maker.add_argument("--from", action=_ProjectOption, dest="source", help="revise another project's parameters into a new folder")
     maker.add_argument("--printer", action=_ProjectOption, choices=sorted(PRINTER_PROFILES), help="geometry profile (default generic; saved profile on revision)")
     maker.add_argument("--preset", action=_ProjectOption, choices=[PRESET], help=f"slice locally: {DESCRIPTION}")
@@ -336,9 +339,16 @@ def _cmd_project(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2, allow_nan=False))
     else:
         design, operator = result["design"], result["operator"]
-        print(f"{result['status']} · {design['printer']} / PLA · open {result['page']}")
-        print(f"Closed inside {dimensions(design['inside_mm'])} · outside {dimensions(result['outside_mm'])}")
-        print(f"Wall {design['wall_mm']:g} mm · gap {design['clearance_mm']:g} mm per side · engagement {design['engagement_mm']:g} mm · no latch")
+        print(f"{result['status']} · {design['printer']} / {design.get('material', 'pla').upper()} · open {result['page']}")
+        if design["schema"] == "printlint.folio":
+            slide = result["loaded_fit"]["slide"]
+            print(f"Folio · closed {dimensions(result['outside_mm'])} · 1 tray and 1 sliding lid · {result['mass_g']:g} g geometry estimate / 90 g")
+            print(" · ".join(f"{item['count']} {name} {dimensions(item['size_mm'])}" for name, item in design["items"].items()))
+            print(f"SD push Ø{design['sd_push_mm']:g} mm · rail gap {design['rail_gap_mm']:g} mm per side · no latch")
+            print(f"Virtual slide {slide['travel_mm']:g} mm · tray gap {slide['tray']['gap_mm']:.2f} mm · item gap {slide['items']['gap_mm']:.2f} mm")
+        else:
+            print(f"Closed inside {dimensions(design['inside_mm'])} · outside {dimensions(result['outside_mm'])}")
+            print(f"Wall {design['wall_mm']:g} mm · gap {design['clearance_mm']:g} mm per side · engagement {design['engagement_mm']:g} mm · no latch")
         for item in result["checks"]:
             if not item["ok"]:
                 print(f"{item['rule']}: {item['message']}")
