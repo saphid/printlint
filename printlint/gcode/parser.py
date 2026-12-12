@@ -18,7 +18,9 @@ import numpy as np
 
 from .metadata import (
     _EXCLUDE_OBJ_NAME_RE,
+    _FILAMENT_DENSITY_RE,
     _FILAMENT_TYPE_RE,
+    _FILAMENT_USAGE_RE,
     _FILAMENT_USED_G_RE,
     _NOZZLE_DIAM_RE,
     _PRINTER_MODEL_ID_RE,
@@ -30,6 +32,8 @@ from .metadata import (
     _TOTAL_FILAMENT_G_RE,
     _aggregate_filaments,
     _clean_meta_str,
+    _filament_values,
+    _invalid_density_slots,
     _is_filament_used,
     _parse_duration_s,
     _parse_first_float,
@@ -158,6 +162,7 @@ class GcodeAnalysis:
     first_deposition: ToolpathSegment | None = None
     from_multi_plate: bool = False
     plate_number: int = 1
+    invalid_density_slots: tuple[int, ...] = ()
 
     def _filament_g_per_mm(self) -> float:
         dens = _first_cfg_float(self.slicer_config.get("filament_density")) or 1.24
@@ -165,11 +170,15 @@ class GcodeAnalysis:
         return math.pi * (0.5 * dia) ** 2 * dens / 1000.0
 
     @property
-    def flush_g(self) -> float:
+    def flush_g(self) -> float | None:
+        if self.invalid_density_slots:
+            return None
         return round(self.flush_mm * self._filament_g_per_mm(), 2)
 
     @property
-    def prime_tower_g(self) -> float:
+    def prime_tower_g(self) -> float | None:
+        if self.invalid_density_slots:
+            return None
         return round(self.prime_tower_mm * self._filament_g_per_mm(), 2)
 
     @property
@@ -532,6 +541,9 @@ def _parse_gcode_text(
     total_filament_g: float | None = None
     header_filament_weights: list[float] = []
     header_filament_types: list[str] = []
+    invalid_density = set(project_meta.invalid_density_slots) if project_meta else set()
+    used_slots: set[int] = set()
+    depositing_tools: set[int | None] = set()
     header_printer_model: str | None = None
     header_printer_model_id: str | None = None
     header_printer_settings_id: str | None = None
@@ -628,6 +640,12 @@ def _parse_gcode_text(
                 continue
             has_kv = (":" in line) or ("=" in line)
             if has_kv:
+                if density := _FILAMENT_DENSITY_RE.match(line):
+                    invalid_density.update(_invalid_density_slots(density[1]))
+                if usage := _FILAMENT_USAGE_RE.match(line):
+                    values = _filament_values(usage[1])
+                    if len(values) > 1:
+                        used_slots.update(slot for slot, value in enumerate(values, 1) if (_try_float(value) or 0) > 0)
                 m_tg = _TOTAL_FILAMENT_G_RE.search(line)
                 if m_tg:
                     t_vals = [
@@ -945,6 +963,8 @@ def _parse_gcode_text(
                         np_overflow = True
 
             if (nz > 0.0 or nz < -0.5) and (xy_dist > 0.0 or dz != 0.0):
+                if not in_start_block:
+                    depositing_tools.add(current_tool)
                 if cmd in ("G2", "G3"):
                     arc_moves += 1
                 else:
@@ -1066,7 +1086,24 @@ def _parse_gcode_text(
             fil_weights = [f["used_g"] for f in plate_meta.filaments if f.get("used_g") is not None]
             if fil_weights:
                 filament_g = round(sum(fil_weights), 2)
-    if filament_g is None and total_e > 0:
+    plate_filaments = plate_meta.filaments if plate_meta else ()
+    for filament in plate_filaments:
+        slot_id = filament.get("id") or ""
+        if re.fullmatch(r"[0-9]{1,3}", slot_id) and (
+            (filament.get("used_m") or 0) > 0
+            or (filament.get("used_g") or 0) > 0
+            or filament.get("used_for_object")
+            or filament.get("used_for_support")
+            or (len(plate_filaments) == 1 and depositing_tools == {None} and not used_slots)
+        ):
+            used_slots.add(int(slot_id))
+    if not plate_filaments and not used_slots and None in depositing_tools:
+        used_slots.add(1)
+    used_slots.update(tool + 1 for tool in depositing_tools if tool is not None)
+    invalid_used = tuple(sorted(invalid_density & used_slots))
+    if invalid_used:
+        filament_g = None
+    elif filament_g is None and total_e > 0:
         filament_g = round((total_e * 2.4053 / 1000.0) * 1.24, 2)
 
     if print_time_s is None and plate_meta is not None and plate_meta.prediction_s is not None:
@@ -1183,6 +1220,7 @@ def _parse_gcode_text(
         segments=segments,
         object_names=object_names,
         slicer_config=dict(slicer_cfg),
+        invalid_density_slots=invalid_used,
         flush_mm=round(flush_e, 2),
         prime_tower_mm=round(prime_e, 2),
         brim_segments=tuple(brim_segs),
@@ -1353,6 +1391,7 @@ def parse_gcode(path: str | Path, *, max_segments: int = 1_000_000, plate: int |
         return plates[0]
 
     fil_vals = [pl.filament_g for pl in plates if pl.filament_g is not None]
+    invalid_used = tuple(sorted({slot for pl in plates for slot in pl.invalid_density_slots}))
     time_vals = [pl.print_time_s for pl in plates if pl.print_time_s is not None]
     nozzle_temps = [pl.nozzle_temp_c for pl in plates if pl.nozzle_temp_c is not None]
     bed_temps = [pl.bed_temp_c for pl in plates if pl.bed_temp_c is not None]
@@ -1395,7 +1434,8 @@ def parse_gcode(path: str | Path, *, max_segments: int = 1_000_000, plate: int |
 
     return GcodeAnalysis(
         source=p.name,
-        filament_g=round(sum(fil_vals), 2) if fil_vals else None,
+        filament_g=round(sum(fil_vals), 2) if fil_vals and not invalid_used else None,
+        invalid_density_slots=invalid_used,
         print_time_s=round(sum(time_vals), 1) if time_vals else None,
         layer_count=sum(pl.layer_count for pl in plates),
         layer_height_mm=next((pl.layer_height_mm for pl in plates if pl.layer_height_mm is not None), None),

@@ -599,11 +599,31 @@ def _check_single_plate(
             analysis.printer_settings_id,
             analysis.nozzle_diameter_mm is not None,
             analysis.declared_filament_types,
+            analysis.invalid_density_slots,
             analysis.slice_info_present,
         )
     )
     if has_drift_meta:
         g008_issues = 0
+        if analysis.invalid_density_slots:
+            slots = ", ".join(map(str, analysis.invalid_density_slots))
+            label = "slot" if len(analysis.invalid_density_slots) == 1 else "slots"
+            findings.append(
+                Finding(
+                    "G008",
+                    False,
+                    f"invalid filament_density for used filament {label} {slots}; mass unavailable",
+                    src,
+                    severity="error",
+                    tier=2,
+                    plain=(
+                        f"The slice reports an invalid density for filament {label} {slots} used on this plate."
+                        " Density must be a positive, finite number. Filament and waste mass are unavailable."
+                    ),
+                    fix="Reload the inherited printer and filament presets, check the filament density, and slice again.",
+                )
+            )
+            g008_issues += 1
         active_printer = (profile.printer.base or profile.printer.name).lower()
         detected_printer = _normalize_printer_model(
             analysis.printer_model_id,
