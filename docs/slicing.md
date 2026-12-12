@@ -30,7 +30,7 @@ The command prints the manifest as JSON for both retained outcomes. `--timeout-s
 | 1 | Export failed | Read stderr. Correct the input, installation, or destination. No new completed job was published. |
 | 2 | Invalid command | Check the required arguments. |
 
-The reference base and lid currently return `review-required`: G007 flags the unmodified MK4 startup purge. The baseline parser also counts a spurious lid layer and reports the leveling preheat as the nozzle temperature ([#36](https://github.com/saphid/printlint/issues/36)). The exporter preserves the findings and metrics. It does not edit G-code, infer corrected values, or waive warnings.
+On the standalone export branch, the reference base and lid return `review-required`: G007 flags the unmodified MK4 startup purge. The baseline parser also counts an extra lid layer and reports the 170 °C leveling preheat. With the [startup readback correction](https://github.com/saphid/printlint/pull/39), both jobs return `verified` with 135 and 50 model layers respectively, and 215 °C nozzle and 60 °C bed targets. The exporter preserves the installed parser's findings and metrics. It does not edit G-code or waive warnings.
 
 ## Python API
 
@@ -52,6 +52,11 @@ print(manifest["status"], manifest["estimates"])
 ```
 
 `export_stl(source, destination, *, printer, machine, process, filament, timeout_s=120)` accepts strings or `Path` objects for both paths. It returns the JSON-compatible manifest dictionary. `SliceError` is a `ValueError`. It covers invalid geometry, missing or incompatible presets or engine, timeouts, invalid output, failed ordinary readback, rendering failures, and publication errors. Missing identity evidence is unknown; contradictory evidence is a mismatch. Both block publication.
+
+Two export checks run even if ordinary and strict readback pass. A failure raises `SliceError` (exit 1) and publishes **no job**, not even a `review-required` job:
+
+- `evidence.first_model_targets` records `nozzle_c` and `bed_c` at the first model extrusion. This single-tool MK4 check requires active commands for the preset's 215 °C nozzle and 60 °C bed. Configuration comments alone cannot supply a target. Leveling, priming, later changes, and shutdown are not the first model extrusion. These are commanded targets, not sensor readings.
+- `evidence.geometry` compares `input_extents_mm` to `model_span_and_top_mm`: X and Y centerline spans and the highest deposited model Z, in millimeters. Translation to the bed center does not affect spans. The check excludes travel, purge, brim, and support paths. It allows one line width at each lateral edge (1 mm total per axis) and one layer (0.2 mm) in Z. It catches gross losses such as a missing upright or shelf. Matching bounds do not prove that internal features, clearances, or dimensions survived slicing.
 
 ## Job files and reuse
 

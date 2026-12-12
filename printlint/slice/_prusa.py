@@ -29,6 +29,11 @@ IDENTITY = {
     "fill_density": "15%",
     "infill_speed": "120",
     "temperature": "215",
+    "first_layer_temperature": "215",
+    "bed_temperature": "60",
+    "first_layer_bed_temperature": "60",
+    "first_layer_extrusion_width": "0.5",
+    "external_perimeter_extrusion_width": "0.45",
     "binary_gcode": "0",
 }
 

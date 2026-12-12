@@ -34,6 +34,11 @@ CONFIG = b"""; prusaslicer_config = begin
 ; fill_density = 15%
 ; infill_speed = 120
 ; temperature = 215
+; first_layer_temperature = 215
+; bed_temperature = 60
+; first_layer_bed_temperature = 60
+; first_layer_extrusion_width = 0.5
+; external_perimeter_extrusion_width = 0.45
 ; printer_settings_id =
 ; print_settings_id =
 ; filament_settings_id = ""
@@ -73,6 +78,11 @@ inherits = *speed*; *density*
 filament_type = PLA
 filament_vendor = Prusa Polymers
 temperature = 215
+first_layer_temperature = 215
+bed_temperature = 60
+first_layer_bed_temperature = 60
+first_layer_extrusion_width = 0.5
+external_perimeter_extrusion_width = 0.45
 [filament:Other]
 post_process = never-run
 """
@@ -134,6 +144,8 @@ def test_export_persists_unchanged_job_and_proof(tmp_path, source, engine):
     assert manifest["input_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     assert manifest["preset"]["machine"] == SELECTION["machine"]
     assert manifest["evidence"]["settings"]["printer_settings_id"] == ""
+    assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": 215, "bed_c": 60}
+    assert manifest["evidence"]["geometry"]["model_span_and_top_mm"] == pytest.approx([20, 20, 1.2])
     assert manifest["estimates"]["filament_g"] == 1.2
     assert (destination / "job.gcode").read_bytes() == engine["output"]
     assert json.loads((destination / "readback.json").read_bytes())["passed_strict"]
@@ -152,6 +164,51 @@ def test_warning_is_not_verified(tmp_path, source, engine):
     assert export_stl(source, destination, **SELECTION)["status"] == "review-required"
     report = json.loads((destination / "readback.json").read_bytes())
     assert report["passed"] and not report["passed_strict"] and report["warnings"] > 0
+
+
+@pytest.mark.parametrize(("commands", "reason"), [
+    (b"M140 S60\nM104 S215\nM109 S260", "nozzle target mismatch"),
+    (b"M140 S60\nM104 S215\nM190 S75", "bed target mismatch"),
+    (b"M140 S60\nM104 S215\nM109 S0", "nozzle target mismatch"),
+    (b"M140 S60\nM104 S215\nM190 S0", "bed target mismatch"),
+    (b"M140 S60\nM104 T0 S170", "nozzle target mismatch"),
+    (b"M140 S60", "Unknown first model nozzle"),
+    (b"M104 S215", "Unknown first model bed"),
+    (b"", "Unknown first model nozzle"),
+    (b"M140 S60\nM104 T1 S215", "Unknown heater target"),
+])
+def test_active_targets_required_even_with_correct_preset(tmp_path, source, engine, commands, reason):
+    data = engine["output"].replace(b"M140 S60\nM104 S215", commands)
+    engine["output"] = data.replace(b"G1 X50 Y50 E1", b"M104 S215\nM140 S60\nG1 X50 Y50 E1", 1)
+    with pytest.raises(SliceError, match=reason):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
+
+
+def test_wait_targets_supersede_preheat_before_first_model_move(tmp_path, source, engine):
+    data = engine["output"].replace(b"M140 S60\nM104 S215", b"M140 S40\nM104 T0 S170\nM109 T0 R170")
+    first = b"G1 X50 Y30 E1 F300"
+    engine["output"] = data.replace(first, b"G1 E1\nG1 X30 Y30 E1\nM109 T0 R215\nM190 R60\n" + first + b"\nM104 S220\nM140 S65", 1)
+    manifest = export_stl(source, tmp_path / "job", **SELECTION)
+    assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": 215, "bed_c": 60}
+
+
+@pytest.mark.parametrize(("old", "new", "axis"), [(b"X50", b"X35", "X"), (b"Y50", b"Y35", "Y")])
+def test_model_span_ignores_non_model_moves(tmp_path, source, engine, old, new, axis):
+    data = engine["output"].replace(old, new)
+    data = data.replace(b";Z:0.2", b";TYPE:Skirt/Brim\nG0 X30 Y30 Z0.2\nG1 X50 Y50 E1\n;Z:0.2", 1)
+    engine["output"] = data
+    with pytest.raises(SliceError, match=f"Model {axis} mismatch"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
+
+
+def test_lost_top_layers_do_not_publish(tmp_path, source, engine):
+    data = engine["output"]
+    engine["output"] = data.partition(b";Z:1.0")[0] + b"M104 S0" + data.partition(b"M104 S0")[2]
+    with pytest.raises(SliceError, match="Model Z mismatch"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
 
 
 @pytest.mark.parametrize(("old", "new", "reason"), [
@@ -291,14 +348,38 @@ def test_existing_paths_are_not_replaced(tmp_path, source):
     assert link.is_symlink() and not link.exists()
 
 
-def test_local_prusaslicer_export(tmp_path, source):
+@pytest.fixture
+def local_prusaslicer():
     if not _prusa.ENGINE.is_file() or not _prusa.BUNDLE.is_file():
         pytest.skip("Qualified PrusaSlicer installation not present")
     if hashlib.sha256(_prusa.BUNDLE.read_bytes()).hexdigest() != _prusa.BUNDLE_SHA256:
         pytest.skip("Different vendor bundle")
+
+
+def test_local_prusaslicer_export(tmp_path, source, local_prusaslicer):
     destination = tmp_path / "job"
     manifest = export_stl(source, destination, **SELECTION)
     assert (destination / "job.gcode").read_bytes().startswith(b"; generated by PrusaSlicer 2.7.2 ")
     assert manifest["artifacts"]["preset.ini"] == "e604ba3ec64d796053d09556c09d33240fc14d1d37d6c4d1ee9b446874c73273"
     assert manifest["evidence"]["settings"]["printer_model"] == "MK4"
     assert json.loads((destination / "readback.json").read_bytes())["passed"]
+
+
+@pytest.mark.parametrize(("dimensions", "axis"), [((15, 0.1, 20), "Z"), ((55, 0.1, 1), "X"), ((0.1, 55, 1), "Y")])
+def test_real_lost_fin_blocks_publication(tmp_path, source, local_prusaslicer, dimensions, axis):
+    block = trimesh.creation.box(extents=[20, 20, 2]).apply_translation([0, 0, 1])
+    fin = trimesh.creation.box(extents=dimensions).apply_translation([0, 0, dimensions[2] / 2])
+    block.union(fin).export(source)
+    with pytest.raises(SliceError, match=f"Model {axis} mismatch"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
+
+
+def test_real_thick_fin_and_quantized_height(tmp_path, source, local_prusaslicer):
+    block = trimesh.creation.box(extents=[20, 20, 2]).apply_translation([0, 0, 1])
+    fin = trimesh.creation.box(extents=[15, 1, 20.09]).apply_translation([0, 0, 10.045])
+    block.union(fin).apply_translation([90, -72, 0]).export(source)
+    manifest = export_stl(source, tmp_path / "job", **SELECTION)
+    geometry = manifest["evidence"]["geometry"]
+    assert geometry["input_extents_mm"] == pytest.approx([20, 20, 20.09])
+    assert geometry["model_span_and_top_mm"] == pytest.approx([19.55, 19.55, 20], abs=0.02)
