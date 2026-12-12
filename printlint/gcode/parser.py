@@ -913,17 +913,15 @@ def _parse_gcode_text(
 
             # Ramps that stay inside the current marker layer (scarf seams) are planar-layer moves.
             in_layer_ramp = _in_marker_layer(z) and _in_marker_layer(nz)
-            startup_purge = (
+            mk4_startup_purge = (
                 not saw_model_marker
                 and seg_seen == 0
                 and (in_start_block or startup_label)
                 and cmd in ("G0", "G1")
-                and y == ny < -1.0
-                and nx > x
-                and z > 1.0
-                and 0.0 < nz <= 0.65
+                and (x, y, z) == (0.0, -4.0, 15.0)
+                and (nx, ny, nz) == (15.0, -4.0, 0.2)
             )
-            if abs(dz) > 1e-4 and xy_dist > 1e-3 and (nz > 0.0 or z > 0.0) and not in_layer_ramp and not startup_purge:
+            if abs(dz) > 1e-4 and xy_dist > 1e-3 and (nz > 0.0 or z > 0.0) and not in_layer_ramp and not mk4_startup_purge:
                 non_planar_moves += 1
                 abs_dz = abs(dz)
                 if abs_dz > max_non_planar_dz:
