@@ -18,6 +18,56 @@ The views show geometry, not toolpaths. Quantities come from `parts`, not the
 number of bodies or assembly instances. Use the design's own instructions for
 joint details, hardware placement and any unspecified assembly order.
 
+## Check a straight insertion before joining the frame
+
+A 78 × 48 × 8 mm display blank fits in the [example frame](../examples/insertion).
+Both end positions are clear. A corner projecting 13 mm into the opening
+blocks the blank on the way down. From the repository root, compare the two
+orders on the same seven printed pieces.
+
+```sh
+printlint check examples/insertion --brief examples/insertion/glued.toml --strict --details
+printlint check examples/insertion --brief examples/insertion/insert-first.toml --strict
+```
+
+The first command exits 1. Corner instance 6 blocks travel between 19 and
+29 mm. At 24 mm the overlap is 288 mm³ near (7, 7, 12) mm. The second exits
+0 because the corner goes on later. Check that later operation separately.
+
+```toml
+[[probes]]
+type = "insertion_path"
+size_mm = [78, 48, 8]
+seated_center_mm = [40, 25, 6]
+incoming_offset_mm = [0, 0, 30]
+already_in_place = ["rail", "jamb", "ledge", "corner"]
+```
+
+Use the full outside dimensions in assembly X, Y, Z order. The blank stays
+axis-aligned and moves from the seated center plus the offset, here (40, 25, 36),
+to the seated center. Omit `role` on this probe and keep the blank out of
+`parts`. Name each printed part's role in `submission.json`. Each listed role
+selects every matching file and all its `assembly_instances`, in manifest
+order. Match each selected quantity exactly. Indices start at zero.
+
+The whole blank must start beyond a face of the selected group's bounding
+box. To catch misplaced coordinates, the bounds of the path must at least
+touch that box. A stop can block the path well above the seat. The continuous
+check uses the placed solids, including both end poses. Contact is allowed.
+Any positive overlap blocks insertion. The limits are 256 placements and
+500,000 selected triangles counting copies.
+
+Use `--json` or the MCP `printlint_check` tool with the same `target` and
+`brief` paths. For each blocker, `hint.surface_interval_mm` gives the first
+continuous run where its surface enters the blank. `value` is the overlap
+in mm³ at `hint.witness_travel_mm` when measurable. It does not measure the
+peak or the volume swept along the path.
+
+A pass covers only this envelope, straight approach and assembly order.
+It cannot establish other motions, retention, strength, manufacturing
+tolerances or physical assembly. Use `sweep_clearance` for the existing
+sampled motion check of a printed part.
+
 ## Record what happened
 
 Record **one action per invocation**. To correct two files, run `--counts`

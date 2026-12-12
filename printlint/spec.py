@@ -58,6 +58,15 @@ class SpecError(ValueError):
     pass
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in fields:
+            raise SpecError(f"duplicate JSON field {name!r}")
+        fields[name] = value
+    return fields
+
+
 def _need(d: dict[str, Any], key: str, kind: type, where: str) -> Any:
     if key not in d:
         raise SpecError(f"{where}: missing '{key}'")
@@ -73,7 +82,7 @@ def _parse_vec3(val: Any, where: str) -> tuple[float, float, float]:
         raise SpecError(f"{where}: must be a 3-element numeric list")
     out: list[float] = []
     for x in val:
-        if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or not -sys.float_info.max <= x <= sys.float_info.max:
             raise SpecError(f"{where}: non-numeric or non-finite value {x!r}")
         out.append(float(x))
     return (out[0], out[1], out[2])
@@ -107,6 +116,7 @@ class Probe:
 DEFAULT_CAVITY_TOL_MM = 0.15
 DEFAULT_CLEARANCE_MAX_MM = 2.0
 MAX_SWEEP_STEPS = 50
+MAX_INSERTION_INSTANCES = 256
 
 _PROBE_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "dims": ((), ("min_dims_mm", "max_dims_mm", "min_x_mm", "max_x_mm", "min_y_mm", "max_y_mm", "min_z_mm", "max_z_mm")),
@@ -119,6 +129,7 @@ _PROBE_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "cavity": (("min_size_mm",), ("tol_mm",)),
     "clearance": ((), ("min_mm", "max_mm", "other_role")),
     "sweep_clearance": ((), ("translate_mm", "rotate_deg", "pivot_mm", "steps", "max_overlap_mm3", "min_clearance_mm", "against_roles")),
+    "insertion_path": (("size_mm", "seated_center_mm", "incoming_offset_mm", "already_in_place"), ()),
 }
 
 
@@ -130,6 +141,12 @@ def _probe_number(value: object, where: str) -> None:
 def _role_name(value: object, where: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise SpecError(f"{where} must be a non-empty role name")
+
+
+def _check_path_precision(value: float, where: str) -> None:
+    # Coordinates must resolve the mesh loader's vertex merge precision.
+    if math.ulp(value) > 1e-8 or 0 < abs(value) < sys.float_info.min:
+        raise SpecError(f"{where} is outside the supported coordinate precision")
 
 
 def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None = None) -> None:
@@ -155,15 +172,20 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
 
     for key, value in params.items():
         label = f"{where}.{key}"
-        if key in ("min_dims_mm", "max_dims_mm", "min_size_mm", "pitch_mm", "translate_mm", "rotate_deg", "pivot_mm"):
+        if key in (
+            "min_dims_mm", "max_dims_mm", "min_size_mm", "pitch_mm", "translate_mm", "rotate_deg", "pivot_mm",
+            "size_mm", "seated_center_mm", "incoming_offset_mm",
+        ):
             lengths = (1, 2) if key == "pitch_mm" else (3,)
             if not isinstance(value, (list, tuple)) or len(value) not in lengths:
                 raise SpecError(f"{label} must be a list of {'1 or 2' if key == 'pitch_mm' else '3'} numbers")
             for index, item in enumerate(value):
                 _probe_number(item, f"{label}[{index}]")
+                if kind == "insertion_path":
+                    _check_path_precision(item, f"{label}[{index}]")
                 if key == "min_dims_mm" and item < 0:
                     raise SpecError(f"{label}[{index}] must be non-negative")
-                if key in ("max_dims_mm", "min_size_mm", "pitch_mm") and item <= 0:
+                if key in ("max_dims_mm", "min_size_mm", "pitch_mm", "size_mm") and item <= 0:
                     raise SpecError(f"{label}[{index}] must be positive")
         elif key == "steps":
             if isinstance(value, bool) or not isinstance(value, int) or not 2 <= value <= MAX_SWEEP_STEPS:
@@ -178,12 +200,15 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
             _role_name(value, label)
             if probe.role is None or probe.role == value:
                 raise SpecError(f"{label} requires a distinct 'role' for the first part")
-        elif key == "against_roles":
+        elif key in ("against_roles", "already_in_place"):
             if not isinstance(value, (list, tuple)) or not value:
                 raise SpecError(f"{label} must be a non-empty list of role names")
             for index, role in enumerate(value):
                 _role_name(role, f"{label}[{index}]")
-            if probe.role in value:
+            if key == "already_in_place":
+                if any(role != role.strip() for role in value) or len(set(value)) != len(value):
+                    raise SpecError(f"{label} requires distinct role names without surrounding whitespace")
+            elif probe.role in value:
                 raise SpecError(f"{label} must not include the moving role")
         else:
             _probe_number(value, label)
@@ -230,6 +255,14 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
         maximum = params.get("max_mm", DEFAULT_CLEARANCE_MAX_MM)
         if minimum is not None and minimum > maximum:
             raise SpecError(f"{where}.min_mm ({minimum:g}) must not exceed max_mm ({maximum:g})")
+    elif kind == "insertion_path":
+        if probe.role is not None:
+            raise SpecError(f"{where}: omit 'role' for a held item. Select the assembled roles with already_in_place")
+        if not any(params["incoming_offset_mm"]):
+            raise SpecError(f"{where}.incoming_offset_mm must be a non-zero offset from the seat to the start")
+        for size, center, offset in zip(params["size_mm"], params["seated_center_mm"], params["incoming_offset_mm"], strict=True):
+            if any(p - size / 2 == p + size / 2 for p in (center, center + offset)):
+                raise SpecError(f"{where}.size_mm collapses at the requested coordinates")
     elif kind == "sweep_clearance":
         rotating = any(params.get("rotate_deg", ()))
         if "pivot_mm" in params and not rotating:
@@ -379,11 +412,18 @@ class Brief:
     def density(self) -> float:
         return MATERIALS[self.material]
 
+    @property
+    def requires_assembly(self) -> bool:
+        return any(isinstance(probe, Probe) and probe.type == "insertion_path" for probe in self.probes)
+
 
 def load_brief(path: str | Path) -> Brief:
     p = Path(path)
-    raw = tomllib.loads(p.read_text(encoding="utf-8")) if p.suffix == ".toml" else json.loads(p.read_text(encoding="utf-8"))
+    content = p.read_text(encoding="utf-8")
+    raw = tomllib.loads(content) if p.suffix == ".toml" else json.loads(content, object_pairs_hook=_unique_fields)
     w = str(p)
+    if not isinstance(raw, dict):
+        raise SpecError(f"{w}: brief must be an object")
     archetype = _need(raw, "archetype", str, w)
     if archetype not in ARCHETYPES:
         raise SpecError(f"{w}: archetype must be one of {ARCHETYPES}")
@@ -394,6 +434,8 @@ def load_brief(path: str | Path) -> Brief:
     if material not in MATERIAL_PROFILES:
         raise SpecError(f"{w}: unknown material '{material}' (known: {sorted(MATERIAL_PROFILES)})")
     budget = raw.get("budget", {})
+    if not isinstance(budget, dict):
+        raise SpecError(f"{w}: budget must be an object")
     if "probe" in raw:
         raise SpecError(f"{w}: unknown 'probe' field; use 'probes' ([[probes]] in TOML)")
     probes = _parse_probes(raw.get("probes", []), w)
@@ -543,6 +585,7 @@ def load_submission(
     *,
     require_manifest: bool = True,
     allow_external: bool = False,
+    require_assembly: bool = False,
 ) -> Submission:
     """Read a submission directory (`submission.json` or auto-discovered meshes) or a single mesh file."""
     target = Path(root)
@@ -590,7 +633,7 @@ def load_submission(
         )
 
     try:
-        raw = json.loads(mf.read_text(encoding="utf-8"))
+        raw = json.loads(mf.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields if require_assembly else None)
     except json.JSONDecodeError as e:
         raise SpecError(f"{mf}: malformed JSON: {e}") from e
     if not isinstance(raw, dict):
@@ -606,6 +649,13 @@ def load_submission(
         if not isinstance(p, dict):
             raise SpecError(f"{mf}: parts[{idx}] must be an object")
         fname = _validate_rel_path(target, _need(p, "file", str, f"{mf} parts[{idx}]"), f"{mf} parts[{idx}]", allow_external)
+        if require_assembly:
+            unknown = p.keys() - {"file", "role", "quantity", "bodies"}
+            if unknown:
+                raise SpecError(f"{mf}: parts[{idx}] has unknown fields {sorted(unknown)}. Put placements in assembly_instances")
+            if not (is_mesh_path(Path(fname)) or is_cad_path(Path(fname))):
+                raise SpecError(f"{mf}: unsupported assembly file {fname!r}")
+            _role_name(p.get("role"), f"{mf}: parts[{idx}].role")
         resolved = (target / fname).resolve()
         if resolved in declared_resolved:
             raise SpecError(f"{mf}: parts[{idx}].file '{fname}' duplicates a declared path; list it once and use quantity")
@@ -613,10 +663,14 @@ def load_submission(
         qty = p.get("quantity", 1)
         if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
             raise SpecError(f"{mf}: {fname} quantity must be an integer >= 1")
+        if require_assembly and qty > MAX_INSERTION_INSTANCES:
+            raise SpecError(f"{mf}: {fname} quantity exceeds the insertion limit of {MAX_INSERTION_INSTANCES}")
         bodies_explicit = "bodies" in p
         bodies = p.get("bodies", 1)
         if isinstance(bodies, bool) or not isinstance(bodies, int) or bodies < 1:
             raise SpecError(f"{mf}: {fname} bodies must be an integer >= 1")
+        if require_assembly and bodies > sys.maxsize:
+            raise SpecError(f"{mf}: {fname} bodies exceeds the supported count")
         parts_list.append(
             Part(file=fname, quantity=qty, role=p.get("role"), bodies=bodies, bodies_explicit=bodies_explicit)
         )
@@ -639,10 +693,16 @@ def load_submission(
     raw_insts = raw.get("assembly_instances", [])
     if not isinstance(raw_insts, list):
         raise SpecError(f"{mf}: 'assembly_instances' must be a list")
+    if require_assembly and len(raw_insts) > MAX_INSERTION_INSTANCES:
+        raise SpecError(f"{mf}: insertion supports at most {MAX_INSERTION_INSTANCES} assembly_instances")
     instances_list: list[Instance] = []
     for idx, inst in enumerate(raw_insts):
         if not isinstance(inst, dict):
             raise SpecError(f"{mf}: assembly_instances[{idx}] must be an object")
+        if require_assembly:
+            unknown = inst.keys() - {"file", "translate_mm", "rotate_deg"}
+            if unknown:
+                raise SpecError(f"{mf}: assembly_instances[{idx}] has unknown placement fields {sorted(unknown)}")
         iname = _validate_rel_path(
             target,
             _need(inst, "file", str, f"{mf} assembly_instances[{idx}]"),
@@ -651,6 +711,9 @@ def load_submission(
         )
         t_vec = _parse_vec3(inst.get("translate_mm", (0.0, 0.0, 0.0)), f"{mf} assembly_instances[{idx}].translate_mm")
         r_vec = _parse_vec3(inst.get("rotate_deg", (0.0, 0.0, 0.0)), f"{mf} assembly_instances[{idx}].rotate_deg")
+        if require_assembly:
+            for value in (*t_vec, *r_vec):
+                _check_path_precision(value, f"{mf} assembly_instances[{idx}]")
         instances_list.append(Instance(file=iname, translate_mm=t_vec, rotate_deg=r_vec))
 
     root_res = target.resolve()
