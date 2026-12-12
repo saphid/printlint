@@ -2,41 +2,65 @@
 
 printlint checks a 3D model before you print it and tells you what is likely to go wrong: overhangs that will sag without supports, walls too thin for your nozzle, a base with too little contact with the bed, pieces that start in mid-air, and parts too big for your printer. It shows where each problem is on the model, so you can fix it before you waste filament.
 
+- **[Check a file](#try-it)** with the PyPI release (0.7.0). Check a model before slicing or G-code afterwards.
+- **[Make a fitted box or a sliding media case](#create-a-design-from-source)** with a separate install from source. The release has no project commands.
+
 ![printlint result for an example part: a red marker on an overhang that needs support, yellow markers on thin fins that may snap](docs/images/owl-check.png)
 
 *An example part from this repo (`blocky_primitive_owl.stl`), checked for a Bambu A1. The red dot marks an unsupported overhang under the big block. The yellow dot marks a thin fin that may snap. The top row shows the part from four sides; the bottom row shows it from above, from below (the face on the bed), and cut through the middle twice. In the cut-through views, dark red is just the cut surface, not a problem.*
 
 It works on the files you already have: STL, 3MF or OBJ from any design tool (Fusion, Onshape, Tinkercad, OpenSCAD, Blender) or from a download site. It is free and open source (MIT license), and it runs on your own computer without uploading anything.
 
-## Make a box with a fitted lid
+## Create a design from source
 
-With this checkout installed (`python -m pip install .` in a virtual environment), start here:
+On GitHub, choose **Code → Download ZIP** on the main branch. Unzip it and open a terminal in the folder containing `pyproject.toml`. With Python 3.11 or newer, create a fresh virtual environment to keep this install separate.
+
+- **macOS or Linux** — run `python3 -m venv .venv`, then `source .venv/bin/activate`.
+- **Windows PowerShell** — run `py -m venv .venv`, then `.\.venv\Scripts\Activate.ps1`.
+
+Run `python -m pip install .` (include the dot). In the same terminal, move to an empty folder outside the source tree. Both builds report 0.7.0, so check that `printlint --help` lists `project` and `handoff` before you continue.
+
+### Make a box with a fitted lid
 
 ```sh
 printlint project box "a box with a lid, inside 80 x 50 x 25 mm" --printer mk4
 ```
 
-Open **`box/index.html`** locally. Check the closed dimensions, see how the pieces fit and get both STLs. No server, account or slicer is needed for this step. Change `mk4` to your geometry profile or omit it for a generic bed. `printlint project box` resumes the project; reload the page after each command.
+Open **`box/index.html`** locally to check the closed dimensions and get both STLs. No server, account or slicer is needed. The box uses PLA limits. `--printer mk4` selects a profile for geometry checks only. Change it for your printer or omit it for a generic bed.
 
-For a **non-IS Original Prusa MK4, 0.4 mm nozzle, 0.20 mm QUALITY, Prusament PLA** with the [qualified local slicer](docs/slicing.md), run `printlint project box --preset mk4-quality-pla`. This prepares and independently checks two jobs. It never starts a printer. For another machine, use the STLs with its vendor slicer.
+With a named printer profile, [try the fit on a small sample](docs/fit-sample.md) first. The source-only `printlint.fit_sample` tool makes one small body and lid C. Reuse the body to try other lids. You still need to test the full-size fit.
 
-[Revise the box, check the toolpaths, record prints and test the fit](docs/project.md). This workflow is in the source tree, not the published 0.7.0 package.
+**Prepare two jobs locally** only for an Original Prusa MK4 without Input Shaper (non-IS). The preset requires a 0.4 mm nozzle, `0.20mm QUALITY @MK4 0.4`, `Prusament PLA @PG` and [PrusaSlicer 2.7.2 with the PrusaResearch 1.11.12 bundle on Linux](docs/slicing.md).
 
-## Make a sliding media case
+```sh
+printlint project box --preset mk4-quality-pla
+```
+
+printlint runs PrusaSlicer and independently checks the body and lid G-code. Reload `box/index.html`. Under **Parts and preparation**, open each part's toolpath preview and **Readback** report. Stop if either job needs review. For any other setup, slice the STLs separately, open side up, in your printer's slicer.
+
+To resume, run `printlint project box` and reload the page. [Revise the box, record prints and test the fit](docs/project.md).
+
+### Make a sliding media case
 
 ```sh
 printlint project media "sliding case for 4 SD cards, 4 microSD cards and 2 USB-C drives"
 printlint project wider-ports --from media --sd-push 17.5 --rail-gap 0.42
-printlint handoff wider-ports studio-pair
 ```
 
-Open `media/index.html` for the loading map, strict part checks, measured slide and manual assembly guide. [Folio](docs/project.md#folio-sliding-media-case) is a P1S/PETG **vendor handoff**, not a checked print job. The hooks resist lifting, but there is no latch to prevent sliding open.
+Open `media/index.html` for the original [Folio](docs/project.md#folio-sliding-media-case) or `wider-ports/index.html` for the revision. Both show the loading map, part checks, slide clearance and assembly steps. The hooks resist lifting, but there is no latch to prevent sliding open.
 
-The last command copies the revised tray and lid into a new folder with matching labels. [Verify the pair before importing it into Bambu Studio](docs/project.md#prepare-a-folio-pair-for-bambu-studio).
+Folio is for **manual slicing in Bambu Studio with a P1S and PETG**. Copy the revised tray and lid to a new folder, then verify that same pair.
+
+```sh
+printlint handoff wider-ports studio-pair
+printlint handoff wider-ports studio-pair --verify
+```
+
+`--verify` checks the labeled STLs against `wider-ports`. Stop if it fails. [Import the tray and lid from `studio-pair` separately](docs/project.md#prepare-a-folio-pair-for-bambu-studio). Keep the matching ID in both names. Check the printer, nozzle, plate and filament, then slice and inspect both previews in Studio. The handoff does not check the sliced jobs.
 
 ## Try it
 
-printlint is a command-line program, with no app or website: you type commands into a terminal window (PowerShell on Windows, Terminal on macOS and Linux). It runs on Windows, macOS and Linux and needs Python 3.11 or newer. Follow the steps for your computer, then go on to step 2.
+To check a file with the released package, type commands in a terminal window (PowerShell on Windows, Terminal on macOS and Linux). You need Python 3.11 or newer. Follow the steps for your computer, then go on to step 2.
 
 **1. Install printlint.**
 
@@ -57,7 +81,7 @@ printlint is a command-line program, with no app or website: you type commands i
    py -m pip install printlint
    ```
 
-3. Type `printlint --version`. If PowerShell says **"printlint is not recognized"**, the folder pip put `printlint.exe` in is not on your PATH (pip prints a warning that names the folder). You can type `py -m printlint` instead of `printlint` in every command on this page, for example `py -m printlint check part.stl --printer a1`. Or install it with [pipx](https://pipx.pypa.io/), which sets up the PATH for you: `py -m pip install --user pipx`, then `py -m pipx ensurepath`, open a new PowerShell, and `pipx install printlint`.
+3. Type `printlint --version`. If PowerShell says **"printlint is not recognized"**, the folder pip put `printlint.exe` in is not on your PATH (pip prints a warning that names the folder). You can type `py -m printlint` for the file checks below, for example `py -m printlint check part.stl --printer a1`. Or install it with [pipx](https://pipx.pypa.io/), which sets up the PATH for you: `py -m pip install --user pipx`, then `py -m pipx ensurepath`, open a new PowerShell, and `pipx install printlint`.
 
 </details>
 
@@ -138,7 +162,7 @@ If the model is a decorative download that you plan to print with tree supports,
 
 If an AI assistant writes or edits your models for you (for example Claude making a part as code, or a CAD script), it can run printlint itself. MCP (Model Context Protocol) is a standard way to give an AI assistant extra tools. printlint includes an MCP server, so the assistant can check its own design, see where the problems are, fix them, and check again before you print.
 
-First install printlint as above. Then add it to your assistant:
+For file checks, [install the release](#try-it) and add printlint to your assistant.
 
 **Claude Code** (one command):
 
@@ -175,23 +199,25 @@ If the assistant says it cannot start printlint, replace `"printlint"` with the 
 
 If you installed with `py -m pip` and `where printlint` finds nothing (the "not recognized" case above), use `"command": "py"` and `"args": ["-m", "printlint", "mcp"]` instead.
 
-Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets check, inspect (sizes, weight, bed contact), render (the picture), orient (suggest a print orientation or move the part to Z=0), rules, profiles and feedback (a pre-filled issue link that opens and posts nothing). The source build also exposes project (local fitted boxes and Folio media cases).
+Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets check, inspect (sizes, weight, bed contact), render (the picture), orient (suggest a print orientation or move the part to Z=0), rules, profiles and feedback (a pre-filled issue link that opens and posts nothing). For `project` and `handoff`, point the assistant to the executable in the [source environment](#create-a-design-from-source).
 
 There is also an Agent Skill, a short instruction file that tells an assistant when to run printlint and how to read the results. Setup for Claude Code, Codex and Hermes Agent is in [Agent Skill and MCP Setup](#agent-skill-and-mcp-setup).
 
 ## Questions
 
-**Which printers are built in?** Bambu Lab P2S (`p2s`), P1S (`p1s`), X1C (`x1c`), A1 (`a1`) and A1 mini (`a1mini`), Prusa MK4 (`mk4`), Creality Ender-3 (`ender3`), Voron 2.4 350 (`voron24_350`), and a `generic` 220 mm printer. If you do not give `--printer`, printlint uses `p1s`. For any other printer, give your bed size with `--bed 220x220x250` or write a [custom profile](#custom-printer--material-profiles).
+**Which printers are built in?** File checks have profiles for Bambu Lab P2S (`p2s`), P1S (`p1s`), X1C (`x1c`), A1 (`a1`) and A1 mini (`a1mini`), Prusa MK4 (`mk4`), Creality Ender-3 (`ender3`), Voron 2.4 350 (`voron24_350`), and a `generic` 220 mm printer. `printlint check` defaults to `p1s`. For other printers, give your bed size with `--bed 220x220x250` or write a [custom profile](#custom-printer--material-profiles).
 
-**Which materials?** `pla` (the default), `pla_silk`, `petg`, `asa`, `abs` and `tpu`, chosen with `--material`. Each has its own limits for overhang angle, bridge length and the gap moving parts need.
+**Which materials?** For file checks, use `--material` to select `pla` (the default), `pla_silk`, `petg`, `asa`, `abs` or `tpu`. Each has its own limits for overhang angle, bridge length and the gap moving parts need.
 
 **Which files can it read?** `.stl`, `.3mf` (including files with several objects or colours) and `.obj`. STEP files (`.step`, `.stp`, which Fusion and most CAD programs export) work after `pip install "printlint[cad]"`. It can also check sliced files: `.gcode`, and Bambu Studio's `.gcode.3mf`.
 
-**Does it replace my slicer?** No. You still slice and print with Bambu Studio, OrcaSlicer, PrusaSlicer or similar. printlint does not slice and does not add supports. It reads the model and tells you, with a position, what is likely to fail, so you can fix the design itself. Besides overhangs, which your slicer also shows, it flags walls too thin for your nozzle, thin parts that may snap, too little bed contact, and moving parts printed too close together, which fuse. It can also check a sliced file afterwards, for example: the slice was made for a different printer, nozzle or filament than the one you set; the bed plate type does not suit the filament; a brim is missing on a tall, narrow part; or colour changes waste more filament than the part uses.
+**Does it replace my slicer?** No. The PyPI release checks models for thin walls, weak spots, poor bed contact and moving parts that may fuse. It can check sliced files for mismatched settings, missing brims and wasted filament. With `--slicer auto`, it can run an installed slicer to estimate filament use without saving a print job.
+
+The source build can run local PrusaSlicer to save and check two jobs for the [qualified non-IS MK4 setup](#make-a-box-with-a-fitted-lid). Inspect the body and lid previews in `box/index.html`. For other setups, slice and review each preview in your printer's slicer. Check the actual printer, plate, nozzle and filament. **You start each print.** printlint never sends a job to a printer.
 
 **Does it check the part the way I placed it in the slicer?** No. It checks the model exactly as it is saved in the file: in that orientation, and with its lowest point expected at height zero (a model that floats above zero fails `P003`). If you will turn the part in the slicer, turn it in your design tool first, or let `printlint orient` write a turned copy, then check that copy. In a `.3mf` with several objects, each object keeps the position it has in the file.
 
-**What does it not know?** It checks geometry against your printer and material limits. It does not know your exact slicer settings, unless you check the sliced file. A `PASS` means the model has no problems printlint can find, not that the print cannot fail.
+**What does it not know?** A model check cannot see later edits in your slicer. A sliced file only reveals the settings and paths it contains. A `PASS` or a `checked` project cannot guarantee that every detail survived slicing, that the print will succeed or that the parts will fit.
 
 **Can it fix the model for me?** `printlint orient part.stl --printer ender3 -o part_oriented.stl` looks for a pose that fits the selected bed and has enough contact. It may keep the original orientation or find no suitable pose. Keep the original: 3MF exports preserve geometry and object names, not slicer project settings. Use STL, OBJ or 3MF for a copy you can recheck, not PLY. Run `printlint check part_oriented.stl --printer ender3` to see what still needs attention.
 
@@ -214,8 +240,6 @@ Choose the kind of feedback, decide whether to include your last check, and desc
 
 Or open an issue form directly: [new issue](https://github.com/saphid/printlint/issues/new/choose) (confusing output, wrong result, install or run problem, or an idea).
 
-Everything below is reference material: every command and option, the full list of checks, and setup details for AI agents.
-
 ## Reference
 
 Contents: [Install](#install) · [All Commands](#all-commands) · [Epistemic Tiers](#epistemic-tiers) · [Enforced Rules](#enforced-rules) · [Typed Briefs, Probes & Profiles](#typed-briefs-probes--profiles) · [SolidCraft MCP + printlint MCP](#solidcraft-mcp--printlint-mcp) · [Agent Skill and MCP Setup](#agent-skill-and-mcp-setup) · [Blinded Judging & Benchmarks](#blinded-judging--benchmarks)
@@ -232,7 +256,7 @@ pip install 'printlint[cad]'
 
 STEP files are linted when passed directly or declared in `submission.json` (never auto-discovered). They are tessellated (turned into a triangle mesh) at 0.05 mm chord deviation in an isolated child process, with a 16 MiB file limit and a 120 s time limit, plus a 6 GiB address-space limit on Linux only. They are not passed to external slicers.
 
-To install from a checkout or from GitHub instead of PyPI, see [Contributing](#contributing).
+For projects, follow [Create a design from source](#create-a-design-from-source). For a pinned release or editable install, see [Contributing](#contributing).
 
 ### All Commands
 
@@ -302,7 +326,7 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 | `P008` | T3 | universal | Advisory for narrow Z-loaded necks (`< 15 mm²`) and slender cantilevered clips/fingers prone to flexing or layer delamination |
 | `P009` | T1 | universal | Separate bodies (print-in-place shells, multi-object 3MF/STEP solids) keep at least the material's `min_clearance_mm`, so hinges and gears do not fuse (no brief needed) |
 | `S001` | T1 | brief | Printed piece count `<= max_pieces` |
-| `S002` | T2 | brief | Printed mass (real slicer mass with `--slicer`, else shell+infill model) `<= max_mass_g` |
+| `S002` | T2 | brief | Estimated mass (slicer's estimate with `--slicer` when available, otherwise shell+infill model) `<= max_mass_g` |
 | `S003` | T1 | brief | Fastener count `<= max_fasteners` (counts primary screws/bolts/pins by default; `fastener_mode = "all"` counts nuts/washers/inserts too) |
 | `A001` | T1 | universal | Assembled `assembly_instances` overlap `<= 1 mm^3` pairwise and match declared part counts (static pose; use `sweep_clearance` for trajectories) |
 | `A002` | T3 | universal | Assembled instances are physically engaged (`surface gap <= 3 mm`) |
@@ -354,7 +378,9 @@ wall_loops = 4
 
 #### Optional Slicer Ground Truth (`--slicer`)
 
-If `prusa-slicer`, `orca-slicer`, or `bambu-studio` is installed, pass `--slicer auto` (or `--slicer prusa|orca|bambu`) to get real sliced filament mass instead of the analytical heuristic. printlint looks for the slicer on your PATH, in `/Applications` on macOS, and in PrusaSlicer's default `C:\Program Files\Prusa3D\PrusaSlicer` folder on Windows; for OrcaSlicer or Bambu Studio on Windows, add their install folder to PATH. When no slicer binary is installed, `printlint` runs cleanly in pure Python.
+For a slicer's filament estimate, run `printlint check part.stl --slicer auto --json`. Look for `metrics.est_total_mass_g` and `metrics.mass_source`. Both builds discard the temporary job. If no slicer estimate is available, `auto` falls back to the model estimate. Selecting `prusa`, `orca` or `bambu` explicitly reports an error if that slicer is missing.
+
+printlint looks for `prusa-slicer`, `orca-slicer` or `bambu-studio` on your PATH, in `/Applications` on macOS, and in PrusaSlicer's default `C:\Program Files\Prusa3D\PrusaSlicer` folder on Windows. For OrcaSlicer or Bambu Studio on Windows, add their install folder to PATH.
 
 #### SolidCraft MCP + `printlint` MCP
 
@@ -386,7 +412,7 @@ mcp_servers:
 
 Start a new session (or reload MCP servers with `/reload-mcp` or `/reload mcp`, depending on your Hermes version). Hermes exposes the tools as `mcp_printlint_printlint_check`, `mcp_printlint_printlint_inspect`, and so on. Check the connection with `hermes mcp test printlint`.
 
-Every successful MCP result from `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules`, `printlint_profiles`, `printlint_project` and `printlint_handoff` includes the full JSON payload as `structuredContent` next to the text block. `printlint_render` returns the rendered PNG as an inline image block for agents that can see images (it has no `structuredContent`, because some clients, such as Codex, drop image blocks when it is present).
+Every successful MCP result from `printlint_check`, `printlint_inspect`, `printlint_orient`, `printlint_rules` and `printlint_profiles` includes the full JSON payload as `structuredContent` next to the text block. The [source build](#create-a-design-from-source) adds `printlint_project` and `printlint_handoff` with the same response format. `printlint_render` returns the rendered PNG as an inline image block for agents that can see images (it has no `structuredContent`, because some clients, such as Codex, drop image blocks when it is present).
 
 **One copy for Codex, Claude Code and Hermes** — from a checkout of the tag:
 
@@ -416,7 +442,7 @@ skills:
 ### Install from Source
 
 ```sh
-# Install the pinned release directly from GitHub:
+# Install the pinned release from GitHub (file checks, no project commands):
 pip install git+https://github.com/saphid/printlint@v0.7.0
 
 # Or editable local install from a checkout:
