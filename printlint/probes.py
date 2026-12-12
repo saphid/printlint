@@ -8,26 +8,39 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from fractions import Fraction
+from functools import wraps
+from itertools import chain
 from pathlib import Path
 
+import manifold3d as m3d
 import numpy as np
 import shapely
 import trimesh
+from scipy.special import cosdg, sindg
 from shapely.geometry import MultiPoint, Point, Polygon
 
-from .geometry import load_mesh_strict, min_surface_distance, trimesh_to_manifold
+from .geometry import MAX_MESH_FACES, count_degenerate_faces, load_mesh_strict, min_surface_distance, trimesh_to_manifold
 from .geometry._spatial import section_polygons
+from .plain import plural
 from .rules import BED_TOL_MM, Context, Finding, _gap_tolerance, placed_instances
 from .spec import DEFAULT_CAVITY_TOL_MM, DEFAULT_CLEARANCE_MAX_MM, MAX_SWEEP_STEPS, MESH_SUFFIXES, Probe, SpecError, validate_probe
 
 ProbeFn = Callable[[Context, Probe, trimesh.Trimesh, str], Iterator[Finding]]
-PROBES: dict[str, ProbeFn] = {}
+PROBES: dict[str, Callable[[Context, Probe, str], Iterator[Finding]]] = {}
 
 
 def probe(name: str) -> Callable[[ProbeFn], ProbeFn]:
+    """Adapt a probe of one printed part to the shared brief dispatcher."""
     def deco(fn: ProbeFn) -> ProbeFn:
-        PROBES[name] = fn
+        @wraps(fn)
+        def run(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
+            yield from _part_probe(ctx, pr, where, fn)
+
+        PROBES[name] = run
         return fn
 
     return deco
@@ -900,32 +913,326 @@ def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         )
 
 
+# --- Straight insertion of a held item ------------------------------------
+
+_Vec = tuple[int, int, int]
+_AXES = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+
+
+def _cross(a: _Vec, b: _Vec) -> _Vec:
+    x, y, z = a
+    u, v, w = b
+    return y * w - z * v, z * u - x * w, x * v - y * u
+
+
+def _dot(a: _Vec, b: _Vec) -> int:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _triangle_interval(tri: list[_Vec], half: _Vec, offset: _Vec) -> tuple[Fraction, Fraction] | None:
+    """Open interval when the triangle meets the interior of the translating box.
+
+    Separating axes for a triangle and a box are their face normals and all
+    edge cross products. Translation changes only the projected center, so
+    each nonzero axis gives one linear inequality pair in time.
+    """
+    a, b, c = tri
+    edges = [(u[0] - v[0], u[1] - v[1], u[2] - v[2]) for u, v in ((b, a), (c, b), (a, c))]
+    normal = _cross(edges[0], edges[1])
+    if not any(normal):
+        raise ValueError("a triangle collapsed in assembly coordinates")
+    low, high = Fraction(0), Fraction(1)
+    for axis in chain(_AXES, (normal,), (_cross(e, n) for e in edges for n in _AXES)):
+        if not any(axis):
+            continue
+        radius = _dot(half, (abs(axis[0]), abs(axis[1]), abs(axis[2])))
+        projected = _dot(a, axis), _dot(b, axis), _dot(c, axis)
+        lo, hi = min(projected) - radius, max(projected) + radius
+        # lo < remaining_fraction * speed < hi. Equality is only contact.
+        speed = _dot(offset, axis)
+        if speed == 0:
+            if not lo < 0 < hi:
+                return None
+            continue
+        if speed < 0:
+            lo, hi, speed = -hi, -lo, -speed
+        low = max(low, Fraction(lo, speed))
+        high = min(high, Fraction(hi, speed))
+        if low >= high:
+            return None
+    return 1 - high, 1 - low
+
+
+def _surface_point(triangle: np.ndarray, half: np.ndarray) -> np.ndarray:
+    """Clip a known intersecting triangle to the box and take a point on that patch."""
+    polygon = list(triangle)
+    for axis in range(3):
+        for sign in (-1, 1):
+            clipped = []
+            a = polygon[-1]
+            da = half[axis] - sign * a[axis]
+            for b in polygon:
+                db = half[axis] - sign * b[axis]
+                if (da < 0) != (db < 0):
+                    clipped.append(a + (b - a) * (da / (da - db)))
+                if db >= 0:
+                    clipped.append(b)
+                a, da = b, db
+            if not clipped:
+                raise ValueError("could not locate the interfering surface")
+            polygon = clipped
+    return np.mean(polygon, axis=0)
+
+
+@dataclass(frozen=True)
+class _Interference:
+    enter: Fraction
+    leave: Fraction
+    point: np.ndarray
+
+    @property
+    def witness(self) -> Fraction:
+        return (self.enter + self.leave) / 2
+
+
+def _insertion_hits(
+    vertices: np.ndarray, faces: np.ndarray, shift: np.ndarray, seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
+) -> _Interference | None:
+    """Find a witness in the first continuous run of surface interference."""
+    # Binary floats share a power-of-two denominator. Scale before subtracting
+    # the seat, then use unbounded integers for the projection tests. Neither
+    # a distant origin nor a long approach may erase a thin interference.
+    space = np.vstack((shift, seat, half, offset, vertices))
+    scale = max(x.as_integer_ratio()[1] for x in space.flat)
+    xyz = np.frompyfunc(int, 1, 1)(space * scale)
+    delta, center, extent, motion = xyz[:4]
+    points = xyz[4:] + (delta - center)
+    minimum, maximum = np.minimum(0, motion) - extent, np.maximum(0, motion) + extent
+    # Only discard triangles strictly outside or touching a supporting plane.
+    # The remaining candidates still need all the separating axes above.
+    intervals = []
+    for start in range(0, len(faces), 4096):
+        block = points[faces[start:start + 4096]]
+        possible = ((block.max(axis=1) > minimum) & (block.min(axis=1) < maximum)).all(axis=1)
+        for i in np.flatnonzero(possible):
+            interval = _triangle_interval(block[i].tolist(), extent, motion)
+            if interval is not None:
+                intervals.append((*interval, start + int(i)))
+    if not intervals:
+        return None
+    # A concavity can create disjoint intervals. Never put the witness
+    # between two obstructions or exactly at an isolated contact.
+    intervals.sort()
+    first, last, _ = intervals[0]
+    for enter, leave, _ in intervals:
+        if enter >= last:
+            break
+        last = max(last, leave)
+    witness = (first + last) / 2
+    face = next(i for begin, end, i in intervals if begin < witness < end)
+    displacement = motion * (1 - witness)
+    local = _surface_point(points[faces[face]] - displacement, extent)
+    point = np.asarray((local + displacement + center) / scale, dtype=float)
+    return _Interference(first, last, point)
+
+
+def _insertion_members(ctx: Context, roles: set[str]) -> list[tuple[int, str, np.ndarray]]:
+    if not ctx.sub.manifest_present or not ctx.sub.instances:
+        raise ValueError("the probe needs a submission.json with assembly_instances")
+    counts = Counter(inst.file for inst in ctx.sub.instances)
+    unknown = counts.keys() - {part.file for part in ctx.sub.parts}
+    if unknown:
+        raise ValueError(f"assembly_instances contains undeclared files {sorted(unknown)}")
+    selected = {}
+    faces = 0
+    for part in ctx.sub.parts:
+        if not isinstance(part.role, str) or not part.role or part.role != part.role.strip():
+            raise ValueError(f"{part.file} needs an unambiguous role in submission.json")
+        if part.role not in roles:
+            continue
+        if not counts[part.file] or counts[part.file] != part.quantity:
+            raise ValueError(f"{part.role!r} needs {part.quantity} placements of {part.file}, found {counts[part.file]}")
+        mesh = ctx.meshes.get(part.file)
+        if mesh is None or part.file in ctx.load_errors:
+            raise ValueError(f"the check could not load {part.file} for role {part.role!r}")
+        faces += len(mesh.faces) * part.quantity
+        if faces > MAX_MESH_FACES:
+            raise ValueError(f"the selected instances exceed the insertion limit of {MAX_MESH_FACES} placed triangles")
+        if not mesh.is_volume or not math.isfinite(mesh.volume) or count_degenerate_faces(mesh) or not trimesh_to_manifold(mesh)[1]:
+            raise ValueError(f"{part.file} ({part.role}) must be a closed manifold solid")
+        selected[part.file] = part.role
+
+    missing = roles - set(selected.values())
+    if missing:
+        raise ValueError(f"submission.json is missing these assembled roles: {', '.join(sorted(missing))}")
+    result = []
+    seen = set()
+    for index, instance in enumerate(ctx.sub.instances):
+        if instance.file not in selected:
+            continue
+        pose = (instance.file, tuple(instance.translate_mm), tuple(angle % 360 for angle in instance.rotate_deg))
+        if pose in seen:
+            raise ValueError(f"instance {index} duplicates a placement of {instance.file}")
+        seen.add(pose)
+        # Static XYZ Euler angles, then translation. Degree trig preserves
+        # exact quarter turns. Keep the translation separate until projection.
+        vertices = np.array(ctx.meshes[instance.file].vertices, dtype=float, order="C")
+        for axis, degrees in enumerate(instance.rotate_deg):
+            angle = math.remainder(degrees, 360)
+            if angle:
+                i, j = (axis + 1) % 3, (axis + 2) % 3
+                s, c = sindg(angle), cosdg(angle)
+                vertices[:, [i, j]] = vertices[:, [i, j]] @ [[c, s], [-s, c]]
+        result.append((index, selected[instance.file], vertices))
+    return result
+
+
+def _check_insertion_poses(
+    ctx: Context, members: list[tuple[int, str, np.ndarray]], seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
+) -> None:
+    """Use the group's bounds only to verify an outside start and a plausible approach."""
+    exact = np.frompyfunc(Fraction, 1, 1)
+    center, radius = exact(seat), exact(half)
+    start = center + exact(offset)
+    bounds = np.array([
+        exact([v.min(axis=0), v.max(axis=0)]) + exact(ctx.sub.instances[i].translate_mm)
+        for i, _, v in members
+    ])
+    lo, hi = bounds[:, 0].min(axis=0), bounds[:, 1].max(axis=0)
+    if not np.any((start - radius >= hi) | (start + radius <= lo)):
+        raise ValueError("the entire item must start outside the assembled bounds. Increase incoming_offset_mm")
+    # A stop may overhang the path while ending well above the seat.
+    if np.any((np.maximum(start, center) + radius < lo) | (np.minimum(start, center) - radius > hi)):
+        raise ValueError("the path misses the assembled bounds. Check seated_center_mm and incoming_offset_mm in assembly XYZ")
+
+
+def _insertion_witness(
+    vertices: np.ndarray, faces: np.ndarray, shift: np.ndarray, half: np.ndarray, center: np.ndarray, hit: _Interference,
+) -> tuple[float | None, tuple[float, float, float]]:
+    """Measure just the witness pose. A rounded-away Boolean cannot overrule the continuous test."""
+    point = hit.point
+    if hasattr(m3d, "Mesh64"):
+        member = m3d.Manifold(m3d.Mesh64(vertices, np.ascontiguousarray(faces, dtype=np.uint64)))
+    else:
+        member = m3d.Manifold(m3d.Mesh(vertices.astype(np.float32), np.ascontiguousarray(faces, dtype=np.uint32)))
+    overlap = member.translate(shift) ^ m3d.Manifold.cube(2 * half, center=True)
+    measured = float(overlap.volume()) if overlap.status() == m3d.Error.NoError else math.nan
+    volume = measured if math.isfinite(measured) and measured > 0 else None
+    if volume is not None:
+        bounds = np.asarray(overlap.bounding_box()).reshape(2, 3)
+        # Use the center for rectangular overlaps. In a concave part the
+        # same marker could land in a hole, so keep the surface point.
+        if math.isclose(volume, float(np.prod(bounds[1] - bounds[0])), rel_tol=1e-12):
+            point = center + bounds.mean(axis=0)
+    return volume, (float(point[0]), float(point[1]), float(point[2]))
+
+
+def insertion_path(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
+    """Check an axis-aligned held box (size_mm) from seated_center_mm + incoming_offset_mm to its seat against all roles already_in_place."""
+    seat = np.array(pr.params["seated_center_mm"], dtype=float)
+    half = np.array(pr.params["size_mm"], dtype=float) / 2
+    offset = np.array(pr.params["incoming_offset_mm"], dtype=float)
+    roles = set(pr.params["already_in_place"])
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            members = _insertion_members(ctx, roles)
+            _check_insertion_poses(ctx, members, seat, half, offset)
+            # From outside, any positive solid overlap must cross a boundary
+            # triangle through the box interior, even if the seat is enclosed.
+            hits = []
+            for i, role, vertices in members:
+                inst = ctx.sub.instances[i]
+                shift = np.asarray(inst.translate_mm, dtype=float)
+                faces = ctx.meshes[inst.file].faces
+                hit = _insertion_hits(vertices, faces, shift, seat, half, offset)
+                if hit is not None:
+                    delta = offset * float(1 - hit.witness)
+                    volume, location = _insertion_witness(vertices, faces, shift - seat - delta, half, seat + delta, hit)
+                    hits.append((i, role, hit, volume, location))
+    except (ArithmeticError, ValueError, RuntimeError) as exc:
+        message = f"Could not verify insertion because {exc}"
+        yield Finding(
+            pr.type,
+            False,
+            f"{where}: {message}",
+            plain=message + ".",
+            fix="Check the part meshes, roles and placements, then give the full size and both poses in assembly coordinates.",
+        )
+        return
+
+    checked = [i for i, _, _ in members]
+    if not hits:
+        yield Finding(
+            pr.type,
+            True,
+            f"The declared envelope clears {plural(len(checked), 'selected instance')} along the straight path, including both endpoints.",
+            hint={"checked_instances": checked},
+        )
+        return
+    length = math.hypot(*offset)
+    for i, role, hit, volume, location in hits:
+        first, last = float(hit.enter) * length, float(hit.leave) * length
+        travel = float(hit.witness) * length
+        position = ", ".join(f"{x:.12g}" for x in location)
+        message = f"Instance {i} ({role}) blocks the held item after {first:.15g} mm of travel"
+        amount = f"by {volume:.12g} mm^3 " if volume is not None else ""
+        details = f"At {travel:.15g} mm, the solids overlap {amount}near ({position}) mm"
+        if volume is None:
+            details += ". The overlap volume could not be measured reliably"
+        yield Finding(
+            pr.type,
+            False,
+            f"{message}. {details}.",
+            ctx.sub.instances[i].file,
+            volume,
+            0.0,
+            location=location,
+            hint={
+                "checked_instances": checked,
+                "instance": i,
+                "role": role,
+                "surface_interval_mm": [first, last],
+                "witness_travel_mm": travel,
+            },
+            plain=f"{message} near ({position}) mm.",
+            fix=(
+                f"Make room at the seat and along the path. If the seat clears, insert the item before fitting {role!r} "
+                "and check that later step separately."
+            ),
+        )
+
+
+PROBES["insertion_path"] = insertion_path
+
+
+def _part_probe(ctx: Context, pr: Probe, where: str, fn: ProbeFn) -> Iterator[Finding]:
+    roles = [part.role for part in ctx.sub.parts]
+    if pr.role is None and len(ctx.sub.parts) > 1:
+        raise SpecError(f"{where} ({pr.type}).role is required to select a part in a multi-part submission")
+    if pr.type != "sweep_clearance":
+        for key, role in (("role", pr.role), ("other_role", pr.params.get("other_role"))):
+            if role is not None and roles.count(role) > 1:
+                raise SpecError(f"{where} ({pr.type}).{key} '{role}' matches multiple parts; use a unique role")
+    part = ctx.sub.part_for_role(pr.role)
+    mesh = ctx.meshes.get(part.file) if part is not None else None
+    if part is None or mesh is None:
+        yield Finding(
+            pr.type, False, f"{where}: no loaded part with role '{pr.role}'", tier=1,
+            plain=(f"The brief's {pr.type} check is for the part with role '{pr.role}', but no part has that role."
+                   if part is None else f"The brief's {pr.type} check could not load {part.file}."),
+            fix=(f"Give a part role '{pr.role}' in submission.json, or change the role in the brief."
+                 if part is None else "Fix the mesh load error and check again."),
+        )
+        return
+    yield from fn(ctx, pr, mesh, part.file)
+
+
 def run_probes(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
-    roles = [part.role for part in ctx.sub.parts]
     for index, pr in enumerate(ctx.brief.probes):
         where = f"probes[{index}]"
         validate_probe(pr, where, min_clearance_mm=ctx.profile.min_clearance_mm)
-        if pr.role is None and len(ctx.sub.parts) > 1:
-            raise SpecError(f"{where} ({pr.type}).role is required to select a part in a multi-part submission")
-        if pr.type != "sweep_clearance":
-            for key, role in (("role", pr.role), ("other_role", pr.params.get("other_role"))):
-                if role is not None and roles.count(role) > 1:
-                    raise SpecError(f"{where} ({pr.type}).{key} '{role}' matches multiple parts; use a unique role")
-        part = ctx.sub.part_for_role(pr.role)
-        mesh = ctx.meshes.get(part.file) if part is not None else None
-        if part is None or mesh is None:
-            out.append(
-                Finding(
-                    pr.type, False, f"{where}: no loaded part with role '{pr.role}'", tier=1,
-                    plain=(f"The brief's {pr.type} check is for the part with role '{pr.role}', but no part has that role."
-                           if part is None else f"The brief's {pr.type} check could not load {part.file}."),
-                    fix=(f"Give a part role '{pr.role}' in submission.json, or change the role in the brief."
-                         if part is None else "Fix the mesh load error and check again."),
-                )
-            )
-            continue
-        out.extend(PROBES[pr.type](ctx, pr, mesh, part.file))
+        out.extend(PROBES[pr.type](ctx, pr, where))
     return out
 
 
