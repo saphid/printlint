@@ -7,6 +7,7 @@ import math
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -34,6 +35,8 @@ _ENDER3_RE = re.compile(
 )
 _NOZZLE_DIAM_RE = re.compile(r"^;\s*nozzle_diameter\s*[:=]\s*(.+)$", re.IGNORECASE)
 _FILAMENT_TYPE_RE = re.compile(r"^;\s*filament_type\s*[:=]\s*(.+)$", re.IGNORECASE)
+_FILAMENT_DENSITY_RE = re.compile(r"^;\s*filament_density\s*[:=]\s*(.+)$", re.IGNORECASE)
+_FILAMENT_USAGE_RE = re.compile(r"^;\s*(?:total )?filament (?:used|weight|length) \[(?:g|mm|m)\]\s*[:=]\s*(.+)$", re.IGNORECASE)
 _PLATE_NUM_RE = re.compile(r"plate[_\-]?(\d+)", re.IGNORECASE)
 
 _PRINTER_MODEL_ID_MAP: dict[str, str] = {
@@ -69,6 +72,7 @@ class _ProjectMeta:
     nozzle_diameter_mm: float | None = None
     filament_types: tuple[str, ...] = ()
     curr_bed_type: str | None = None
+    invalid_density_slots: frozenset[int] = frozenset()
 
 
 def _clean_meta_str(raw: str | None) -> str | None:
@@ -92,6 +96,27 @@ def _try_float(raw: Any) -> float | None:
         return val if math.isfinite(val) else None
     except ValueError:
         return None
+
+
+def _filament_values(raw: Any) -> list[Any]:
+    """Keep empty positions aligned with T0..T254 without splitting unbounded lists."""
+    if isinstance(raw, list):
+        return raw[:255]
+    if isinstance(raw, str):
+        fields = re.finditer(r"([^,;]*)(?:[,;]|$)", raw)
+        return [match[1] for match in islice(fields, 255) if match[0]]
+    return [raw]
+
+
+def _invalid_density_slots(raw: Any) -> frozenset[int]:
+    invalid = set()
+    for slot, value in enumerate(_filament_values(raw), 1):
+        if value is None or (isinstance(value, str) and not _clean_meta_str(value)):
+            continue
+        density = _try_float(str(value)) if isinstance(value, (str, int, float)) else None
+        if density is None or density <= 0:
+            invalid.add(slot)
+    return frozenset(invalid)
 
 
 def _parse_first_float(raw: Any) -> float | None:
@@ -305,6 +330,7 @@ def _parse_project_settings_json(raw_bytes: bytes) -> _ProjectMeta | None:
         ),
         nozzle_diameter_mm=_parse_first_float(data.get("nozzle_diameter")),
         filament_types=_parse_str_list(data.get("filament_type")),
+        invalid_density_slots=_invalid_density_slots(data.get("filament_density")),
         curr_bed_type=_clean_meta_str(
             data.get("curr_bed_type") if isinstance(data.get("curr_bed_type"), str) else None
         ),

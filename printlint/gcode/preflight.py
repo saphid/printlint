@@ -187,17 +187,20 @@ def check_mixed_materials(analysis: GcodeAnalysis, src: str) -> list[Finding]:
 
 def check_flush_waste(analysis: GcodeAnalysis, src: str) -> list[Finding]:
     """G011: AMS flush + prime tower mass exceeds the printed model mass."""
-    if analysis.tool_changes <= 0:
+    if analysis.tool_changes <= 0 or analysis.filament_g is None:
         return []
-    waste_g = round(analysis.flush_g + analysis.prime_tower_g, 2)
-    if waste_g <= 0.0 or analysis.filament_g is None:
+    flush_g, prime_tower_g = analysis.flush_g, analysis.prime_tower_g
+    if flush_g is None or prime_tower_g is None:
+        return []
+    waste_g = round(flush_g + prime_tower_g, 2)
+    if waste_g <= 0.0:
         return []
     model_g = max(round(analysis.filament_g - waste_g, 2), 0.0)
     ratio = waste_g / model_g if model_g > 0 else math.inf
     per_layer = analysis.tool_changes / max(analysis.layer_count, 1)
     hint = {
-        "flush_g": analysis.flush_g,
-        "prime_tower_g": analysis.prime_tower_g,
+        "flush_g": flush_g,
+        "prime_tower_g": prime_tower_g,
         "model_g": model_g,
         "waste_ratio": round(ratio, 2) if math.isfinite(ratio) else None,
         "tool_changes": analysis.tool_changes,
@@ -205,7 +208,7 @@ def check_flush_waste(analysis: GcodeAnalysis, src: str) -> list[Finding]:
     }
     ok = ratio < WASTE_RATIO_LIMIT
     msg = (
-        f"flush {analysis.flush_g:.1f} g + prime tower {analysis.prime_tower_g:.1f} g = {waste_g:.1f} g waste "
+        f"flush {flush_g:.1f} g + prime tower {prime_tower_g:.1f} g = {waste_g:.1f} g waste "
         f"vs {model_g:.1f} g model ({analysis.tool_changes} tool changes, {per_layer:.1f}/layer)"
     )
     if not ok:

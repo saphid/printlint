@@ -308,6 +308,8 @@ Every check declares *how* we know it is true so exact physical laws aren't mixe
 
 **G008 has two severities.** The catalog lists `error`, the highest severity. A printer or nozzle mismatch is an error when you explicitly selected that printer or nozzle, otherwise a warning. A custom printer's `base` identifies the hardware; `name` is only a nickname. A filament family mismatch is a warning. A missing `printer_model_id` in a plate's `slice_info.config` also warns: printlint cannot verify that ID, even if another field names the model. That alone is not a mismatch. Check the selected printer in the slicer and re-slice if it is wrong.
 
+An invalid `filament_density` for a used slot is a G008 error even if the printer ID matches. Reload the inherited printer and filament presets, verify a positive, finite density and slice again. The affected plate and archive report `null` for `filament_g`, `flush_g` and `prime_tower_g` rather than substituting a default or summing only good plates. Individual `filaments[].used_g` values are slicer declarations, not verified weights. Missing density, unused slots and a smaller printable area alone do not trigger this error.
+
 ### Typed Briefs, Probes & Profiles
 
 See [`examples/briefs/`](examples/briefs/) for full task briefs. Available `[[probes]]` types:
