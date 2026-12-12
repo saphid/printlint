@@ -354,16 +354,17 @@ def recorded(prepared, tmp_path_factory):
     return root
 
 
+@pytest.mark.parametrize("record", ["bound", "missing", "stale"])
 @pytest.mark.parametrize(("part", "command", "layer", "reason"), [
     ("body", b"M109 R200", 2, "nozzle target mismatch"),
     ("lid", b"M140 S0", 2, "bed target"),
     ("lid", b"M190 S60 R45", 2, "Unknown heater target"),
     ("body", None, 1, "missing command"),
 ])
-def test_saved_targets_rechecked_before_resume_or_observations(recorded, tmp_path, part, command, layer, reason):
+def test_saved_targets_rechecked_before_resume_or_observations(recorded, tmp_path, part, command, layer, reason, record):
     root = shutil.copytree(recorded, tmp_path / "old")
-    # All saved hashes and build bindings agree. The old snapshot alone
-    # cannot establish the heater commands in this response.
+    # All job hashes agree. Even a broken assembly record must not hide a
+    # contradiction between the saved snapshot and the actual commands.
     state = json.loads((root / "project.json").read_bytes())
     directory = root / state["jobs"] / part
     gcode = directory / "job.gcode"
@@ -377,9 +378,13 @@ def test_saved_targets_rechecked_before_resume_or_observations(recorded, tmp_pat
     saved = json.loads(manifest.read_bytes())
     saved["artifacts"]["job.gcode"] = state["hashes"][part]["job.gcode"] = _digest(gcode)
     manifest.write_text(json.dumps(saved))
-    progress = json.loads(_progress(root).read_bytes())
-    progress["prepared"]["manifests"][part] = state["hashes"][part]["manifest.json"] = _digest(manifest)
-    _progress(root).write_text(json.dumps(progress))
+    state["hashes"][part]["manifest.json"] = _digest(manifest)
+    if record == "bound":
+        progress = json.loads(_progress(root).read_bytes())
+        progress["prepared"]["manifests"][part] = state["hashes"][part]["manifest.json"]
+        _progress(root).write_text(json.dumps(progress))
+    elif record == "missing":
+        _progress(root).unlink()
     (root / "project.json").write_text(json.dumps(state))
     before = _snapshot(root)
     for action in ({}, {"preset": maker.PRESET}, {"counts": [part, 0, 1]}, {"fit": "failed"}):
@@ -417,12 +422,24 @@ def test_confirmations_require_each_job_even_with_the_same_build_id(prepared, tm
     manifest = root / state["jobs"] / part / "manifest.json"
     job = json.loads(manifest.read_bytes())
     gcode = manifest.with_name("job.gcode")
-    gcode.write_text("; different test job")
+    # A different, still valid job isolates the stale assembly binding.
+    gcode.write_bytes(gcode.read_bytes().replace(b"on test", b"on another day"))
     job["artifacts"]["job.gcode"] = state["hashes"][part]["job.gcode"] = _digest(gcode)
     manifest.write_text(json.dumps(job))
     state["hashes"][part]["manifest.json"] = _digest(manifest)
     (root / "project.json").write_text(json.dumps(state))
     _reject_progress(root)
+
+
+def test_missing_record_alone_preserves_checked_page_and_sheet(recorded, tmp_path):
+    root = shutil.copytree(recorded, tmp_path / "missing")
+    path = _progress(root)
+    saved = path.read_bytes()
+    path.unlink()
+    _reject_progress(root)
+    assert maker.RECOVERY in _call(root)["content"][0]["text"]
+    path.write_bytes(saved)
+    assert _call(root)["structuredContent"]["operator"]["fit"] == "assembled"
 
 
 @pytest.mark.parametrize("change", ["legacy-project", "standalone", "geometry"])

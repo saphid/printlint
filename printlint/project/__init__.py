@@ -171,14 +171,6 @@ def _project_sheet(design: Path, pair: Path, state: dict[str, Any], *, initializ
                 raise ValueError(RECOVERY)
             if not checked and (saved.get("fit") != "pending" or saved.get("counts") != {f"{part}.stl": [0, 0] for part in PARTS}):
                 raise ValueError(RECOVERY)
-            # An older, correctly bound pair can predate the all-moves check.
-            # Recheck the original bytes before accepting or changing observations.
-            for part in PARTS:
-                model = Path(state["design"][f"{part}.stl"] + ".stl")
-                try:
-                    verify_output(pair / part / "job.gcode", model)
-                except (OSError, SliceError) as error:
-                    raise ChangedInputs(f"{part}: {error}. Do not print. {_SIBLING}") from error
             _replace(stage / "progress.json", json.dumps(saved))
         try:
             sheet = build_sheet(design, stage, counts=counts, fit=fit)
@@ -248,6 +240,16 @@ def _jobs(root: Path, state: dict[str, Any]) -> dict[str, Any]:
             **{key: metrics[key] for key in ("layer_count", "nozzle_temp_c", "bed_temp_c")},
         }
     return jobs
+
+
+def _verify_saved_commands(root: Path, jobs: dict[str, Any]) -> None:
+    """Older jobs can predate the all-moves check. A broken assembly record must not mask a bad job."""
+    for part, job in jobs.items():
+        model = Path(job["manifest"]["input_sha256"] + ".stl")
+        try:
+            verify_output(root / job["directory"] / "job.gcode", model)
+        except (OSError, SliceError) as error:
+            raise ChangedInputs(f"{part}: {error}. Do not print. {_SIBLING}") from error
 
 
 def _summary(root: Path, state: dict[str, Any], model: Box | Folio, report: dict[str, Any], jobs: dict[str, Any],
@@ -360,6 +362,7 @@ def project(
             state, model, report = _validated_design(root)
             directory = root / "design"
             jobs = _jobs(root, state)
+            _verify_saved_commands(root, jobs)
             validating = False
             if preset and report["passed"] and not jobs:
                 unsliced = _summary(root, state, model, report, {}, None, None)

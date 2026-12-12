@@ -125,13 +125,16 @@ or fit observations.
 
 Each resume, preset reuse or observation rechecks heater commands in both saved
 jobs, including jobs prepared by earlier builds. This needs no slicer installation.
-If a target is wrong or cannot be verified, the command refuses the pair and
-replaces the project page with a stop notice. It preserves the original jobs,
-assembly sheet and observations. Printed or previously opened pages are still
-snapshots. Stop using them if the command reports an error.
+If a target is wrong or cannot be verified, the command replaces the project
+page with a stop notice and removes both download links, even if the observation
+record is also missing or stale. The original jobs, assembly sheet and saved
+observations stay intact. Printed or previously opened pages are still snapshots.
+Stop using them if the command reports an error.
 
-If the observation record is missing, belongs to another build or predates the
-binding, the project refuses to use it and leaves the sheet and page unchanged.
+Once both jobs pass these checks, the command checks the observation record.
+If the record is missing, belongs to another build or predates the binding,
+the command refuses to use it and leaves the sheet and page unchanged.
+
 In either case, restore an intact, matching copy or create a new sibling.
 Run the following command **inside the affected project** with an unused name.
 
