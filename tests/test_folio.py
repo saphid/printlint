@@ -1,13 +1,17 @@
+import base64
+import binascii
 import hashlib
 import json
+import re
 import shutil
 import tomllib
 from dataclasses import replace
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
 import manifold3d as md
 import pytest
+from PIL import Image, UnidentifiedImageError
 
 from printlint.check import check
 from printlint.cli import main
@@ -40,6 +44,39 @@ def folio(tmp_path_factory):
     return root
 
 
+def _folio_markup(page, root):
+    def validate_png(match):
+        data = base64.b64decode(match[0], validate=True)
+        with Image.open(BytesIO(data), formats=["PNG"]) as image:
+            image.load()
+        return ""
+
+    markup, count = re.subn(r'(?<=<img src="data:image/png;base64,)[^"]+(?=")', validate_png, page)
+    assert count == page.count("data:image/png;base64,") == page.count("<img") == 2
+    forbidden = ("MK4", "PLA", "body.stl", "Lower it", str(root), "<script")
+    found = [text for text in forbidden if text in markup]
+    assert not found, found
+    return markup
+
+
+def test_folio_markup_checks_only_exempt_inline_png_data(tmp_path):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAABCAIAAACUgoPjAAAAFUlEQVR4AQEKAPX/AAAAPLAxMK4xAAnvAi0dW9PBAAAAAElFTkSuQmCC"
+    assert "PLA" in png and "MK4" in png
+    images = f'<img src="data:image/png;base64,{png}" alt="Tray">' * 2
+    assert _folio_markup(images, tmp_path) == images.replace(png, "")
+    for extra in ("<p>Print in PLA</p>", '<a href="MK4.ini">Preset</a>', f"<p>{tmp_path}</p>", "<script></script>"):
+        with pytest.raises(AssertionError):
+            _folio_markup(images + extra, tmp_path)
+    with pytest.raises(AssertionError):
+        _folio_markup(images.replace('alt="Tray"', 'alt="Lower it"'), tmp_path)
+    with pytest.raises(AssertionError):
+        _folio_markup(images * 2, tmp_path)
+    with pytest.raises(binascii.Error):
+        _folio_markup(images.replace(png, png + "!", 1), tmp_path)
+    with pytest.raises(UnidentifiedImageError):
+        _folio_markup(images.replace(png, "bm90IFBORw==", 1), tmp_path)
+
+
 def test_folio_project(folio, tmp_path):
     result = project(str(folio))
     assert result["status"] == "vendor-handoff" and result["geometry_strict"]
@@ -68,11 +105,13 @@ def test_folio_project(folio, tmp_path):
     assert slide["lift_1_mm_overlap_mm3"] == pytest.approx(143.26, abs=0.01)
     assert slide["overrun_0_8_mm_overlap_mm3"] == pytest.approx(189.48, abs=0.01)
     assert not slide["opening_latch"]
-    page = (folio / "index.html").read_text(encoding="utf-8")
-    assert page.count("data:image/png;base64,") == 2
+    page = _folio_markup((folio / "index.html").read_text(encoding="utf-8"), folio)
     assert "microSD4 · seat 10.50 mm" in page and "USB2 · seat 1.50 mm" in page
     assert all(text in page for text in ("PETG", "Bambu Studio", "slide right (+X)", "Slide left (−X)", "No latch", "--sd-push"))
-    assert not any(text in page for text in ("MK4", "PLA", "body.stl", "Lower it", str(folio), "<script"))
+    links = re.findall(r'href="([^"#]+)"', page)
+    assert {"design/tray.stl", "design/lid.stl", "design/assembly.md"} <= set(links)
+    for link in links:
+        assert (folio / link).resolve().is_relative_to(folio.resolve()) and (folio / link).is_file()
     alternate = _mcp(tmp_path / "alternate", design="folio")["structuredContent"]
     assert alternate == {**result, "page": alternate["page"]}
 
