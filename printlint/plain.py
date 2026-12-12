@@ -107,8 +107,11 @@ def _shell_arg(path: Path) -> str:
     return '"' + s + '"'
 
 
-def printer_label(model: str, name: str) -> str:
+def profile_label(model: str, name: str) -> str:
     return model if model == name else f"{model} (profile nickname: '{name}')"
+
+
+printer_label = profile_label
 
 
 def orient_cmd(path: str | Path, *, seat: bool = False, printer: str = "p1s") -> str:

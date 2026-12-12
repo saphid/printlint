@@ -11,7 +11,7 @@ from . import feedback
 from ._version import __version__
 from .check import Report, check, inspect_target
 from .geometry import face_cap
-from .plain import plural, printer_label, words
+from .plain import plural, printer_label, profile_label, words
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
 from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
@@ -447,7 +447,8 @@ def _print_report(rep: Report, passed: bool, *, details: bool) -> None:
     profile = rep.metrics.get("profile")
     if profile:
         printer = printer_label(profile["printer_base"], profile["printer"])
-        summary += f" | Profile: {printer} / {profile['material']} / {profile['nozzle_mm']:g} mm nozzle"
+        material = profile_label(profile["material_base"], profile["material"])
+        summary += f" | Profile: {printer} / {material} / {profile['nozzle_mm']:g} mm nozzle"
     print(f"{'PASS' if passed else 'FAIL'}: {summary}")
 
     for f in errors + warnings:

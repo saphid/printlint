@@ -167,6 +167,33 @@ def test_g008_compares_printer_base_not_display_name(tmp_path, base, label, slic
     assert report.passed is ("error" not in drift)
 
 
+@pytest.mark.parametrize("base,label,filament,drift", [
+    ("petg", "Ocean Blue", "PLA", True),
+    ("petg", "Ocean Blue", "PETG", False),
+    ("pla", "PETG", "PLA", False),
+    ("pla", "PETG", "PETG", True),
+])
+def test_g008_compares_material_base_not_display_name(tmp_path, capsys, base, label, filament, drift):
+    profile = tmp_path / "material.toml"
+    profile.write_text(f'[material]\nbase="{base}"\nname="{label}"\n')
+    target = sliced(tmp_path)
+    target.write_text(f"; filament_type = {filament}\n" + target.read_text())
+    report = check(target, profile_file=profile)
+    assert report.passed and report.passed_strict is not drift
+    assert [row.rule for row in report.warnings if not row.ok] == (["G008"] if drift else [])
+    assert main(["check", str(target), "--profile", str(profile), "--strict", "--details"]) == int(drift)
+    lines = capsys.readouterr().out.splitlines()
+    identity = f"{base} (profile nickname: '{label}')"
+    assert identity in lines[0]
+    if drift:
+        for prefix in ("WARN G008", "     Details:"):
+            assert identity in next(line for line in lines if line.startswith(prefix))
+    result = mcp_check(target, profile=str(profile), strict=True)["structuredContent"]
+    assert result["passed"] is not drift
+    assert result["metrics"]["profile"]["material"] == label
+    assert result["metrics"]["profile"]["material_base"] == base
+
+
 @pytest.mark.parametrize("model,exit_code", [("P1S", 1), ("A1 mini", 0)])
 def test_g008_identifies_hardware_and_conflicting_nickname(tmp_path, capsys, model, exit_code):
     profile = tmp_path / "printer.toml"

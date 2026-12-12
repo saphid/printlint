@@ -14,7 +14,7 @@ from scipy.spatial.distance import cdist
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
-from ..plain import mm, num, plural, printer_label, where
+from ..plain import mm, num, plural, printer_label, profile_label, where
 from ..profiles import PRINTER_PROFILES, PrintProfile
 from ..rules import Finding
 from .metadata import _material_family, _normalize_printer_model
@@ -681,22 +681,23 @@ def _check_single_plate(
             g008_issues += 1
 
         if analysis.declared_filament_types:
-            profile_fam = _material_family(profile.material.name)
+            active_material = profile.material.base or profile.material.name
+            profile_fam = _material_family(active_material)
             detected_fams = {
                 fam for raw_t in analysis.declared_filament_types if (fam := _material_family(raw_t)) is not None
             }
             if profile_fam is not None and detected_fams and profile_fam not in detected_fams:
                 raw_types = ", ".join(dict.fromkeys(analysis.declared_filament_types))
+                material = profile_label(active_material, profile.material.name)
                 findings.append(
                     Finding(
                         "G008",
                         False,
-                        f"sliced filament type(s) [{raw_types}] conflict with active material profile "
-                        f"'{profile.material.name}'",
+                        f"sliced filament type(s) [{raw_types}] conflict with active material profile {material}",
                         src,
                         severity="warning",
                         tier=2,
-                        plain=f"This file was sliced for {raw_types} filament, but you are checking for {profile.material.name}.",
+                        plain=f"This file was sliced for {raw_types} filament, but you are checking for {material}.",
                         fix="Slice again with the filament you will load, or check with --material to match the file.",
                     )
                 )

@@ -50,6 +50,7 @@ class MaterialProfile:
     softening_c: float
     default_bed_c: float
     brittle_z_layers: bool = False
+    base: str | None = None
 
 
 PRINTER_PROFILES: dict[str, PrinterProfile] = {
@@ -260,6 +261,7 @@ class PrintProfile:
             "printer": self.printer.name,
             "printer_base": self.printer.base or self.printer.name,
             "material": self.material.name,
+            "material_base": self.material.base or self.material.name,
             "bed_mm": list(self.bed_mm),
             "bed_margin_mm": self.bed_margin_mm,
             "exclusion_zones_mm": [list(z) for z in self.exclusion_zones_mm],
@@ -420,6 +422,7 @@ def resolve_profile(
     if m_sec:
         m_prof = replace(
             m_prof,
+            base=m_name,
             name=m_sec.get("name", m_prof.name),
             density_g_cm3=_number("density_g_cm3", m_sec.get("density_g_cm3", m_prof.density_g_cm3)),
             default_infill=_number("default_infill", m_sec.get("default_infill", m_prof.default_infill)),
