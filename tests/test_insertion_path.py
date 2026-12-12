@@ -102,6 +102,101 @@ def test_sliding_face_touch_and_positive_interference(frame, shift):
     assert not tiny.ok and tiny.hint["instance"] == 6 and tiny.value != 0
 
 
+def _slide_past_bar(root, corner, shift, angles, center, *, seat=-2, travel=10):
+    bar = trimesh.creation.box(bounds=[corner, np.add(corner, (12, 12, 4))])
+    obstacle = Instance("bar.obj", (shift, 0, 0), angles)
+    sub = Submission(root, (Part("bar.obj", role="bar"),), 0, (obstacle,))
+    return _probe(
+        Context(GLUED, sub, {"bar.obj": bar}),
+        size_mm=[2, 2, 2], seated_center_mm=[*center, seat], incoming_offset_mm=[0, 0, travel], already_in_place=["bar"],
+    )
+
+
+@pytest.mark.parametrize("angles", [(0, 0, 45), (180, 180, -135)])
+def test_rotated_face_contact_at_x_plus_y_ten(tmp_path, angles):
+    def slide(center_x):
+        return _slide_past_bar(tmp_path, (0, 0, 0), 10, angles, (center_x, 3))
+
+    assert slide(5).ok and slide(5 - 1 / 64).ok
+    bite = slide(5 + 1 / 64)
+    assert not bite.ok and bite.value == pytest.approx(1 / 4096)
+    assert bite.hint["surface_interval_mm"] == [3, 9] and bite.hint["witness_travel_mm"] == 6
+    assert slide(math.nextafter(5, -math.inf)).ok
+    tiny = slide(math.nextafter(5, math.inf))
+    assert not tiny.ok and tiny.hint["instance"] == 0
+
+
+@pytest.mark.parametrize("angles", [(0, 0, 30), (180, 180, -150)])
+def test_rotated_edge_contact_at_y_five(tmp_path, angles):
+    def slide(center_y):
+        return _slide_past_bar(tmp_path, (10, 0, 0), 0, angles, (9, center_y))
+
+    assert slide(4).ok and slide(4 - 1 / 64).ok
+    remote = slide(1)
+    assert not remote.ok and "misses" in remote.message and remote.location is None
+    bite = slide(4 + 1 / 64)
+    assert not bite.ok and bite.value == pytest.approx(4 / (math.sqrt(3) * 64**2))
+    assert bite.hint["surface_interval_mm"] == [3, 9] and bite.hint["witness_travel_mm"] == 6
+    assert slide(math.nextafter(4, -math.inf)).ok
+    tiny = slide(math.nextafter(4, math.inf))
+    assert not tiny.ok and tiny.hint["instance"] == 0
+
+
+@pytest.mark.parametrize(
+    "yaw, left, shift, center, blocked_above",
+    [(45, 0, 10, (5, 3), True), (30, 10, 0, (9, 4), False), (30, -8, 0, (-7, -5), True)],
+)
+def test_adjacent_angles_do_not_snap_to_contact(tmp_path, yaw, left, shift, center, blocked_above):
+    for direction, blocked in [(math.inf, blocked_above), (-math.inf, not blocked_above)]:
+        angle = math.nextafter(yaw, direction)
+        result = _slide_past_bar(tmp_path, (left, 0, 0), shift, (0, 0, angle), center)
+        assert result.ok == (not blocked)
+        if blocked:
+            assert result.hint["instance"] == 0
+
+
+@pytest.mark.parametrize(
+    "yaw, left, shift, edge, center_y",
+    [(45, 20, 0, 4 * math.sqrt(2), 23), (30, -8, 6, -4 * math.sqrt(3), 6)],
+)
+def test_first_representable_position_inside_a_rotated_edge(tmp_path, yaw, left, shift, edge, center_y):
+    """The minimum X is 4√2 or −4√3. Both round up, just inside the solid."""
+
+    def slide(center_x):
+        return _slide_past_bar(tmp_path, (left, 0, 0), shift, (0, 0, yaw), (center_x, center_y))
+
+    assert slide(math.nextafter(edge - 1, -math.inf)).ok
+    hit = slide(edge - 1)
+    assert not hit.ok and hit.hint["instance"] == 0
+
+
+@pytest.mark.parametrize(
+    "angle,corner,center_y,minimum_x",
+    [(45, (0, -8, 0), -6, -4), (45, (0, 8, 0), 6, 4), (30, (-2, 0, 4), -2, 0), (30, (2, 0, -4), 2, 0)],
+)
+def test_contact_after_two_turns(tmp_path, angle, corner, center_y, minimum_x):
+    """At 45° X = u/√2 + (v + w)/2. At 30° X = (√3 (2u + w) + v)/4."""
+
+    def slide(center_x):
+        return _slide_past_bar(tmp_path, corner, 0, (angle, angle, 0), (center_x, center_y), seat=-20, travel=40)
+
+    touching = minimum_x - 1
+    assert slide(touching).ok
+    bite = slide(math.nextafter(touching, math.inf))
+    assert not bite.ok and bite.hint["instance"] == 0
+
+
+def test_tiny_rotation_is_resolved_or_reported(tmp_path):
+    def slide(yaw):
+        return _slide_past_bar(tmp_path, (0, 0, 0), 0, (0, 0, yaw), (0, -1))
+
+    assert slide(0).ok and slide(1e-16).ok
+    bite = slide(-1e-16)
+    assert not bite.ok and bite.hint["instance"] == 0
+    unresolved = slide(1e-20)
+    assert not unresolved.ok and "rotation is too small" in unresolved.message and unresolved.location is None
+
+
 def test_every_instance_and_file_with_the_selected_role_is_checked(frame):
     params = dict(size_mm=[65, 48, 8], seated_center_mm=[46.5, 25, 6])
     assert _probe(frame, **params).ok

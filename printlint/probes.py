@@ -11,6 +11,8 @@ import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from decimal import Context as DecimalContext
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from functools import wraps
 from itertools import chain
@@ -20,7 +22,6 @@ import manifold3d as m3d
 import numpy as np
 import shapely
 import trimesh
-from scipy.special import cosdg, sindg
 from shapely.geometry import MultiPoint, Point, Polygon
 
 from .geometry import MAX_MESH_FACES, count_degenerate_faces, load_mesh_strict, min_surface_distance, trimesh_to_manifold
@@ -995,18 +996,96 @@ class _Interference:
         return (self.enter + self.leave) / 2
 
 
+def _integer_grid(values: np.ndarray) -> tuple[np.ndarray, int]:
+    """Lift binary coordinates to a common power-of-two denominator before arithmetic."""
+    scale = max(value.as_integer_ratio()[1] for value in values.flat)
+    return np.frompyfunc(int, 1, 1)(values * scale), scale
+
+
+def _insertion_turn(angle: float, scale: int) -> tuple[int, int]:
+    """Resolve nonstandard angles without losing a one-ULP turn near 30° or 45°.
+
+    On [0, π/4] the first omitted cosine term is at most (π/4)^38 / 38!
+    < 2e-49. This leaves guard digits for the 128 fractional bits.
+    """
+    with localcontext(DecimalContext(prec=50)):
+        pi = Decimal("3.1415926535897932384626433832795028841971693993751")
+        radians = Decimal.from_float(angle) * pi / 180
+        cosine, sine = Decimal(1), radians
+        term = cosine
+        for power in range(2, 37, 2):
+            term *= -radians * radians / (power * (power - 1))
+            cosine += term
+            sine += term * radians / (power + 1)
+        adjacent = round(cosine * scale)
+        if adjacent == scale:
+            raise ValueError(f"the {angle:g}° rotation is too small to resolve for insertion")
+        return adjacent, round(sine * scale)
+
+
+def _insertion_rotation(angles: tuple[float, float, float]) -> tuple[np.ndarray, int]:
+    """Compose static XYZ before putting any vertices on the projection grid.
+
+    Each entry stores coefficients of (1, √2, √3, √6). Multiplying by √2
+    rearranges (a, b, c, d) to (2b, a, 2d, c), and √3 gives (3c, 3d, a, b).
+    This keeps common factors together through all three turns, so equal
+    terms cancel before we approximate any roots.
+    """
+    unit = 1 << 128
+    matrix = np.zeros((3, 3, 4), dtype=object)
+    matrix[:, :, 0] = np.eye(3, dtype=int)
+    scale = 1
+    for axis, degrees in enumerate(angles):
+        if not degrees:
+            continue
+        angle = math.remainder(degrees, 90)
+        first, second = (axis + 1) % 3, (axis + 2) % 3
+        pair = matrix[:, [first, second]]
+        if abs(angle) == 45:
+            adjacent = opposite = pair[..., [1, 0, 3, 2]] * [2, 1, 2, 1]
+            denominator = 2
+        elif abs(angle) == 30:
+            adjacent = pair[..., [2, 3, 0, 1]] * [3, 3, 1, 1]
+            opposite = pair
+            denominator = 2
+        elif angle:
+            cosine, sine = _insertion_turn(abs(angle), unit)
+            adjacent, opposite = pair * cosine, pair * sine
+            denominator = unit
+        else:
+            adjacent, opposite, denominator = pair, pair * 0, 1
+        sign = -1 if angle < 0 else 1
+        left = adjacent[:, 0] - sign * opposite[:, 1]
+        right = adjacent[:, 1] + sign * opposite[:, 0]
+        for _ in range(round((degrees - angle) / 90) % 4):
+            left, right = -right, left
+        matrix[:, first], matrix[:, second] = left, right
+        matrix[:, axis] *= denominator
+        scale *= denominator
+    coefficients = matrix @ [math.isqrt(root * unit**2) for root in (1, 2, 3, 6)]
+    scale *= unit
+    divisor = math.gcd(scale, *coefficients.flat)
+    return coefficients // divisor, scale // divisor
+
+
+@dataclass(frozen=True)
+class _InsertionMember:
+    """Rotated local vertices in units of 1/scale mm. Translation is still separate."""
+
+    index: int
+    role: str
+    vertices: np.ndarray
+    scale: int
+
+
 def _insertion_hits(
-    vertices: np.ndarray, faces: np.ndarray, shift: np.ndarray, seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
+    member: _InsertionMember, faces: np.ndarray, shift: np.ndarray, seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
 ) -> _Interference | None:
     """Find a witness in the first continuous run of surface interference."""
-    # Binary floats share a power-of-two denominator. Scale before subtracting
-    # the seat, then use unbounded integers for the projection tests. Neither
-    # a distant origin nor a long approach may erase a thin interference.
-    space = np.vstack((shift, seat, half, offset, vertices))
-    scale = max(x.as_integer_ratio()[1] for x in space.flat)
-    xyz = np.frompyfunc(int, 1, 1)(space * scale)
-    delta, center, extent, motion = xyz[:4]
-    points = xyz[4:] + (delta - center)
+    path, path_scale = _integer_grid(np.vstack((shift, seat, half, offset)))
+    scale = max(path_scale, member.scale)
+    delta, center, extent, motion = path * (scale // path_scale)
+    points = member.vertices * (scale // member.scale) + (delta - center)
     minimum, maximum = np.minimum(0, motion) - extent, np.maximum(0, motion) + extent
     # Only discard triangles strictly outside or touching a supporting plane.
     # The remaining candidates still need all the separating axes above.
@@ -1036,7 +1115,7 @@ def _insertion_hits(
     return _Interference(first, last, point)
 
 
-def _insertion_members(ctx: Context, roles: set[str]) -> list[tuple[int, str, np.ndarray]]:
+def _insertion_members(ctx: Context, roles: set[str]) -> list[_InsertionMember]:
     if not ctx.sub.manifest_present or not ctx.sub.instances:
         raise ValueError("the probe needs a submission.json with assembly_instances")
     counts = Counter(inst.file for inst in ctx.sub.instances)
@@ -1074,36 +1153,50 @@ def _insertion_members(ctx: Context, roles: set[str]) -> list[tuple[int, str, np
         if pose in seen:
             raise ValueError(f"instance {index} duplicates a placement of {instance.file}")
         seen.add(pose)
-        # Static XYZ Euler angles, then translation. Degree trig preserves
-        # exact quarter turns. Keep the translation separate until projection.
-        vertices = np.array(ctx.meshes[instance.file].vertices, dtype=float, order="C")
-        for axis, degrees in enumerate(instance.rotate_deg):
-            angle = math.remainder(degrees, 360)
-            if angle:
-                i, j = (axis + 1) % 3, (axis + 2) % 3
-                s, c = sindg(angle), cosdg(angle)
-                vertices[:, [i, j]] = vertices[:, [i, j]] @ [[c, s], [-s, c]]
-        result.append((index, selected[instance.file], vertices))
+        vertices, scale = _integer_grid(np.asarray(ctx.meshes[instance.file].vertices))
+        if any(instance.rotate_deg):
+            rotation, unit = _insertion_rotation(instance.rotate_deg)
+            vertices = vertices @ rotation
+            scale *= unit
+        result.append(_InsertionMember(index, selected[instance.file], vertices, scale))
     return result
 
 
 def _check_insertion_poses(
-    ctx: Context, members: list[tuple[int, str, np.ndarray]], seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
+    ctx: Context, members: list[_InsertionMember], seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
 ) -> None:
-    """Use the group's bounds only to verify an outside start and a plausible approach."""
+    """Verify an outside start and plausible coordinates, independently of collision.
+
+    A real gap beside an angled edge can miss the entire group box. In that
+    case check the path bounds in the local axes of each rotated member.
+    """
+    def reaches(ends: np.ndarray, extent: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> bool:
+        return bool(np.all((ends.max(axis=0) + extent >= lower) & (ends.min(axis=0) - extent <= upper)))
+
     exact = np.frompyfunc(Fraction, 1, 1)
-    center, radius = exact(seat), exact(half)
-    start = center + exact(offset)
+    center, radius, travel = np.asarray(exact(np.vstack((seat, half, offset))))
+    start = center + travel
     bounds = np.array([
-        exact([v.min(axis=0), v.max(axis=0)]) + exact(ctx.sub.instances[i].translate_mm)
-        for i, _, v in members
+        exact([member.vertices.min(axis=0), member.vertices.max(axis=0)]) / member.scale
+        + exact(ctx.sub.instances[member.index].translate_mm)
+        for member in members
     ])
     lo, hi = bounds[:, 0].min(axis=0), bounds[:, 1].max(axis=0)
     if not np.any((start - radius >= hi) | (start + radius <= lo)):
         raise ValueError("the entire item must start outside the assembled bounds. Increase incoming_offset_mm")
-    # A stop may overhang the path while ending well above the seat.
-    if np.any((np.maximum(start, center) + radius < lo) | (np.minimum(start, center) - radius > hi)):
-        raise ValueError("the path misses the assembled bounds. Check seated_center_mm and incoming_offset_mm in assembly XYZ")
+    path = np.vstack((start, center))
+    if reaches(path, radius, lo, hi):
+        return
+    for member in members:
+        instance = ctx.sub.instances[member.index]
+        if all(degrees % 90 == 0 for degrees in instance.rotate_deg):
+            continue
+        axes, scale = _insertion_rotation(instance.rotate_deg)
+        local = (path - exact(instance.translate_mm)) @ axes.T
+        lower, upper = exact(ctx.meshes[instance.file].bounds) * scale
+        if reaches(local, abs(axes) @ radius, lower, upper):
+            return
+    raise ValueError("the path misses the assembled bounds. Check seated_center_mm and incoming_offset_mm in assembly XYZ")
 
 
 def _insertion_witness(
@@ -1140,15 +1233,16 @@ def insertion_path(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
             # From outside, any positive solid overlap must cross a boundary
             # triangle through the box interior, even if the seat is enclosed.
             hits = []
-            for i, role, vertices in members:
-                inst = ctx.sub.instances[i]
+            for member in members:
+                inst = ctx.sub.instances[member.index]
                 shift = np.asarray(inst.translate_mm, dtype=float)
                 faces = ctx.meshes[inst.file].faces
-                hit = _insertion_hits(vertices, faces, shift, seat, half, offset)
+                hit = _insertion_hits(member, faces, shift, seat, half, offset)
                 if hit is not None:
                     delta = offset * float(1 - hit.witness)
+                    vertices = np.asarray(member.vertices / member.scale, dtype=float, order="C")
                     volume, location = _insertion_witness(vertices, faces, shift - seat - delta, half, seat + delta, hit)
-                    hits.append((i, role, hit, volume, location))
+                    hits.append((member.index, member.role, hit, volume, location))
     except (ArithmeticError, ValueError, RuntimeError) as exc:
         message = f"Could not verify insertion because {exc}"
         yield Finding(
@@ -1160,7 +1254,7 @@ def insertion_path(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
         )
         return
 
-    checked = [i for i, _, _ in members]
+    checked = [member.index for member in members]
     if not hits:
         yield Finding(
             pr.type,

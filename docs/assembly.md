@@ -51,11 +51,18 @@ selects every matching file and all its `assembly_instances`, in manifest
 order. Match each selected quantity exactly. Indices start at zero.
 
 The whole blank must start beyond a face of the selected group's bounding
-box. To catch misplaced coordinates, the bounds of the path must at least
-touch that box. A stop can block the path well above the seat. The continuous
-check uses the placed solids, including both end poses. Contact is allowed.
-Any positive overlap blocks insertion. The limits are 256 placements and
-500,000 selected triangles counting copies.
+box. To catch misplaced coordinates, the path bounds must reach that box
+in assembly axes or a selected member's box in its own axes. This allows
+a gap beside an angled edge. A stop can block the path well above the seat.
+The continuous check uses the placed solids, including both end poses.
+Contact is allowed. Any positive overlap blocks insertion. The limits are
+256 placements and 500,000 selected triangles counting copies.
+
+The check uses the parsed binary coordinates without a clearance allowance.
+It keeps shared factors in 30° and 45° turns through rotation, then uses
+128 fractional bits for irrational factors. If a nonzero turn is too small
+to distinguish its cosine from 1 at that precision, the check reports an
+error. An overlap still blocks insertion when its volume is too small to measure.
 
 Use `--json` or the MCP `printlint_check` tool with the same `target` and
 `brief` paths. For each blocker, `hint.surface_interval_mm` gives the first
