@@ -73,6 +73,44 @@ def test_last_real_tool_and_implicit_first_tool_both_deposit(tmp_path):
     assert "slots 1, 255" in error.message and "256" not in error.message
 
 
+@pytest.mark.parametrize("usage", ["filament used [g]", "total filament weight [g]", "xml"])
+@pytest.mark.parametrize("mixed", [True, False])
+def test_zero_grams_before_tool_change_does_not_hide_deposition(tmp_path, usage, mixed):
+    code = "; filament_density = 0,1.26\n" + (PATH.replace("G1 Y130", "T1\nG1 Y130") if mixed else "T1\n" + PATH)
+    if usage == "xml":
+        target = tmp_path / "tools.gcode.3mf"
+        with zipfile.ZipFile(target, "w") as archive:
+            archive.writestr("Metadata/plate_1.gcode", code)
+            archive.writestr("Metadata/slice_info.config", '<config><plate><metadata key="printer_model_id" value="N7"/>'
+                             '<filament id="1" used_g="0"/><filament id="2" used_g="0.01"/></plate></config>')
+    else:
+        target = tmp_path / "tools.gcode"
+        target.write_text(f"; {usage} = 0.00,0.01\n" + code)
+    report = check(target, printer="p2s", multicolor=True)
+    errors = [item for item in report.errors if item.rule == "G008"]
+    mass = [report.metrics["gcode"][key] for key in ("filament_g", "flush_g", "prime_tower_g")]
+    if mixed:
+        assert len(errors) == 1 and "slot 1;" in errors[0].message
+        assert mass == [None, None, None]
+    else:
+        assert not errors and mass == [0.01, 0, 0]
+
+
+@pytest.mark.parametrize("identity", ["", 'id="abc"', 'id="0"', 'id="256"', 'id="3"'])
+def test_implicit_only_deposition_uses_usable_sparse_id_or_default(tmp_path, identity):
+    target = tmp_path / "sparse.gcode.3mf"
+    with zipfile.ZipFile(target, "w") as archive:
+        archive.writestr("Metadata/plate_1.gcode", "; filament_density = 0,0,1.26\n" + PATH)
+        archive.writestr("Metadata/slice_info.config", f'<config><plate><filament {identity} used_m="1"/></plate></config>')
+    report = check(target, printer="generic")
+    errors = [item for item in report.errors if item.rule == "G008"]
+    if identity == 'id="3"':
+        assert not errors and report.metrics["gcode"]["filament_g"] is not None
+    else:
+        assert len(errors) == 1 and "slot 1;" in errors[0].message
+        assert all(report.metrics["gcode"][key] is None for key in ("filament_g", "flush_g", "prime_tower_g"))
+
+
 def test_single_plate_deposition_with_only_zero_weight(tmp_path):
     target = tmp_path / "single.gcode.3mf"
     with zipfile.ZipFile(target, "w") as archive:

@@ -1087,18 +1087,25 @@ def _parse_gcode_text(
             if fil_weights:
                 filament_g = round(sum(fil_weights), 2)
     plate_filaments = plate_meta.filaments if plate_meta else ()
+    declared_slots: set[int] = set()
     for filament in plate_filaments:
         slot_id = filament.get("id") or ""
-        if re.fullmatch(r"[0-9]{1,3}", slot_id) and (
+        slot = int(slot_id) if re.fullmatch(r"[0-9]{1,3}", slot_id) else 0
+        if not 1 <= slot <= 255:
+            continue
+        declared_slots.add(slot)
+        if (
             (filament.get("used_m") or 0) > 0
             or (filament.get("used_g") or 0) > 0
             or filament.get("used_for_object")
             or filament.get("used_for_support")
-            or (len(plate_filaments) == 1 and depositing_tools == {None} and not used_slots)
         ):
-            used_slots.add(int(slot_id))
-    if not plate_filaments and not used_slots and None in depositing_tools:
-        used_slots.add(1)
+            used_slots.add(slot)
+    if None in depositing_tools:
+        if len(depositing_tools) > 1 or not (used_slots or declared_slots):
+            used_slots.add(1)
+        elif not used_slots and len(declared_slots) == 1:
+            used_slots.update(declared_slots)
     used_slots.update(tool + 1 for tool in depositing_tools if tool is not None)
     invalid_used = tuple(sorted(invalid_density & used_slots))
     if invalid_used:
