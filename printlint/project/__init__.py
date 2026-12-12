@@ -1,4 +1,4 @@
-"""One local box project, from a dimensioned request to an operator's fit record."""
+"""Create, revise and resume local design projects and qualified builds."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import Any
 
 from ..assembly import BuildSheet, ChangedInputs, Fit, _locked, _replace, build_sheet
 from ..design import Box, generate, load_design, parse_request
+from ..design.folio import Folio, is_folio_request
 from ..gcode import MAX_GCODE_TOTAL_BYTES
 from ..slice import _prusa, export_stl
 from ._page import PAGE_START, next_step, page
@@ -22,7 +23,9 @@ PRESET = "mk4-quality-pla"
 SELECTION = {"machine": _prusa.MACHINE, "process": _prusa.PROCESS, "filament": _prusa.FILAMENT}
 DESCRIPTION = f"{_prusa.MACHINE} (non-IS) / {_prusa.PROCESS} / {_prusa.FILAMENT}"
 PARTS = ("body", "lid")
-DESIGN_FILES = ("design.json", "brief.toml", "submission.json", "body.stl", "lid.stl", "check.json", "inspect.json", "preview.png", "assembly.md")
+COMMON_FILES = ("design.json", "brief.toml", "submission.json", "lid.stl", "check.json", "inspect.json", "preview.png", "assembly.md")
+DESIGN_FILES = (*COMMON_FILES, "body.stl")
+FOLIO_FILES = (*COMMON_FILES, "tray.stl", "parts.json", "fit.json", "loading.png")
 JOB_FILES = ("manifest.json", "preset.ini", "job.gcode", "readback.json", "preview.png")
 RECOVERY = ("Cannot confirm this assembly record belongs to the prepared jobs. Keep the original folder. "
             "From inside it, run `printlint project ../recovered --from .` with a new sibling name. "
@@ -84,15 +87,24 @@ def _owned_page(path: Path) -> bool:
         return stream.read(len(PAGE_START)) == PAGE_START.encode()
 
 
-def _create(root: Path, box: Box) -> None:
+def _load(path: Path) -> Box | Folio:
+    data = _read(path)
+    return Folio.from_dict(data) if data.get("schema") == "printlint.folio" else load_design(path)
+
+
+def _files(model: Box | Folio) -> tuple[str, ...]:
+    return FOLIO_FILES if isinstance(model, Folio) else DESIGN_FILES
+
+
+def _create(root: Path, model: Box | Folio) -> None:
     if root.exists() or root.is_symlink():
         raise FileExistsError(f"{root} already exists. Choose a new project directory.")
     root.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=root.parent) as temporary:
         stage = Path(temporary) / "project"
         stage.mkdir(mode=0o700)
-        generate(box, stage / "design")
-        _save(stage, {"format": "printlint-project-1", "design": _hashes(stage / "design", DESIGN_FILES), "jobs": None})
+        generate(model, stage / "design")
+        _save(stage, {"format": "printlint-project-1", "design": _hashes(stage / "design", _files(model)), "jobs": None})
         stage.rename(root)
 
 
@@ -211,17 +223,36 @@ def _jobs(root: Path, state: dict[str, Any]) -> dict[str, Any]:
     return jobs
 
 
-def _summary(root: Path, state: dict[str, Any], box: Box, report: dict[str, Any], jobs: dict[str, Any],
+def _summary(root: Path, state: dict[str, Any], model: Box | Folio, report: dict[str, Any], jobs: dict[str, Any],
              counts: tuple[str, int, int] | None, fit: Fit | None) -> dict[str, Any]:
+    details: dict[str, Any]
+    parts: list[dict[str, Any]] = []
+    findings = list(report["findings"])
+    passed = report["passed"]
+    if isinstance(model, Folio):
+        loaded = _read(root / "design/fit.json")
+        checks = _read(root / "design/parts.json")
+        for name in ("tray", "lid"):
+            strict = checks[name]["passed"] is True
+            passed = passed and strict
+            findings.extend(checks[name]["findings"])
+            parts.append({"file": f"design/{name}.stl", "quantity": 1, "strict": strict})
+        details = {"outside_mm": loaded["closed_mm"], "loaded_fit": loaded, "mass_g": report["metrics"]["est_total_mass_g"]}
+    else:
+        length, width, height = model.inside_mm
+        skirt = 4 * model.wall_mm + 2 * model.clearance_mm
+        details = {"outside_mm": [length + skirt, width + skirt, height + 2 * model.wall_mm],
+                   "lateral_gap_mm": report["metrics"]["lateral_gap_mm"]}
+        parts = [{"file": f"design/{name}.stl", "quantity": 1} for name in PARTS]
     checked = bool(jobs) and all(job["strict"] for job in jobs.values())
-    status = "design-only" if box.printer == "mk4" else "vendor-handoff"
-    if not report["passed"]:
+    status = "design-only" if model.printer == "mk4" else "vendor-handoff"
+    if not passed:
         status = "design-failed"
     elif jobs:
         status = "checked" if checked else "review-required"
     if (counts is not None or fit is not None) and status != "checked":
         raise ValueError("Record confirmations only after both jobs pass strict readback.")
-    operator: dict[str, Any] = {"printed": False, "fit": "pending", "counts": {part: [0, 0] for part in PARTS}}
+    operator: dict[str, Any] = {"printed": False, "fit": "pending", "counts": {Path(part["file"]).stem: [0, 0] for part in parts}}
     if jobs:
         action = None if counts is None else (f"{counts[0]}.stl", counts[1], counts[2])
         sheet = _project_sheet(root / "design", root / state["jobs"], state, checked=checked, counts=action, fit=fit)
@@ -231,21 +262,18 @@ def _summary(root: Path, state: dict[str, Any], box: Box, report: dict[str, Any]
     for key in ("filament_g", "print_time_s"):
         values = [job["manifest"]["estimates"][key] for job in jobs.values()]
         estimates[key] = round(sum(values), 2) if values and None not in values else None
-    length, width, height = box.inside_mm
-    skirt = 4 * box.wall_mm + 2 * box.clearance_mm
-    outside = [length + skirt, width + skirt, height + 2 * box.wall_mm]
     return {
-        "page": str(root / "index.html"), "status": status, "design": box.to_dict(), "outside_mm": outside,
-        "geometry_strict": report["passed"], "lateral_gap_mm": report["metrics"]["lateral_gap_mm"],
-        "checks": [item for item in report["findings"] if not item["ok"] or item["rule"] in ("cavity", "clearance", "sweep_clearance")],
-        "parts": [{"file": f"design/{part}.stl", "quantity": 1} for part in PARTS],
-        "available_alias": PRESET if box.printer == "mk4" else None, "available_preset": DESCRIPTION if box.printer == "mk4" else None,
+        "page": str(root / "index.html"), "status": status, "design": model.to_dict(), "geometry_strict": passed, **details,
+        "checks": [item for item in findings if not item["ok"] or item["rule"] in ("cavity", "clearance", "sweep_clearance")],
+        "parts": parts,
+        "available_alias": PRESET if model.printer == "mk4" else None, "available_preset": DESCRIPTION if model.printer == "mk4" else None,
         "preset": state.get("preset"), "jobs": jobs, "estimates": estimates, "operator": operator,
     }
 
 
 def project(
     target: str, *, request: str | None = None, source: str | None = None, printer: str | None = None,
+    design: str | None = None, sd_push: float | None = None, rail_gap: float | None = None,
     preset: str | None = None, length: float | None = None, width: float | None = None, height: float | None = None,
     wall: float | None = None, clearance: float | None = None, engagement: float | None = None,
     counts: tuple[str, int, int] | None = None, fit: Fit | None = None,
@@ -256,33 +284,42 @@ def project(
     if not target or source == "":
         raise ValueError("Provide a project directory.")
     root = Path(target)
-    if request is not None and source is not None:
-        raise ValueError("Choose a project directory and either a request or --from, not both.")
+    if design is not None and design != "folio":
+        raise ValueError("Use --design folio or describe a fitted box with inside dimensions.")
+    if sum(value is not None for value in (request, source, design)) > 1:
+        raise ValueError("Choose only one: a request, --design or --from.")
     if preset is not None and preset != PRESET:
         raise ValueError(f"Unknown preset. Only {PRESET} is qualified. Use a vendor slicer for other machines.")
     if counts is not None and (not isinstance(counts, (list, tuple)) or len(counts) != 3 or counts[0] not in PARTS):
         raise ValueError("Expected body or lid, usable total and failed total.")
-    creating = request is not None or source is not None
+    creating = request is not None or source is not None or design is not None
     if sum((counts is not None, fit is not None, creating or preset is not None)) > 1:
         raise ValueError("Record one observation at a time, separately from creating or slicing.")
     edits = {key: value for key, value in (("wall_mm", wall), ("clearance_mm", clearance), ("engagement_mm", engagement)) if value is not None}
     dimensions = (length, width, height)
-    if request is not None:
-        if any(value is not None for value in dimensions):
-            raise ValueError("Give dimensions once in the request. Use --from for edits.")
-        box = parse_request(request, printer=printer if printer is not None else ("mk4" if preset else "generic"), **edits)
-    elif source is not None:
+    old = None
+    if source is not None:
         original = Path(source).resolve()
         if root.resolve().is_relative_to(original):
             raise ValueError("Choose a new destination outside the original project.")
-        old = load_design(original / "design/design.json")
+        old = _load(original / "design/design.json")
+    if design == "folio" or isinstance(old, Folio) or (request is not None and is_folio_request(request)):
+        if printer not in (None, "p1s") or preset is not None or edits or any(value is not None for value in dimensions):
+            raise ValueError("Folio is P1S/PETG vendor handoff only. Use --sd-push and --rail-gap, not box dimensions or presets.")
+        defaults = old if isinstance(old, Folio) else Folio()
+        _create(root, Folio(defaults.sd_push_mm if sd_push is None else sd_push, defaults.rail_gap_mm if rail_gap is None else rail_gap))
+    elif sd_push is not None or rail_gap is not None:
+        raise ValueError("Use --design folio or --from an existing Folio with a new destination to edit push openings or rails.")
+    elif request is not None:
+        if any(value is not None for value in dimensions):
+            raise ValueError("Give dimensions once in the request. Use --from for edits.")
+        _create(root, parse_request(request, printer=printer if printer is not None else ("mk4" if preset else "generic"), **edits))
+    elif isinstance(old, Box):
         inside = (old.inside_mm[0] if length is None else length, old.inside_mm[1] if width is None else width,
                   old.inside_mm[2] if height is None else height)
-        box = replace(old, inside_mm=inside, printer=old.printer if printer is None else printer, **edits)
+        _create(root, replace(old, inside_mm=inside, printer=old.printer if printer is None else printer, **edits))
     elif printer is not None or edits or any(value is not None for value in dimensions):
         raise ValueError("Use --from with a new destination to change the design or printer.")
-    if creating:
-        _create(root, box)
     snapshot = root / "index.html"
     if not (root / "project.json").is_file():
         if _owned_page(snapshot):
@@ -296,29 +333,29 @@ def project(
             state = _read(root / "project.json")
             if state.get("format") != "printlint-project-1":
                 raise ValueError("Unknown project format")
-            design = root / "design"
-            _verify(design, DESIGN_FILES, state["design"])
-            box = load_design(design / "design.json")
-            report = _read(design / "check.json")
+            directory = root / "design"
+            model = _load(directory / "design.json")
+            _verify(directory, _files(model), state["design"])
+            report = _read(directory / "check.json")
             if type(report["passed"]) is not bool:
                 raise ChangedInputs("Invalid design check result. Prepare a new revision.")
-            jobs = _jobs(root, state)
-            if jobs and (not report["passed"] or box.printer != "mk4"):
+            if state["jobs"] is not None and (not report["passed"] or model.printer != "mk4"):
                 raise ChangedInputs("Jobs do not match a passing MK4 design. Prepare a new revision.")
+            jobs = _jobs(root, state)
             validating = False
             if preset and report["passed"] and not jobs:
-                unsliced = _summary(root, state, box, report, {}, None, None)
+                unsliced = _summary(root, state, model, report, {}, None, None)
                 unsliced["next"] = next_step(unsliced)
                 _replace(snapshot, page(root, unsliced))
-                if box.printer != "mk4":
-                    raise ValueError(f"{box.printer} cannot use {PRESET}. Open the two STLs in your vendor slicer.")
-                _slice(root, state, box)
+                if not isinstance(model, Box) or model.printer != "mk4":
+                    raise ValueError(f"{model.printer} cannot use {PRESET}. Open the two STLs in your vendor slicer.")
+                _slice(root, state, model)
                 jobs = _jobs(root, state)
-            result = _summary(root, state, box, report, jobs, counts, fit)
+            result = _summary(root, state, model, report, jobs, counts, fit)
             result["next"] = next_step(result)
             _replace(snapshot, STOP_PAGE)
             html = page(root, result)
-            _verify(design, DESIGN_FILES, state["design"])
+            _verify(directory, _files(model), state["design"])
             if jobs:
                 _jobs(root, state)
             _replace(snapshot, html)

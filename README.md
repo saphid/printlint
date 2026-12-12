@@ -22,6 +22,15 @@ For a **non-IS Original Prusa MK4, 0.4 mm nozzle, 0.20 mm QUALITY, Prusament PLA
 
 [Revise the box, check the toolpaths, record prints and test the fit](docs/project.md). This workflow is in the source tree, not the published 0.7.0 package.
 
+## Make a sliding media case
+
+```sh
+printlint project media "sliding case for 4 SD cards, 4 microSD cards and 2 USB-C drives"
+printlint project wider-ports --from media --sd-push 17.5 --rail-gap 0.42
+```
+
+Open `media/index.html` for the loading map, strict part checks, measured slide and manual assembly guide. [Folio](docs/project.md#folio-sliding-media-case) is a P1S/PETG **vendor handoff**, not a checked print job. The hooks resist lifting, but there is no latch to prevent sliding open.
+
 ## Try it
 
 printlint is a command-line program, with no app or website: you type commands into a terminal window (PowerShell on Windows, Terminal on macOS and Linux). It runs on Windows, macOS and Linux and needs Python 3.11 or newer. Follow the steps for your computer, then go on to step 2.
@@ -163,7 +172,7 @@ If the assistant says it cannot start printlint, replace `"printlint"` with the 
 
 If you installed with `py -m pip` and `where printlint` finds nothing (the "not recognized" case above), use `"command": "py"` and `"args": ["-m", "printlint", "mcp"]` instead.
 
-Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets check, inspect (sizes, weight, bed contact), render (the picture), orient (suggest a print orientation or move the part to Z=0), rules, profiles and feedback (a pre-filled issue link that opens and posts nothing). The source build also exposes project (a local fitted box workflow).
+Then ask, for example: "Check this part with printlint for my A1 before I print it." The assistant gets check, inspect (sizes, weight, bed contact), render (the picture), orient (suggest a print orientation or move the part to Z=0), rules, profiles and feedback (a pre-filled issue link that opens and posts nothing). The source build also exposes project (local fitted boxes and Folio media cases).
 
 There is also an Agent Skill, a short instruction file that tells an assistant when to run printlint and how to read the results. Setup for Claude Code, Codex and Hermes Agent is in [Agent Skill and MCP Setup](#agent-skill-and-mcp-setup).
 

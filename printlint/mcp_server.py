@@ -60,14 +60,17 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "printlint_project",
         "description": (
-            "Create a local box with a lid, revise into a new folder with source, or resume with target alone. "
+            "Create a local fitted box or Folio sliding media case, revise into a new folder with source, or resume with target alone. "
             "Slice only with an explicit matching preset. Record counts or fit only at the operator's request. Never prints."
         ),
         "inputSchema": {
             "type": "object", "required": ["target"], "additionalProperties": False,
             "properties": {
                 "target": {"type": "string", "description": "Project directory"},
-                "request": {"type": "string", "description": "Example: box with lid inside 80x50x25 mm"},
+                "request": {"type": "string", "description": "Box with lid inside 80x50x25 mm, or sliding case for 4 SD cards, 4 microSD cards and 2 USB-C drives"},
+                "design": {"enum": ["folio"], "description": "Instead of request: 4 SD, 4 microSD, 2 USB-C; P1S/PETG vendor handoff only"},
+                "sd_push": {"type": "number", "minimum": 15, "maximum": 18, "description": "Folio SD push diameter in mm"},
+                "rail_gap": {"type": "number", "minimum": 0.38, "maximum": 0.55, "description": "Folio lateral gap per rail in mm"},
                 "source": {"type": "string", "description": "Original project directory for a new revision"},
                 "printer": {"type": "string", "enum": sorted(PRINTER_PROFILES)},
                 "preset": {"type": "string", "enum": [PRESET], "description": DESCRIPTION},

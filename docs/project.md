@@ -1,4 +1,6 @@
-# From inside dimensions to a hand-checked box
+# Local projects: fitted box and sliding media case
+
+For the organizer, see [Folio](#folio-sliding-media-case). The fitted box is the design with a qualified local slicing route.
 
 Install this source build in a virtual environment. In a directory where you
 keep your designs, run:
@@ -149,3 +151,48 @@ Use `target` alone to resume, add `preset` to slice, or use a new `target` with
 Check `isError` first, then `structuredContent.status`, `operator` and `next`.
 The summary includes the page path, dimensions, selected preset, strict results,
 per-job evidence and totals. A failed check returns its evidence, not a tool error.
+
+## Folio sliding media case
+
+```sh
+printlint project media "sliding case for 4 SD cards, 4 microSD cards and 2 USB-C drives"
+printlint project media
+printlint project media-v2 --from media --sd-push 17.5 --rail-gap 0.42
+```
+
+Instead of the sentence, use `--design folio` or the complete `request` text in
+[the travel case brief](../examples/briefs/usb_sd_travel_case.toml). In MCP, call
+`printlint_project` with `{"target":"media","design":"folio"}`. To revise, use
+`{"target":"media-v2","source":"media","sd_push":17.5,"rail_gap":0.42}`.
+Use a new sibling for each revision. Pass just `target` to resume. Keep the
+original folder intact. Do not combine `design`, `request` and `source`.
+
+`printlint.folio` v1 fixes the layout, P1S and PETG. It accepts an SD push
+diameter of 15–18 mm (default 16) and a horizontal gap of 0.38–0.55 mm per
+rail (default 0.38), to four decimals. Measure your media, including protrusions:
+the virtual items are four 24 × 32 × 2.1 mm SD cards, four 11 × 15 × 1 mm
+microSD cards and two 18 × 45 × 10 mm drives. The last two types lie crosswise.
+Other counts, sizes, attachments and printer presets are not supported.
+
+Open `media/index.html` and keep `design/assembly.md` with the illustrations.
+The default closed case measures 109.40 × 77.26 × 13.72 mm. `design/parts.json`
+and `design/check.json` cover the two flat, support-free parts and assembly,
+including a 90 g geometry budget and no fasteners. The budget alone cannot
+verify a compartment. The project separately reads the exported meshes and
+poses, checks each support and four side gaps, and tests straight loading with
+0.30 mm extra on each side. Cylinders (14/10/13 mm for SD/microSD/USB) test
+access from below, not real fingers. `design/fit.json` records these checks and
+the full swept volume of the loaded slide, not just endpoints. Generation stops
+if a gauge, port or slide is obstructed. Use a manifold3d build with Minkowski
+sums. The standalone `check` command does not perform these Folio tests.
+
+The nominal slide covers 110.50 mm, padded by ±0.01 mm in Y and Z, with minimum
+gaps of 0.31 mm to the tray and 0.71 mm to the items. Engage the open cap end
+from the left and slide right (+X); slide left (−X) to remove. A 1 mm lift
+intersects the hooks and 0.8 mm extra closing travel hits the stop. **There is
+no latch against opening.** Travel retention and physical fit are untested.
+
+Use Bambu Studio to prepare one tray and one lid separately, flat as exported,
+with supports off. Verify your exact P1S, plate, nozzle, PETG and paths there.
+This is a vendor handoff only. The project neither checks those external jobs
+nor records print or assembly confirmations for them.

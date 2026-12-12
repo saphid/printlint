@@ -13,7 +13,10 @@ from ..check import Report, check, inspect_target
 from ..geometry import fits_rect_any_yaw, load_mesh_strict, manifold_to_trimesh, slice_xy_polygon
 from ..profiles import resolve_profile
 from ..render import render
+from . import folio
 from .box import Box
+from .folio_fit import measure
+from .folio_map import loading_map
 
 
 def _tray(length: float, width: float, depth: float, wall: float) -> trimesh.Trimesh:
@@ -118,8 +121,9 @@ Strict geometry checks: **{status}**. Generated only; not sliced, printed or phy
 """
 
 
-def generate(box: Box, output: str | Path) -> Report:
+def generate(box: Box | folio.Folio, output: str | Path) -> Report:
     """Create a new project even if strict checks fail. Never replace an existing project."""
+    design = box
     destination = Path(output)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"{destination} already exists. Choose a new output directory.")
@@ -127,15 +131,30 @@ def generate(box: Box, output: str | Path) -> Report:
     with TemporaryDirectory(dir=destination.parent) as temporary:
         root = Path(temporary) / "project"
         root.mkdir()
-        _write_parts(box, root)
-        _write_json(root / "design.json", box.to_dict())
+        _write_json(root / "design.json", design.to_dict())
         brief = root / "brief.toml"
-        brief.write_text(_brief(box), encoding="utf-8")
+        if isinstance(design, folio.Folio):
+            _write_json(root / "submission.json", folio.write_parts(design, root))
+            brief.write_text(folio.BRIEF, encoding="utf-8")
+        else:
+            _write_parts(design, root)
+            brief.write_text(_brief(design), encoding="utf-8")
         report = check(root, brief)
-        report.metrics["lateral_gap_mm"] = _lateral_gap(box, root)
+        if isinstance(design, folio.Folio):
+            checks = {name: check(root / f"{name}.stl", brief).to_dict(strict=True) for name in ("tray", "lid")}
+            _write_json(root / "parts.json", checks)
+            fit = measure(root)
+            _write_json(root / "fit.json", fit)
+            loading_map(root, fit)
+            guide = folio.guide(report.passed_strict and all(part["passed"] for part in checks.values()))
+            material = "petg"
+        else:
+            report.metrics["lateral_gap_mm"] = _lateral_gap(design, root)
+            guide = _guide(design, report)
+            material = "pla"
         _write_json(root / "check.json", report.to_dict(strict=True))
-        _write_json(root / "inspect.json", inspect_target(root, printer=box.printer, material="pla"))
+        _write_json(root / "inspect.json", inspect_target(root, printer=design.printer, material=material))
         render(root, root / "preview.png")
-        (root / "assembly.md").write_text(_guide(box, report), encoding="utf-8")
+        (root / "assembly.md").write_text(guide, encoding="utf-8")
         root.rename(destination)
     return report

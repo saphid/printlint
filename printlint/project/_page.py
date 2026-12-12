@@ -10,6 +10,8 @@ from typing import Any
 
 from PIL import Image
 
+from ..design.folio import HANDOFF, STEPS
+
 PAGE_START = '<!doctype html><html lang="en"><head><meta charset="utf-8"><!-- printlint-project-1 -->'
 
 STYLE = """
@@ -65,6 +67,8 @@ def next_step(result: dict[str, Any]) -> str:
     if status == "review-required":
         return "Do not print. Review the job findings and correct the cause before preparing a new revision."
     if status == "vendor-handoff":
+        if result["design"]["schema"] == "printlint.folio":
+            return HANDOFF
         return "No qualified local export. Import each STL separately in your vendor slicer and verify the exact machine, material and orientation."
     if status == "design-only":
         return "Check the dimensions. Only for the non-IS MK4 with the listed settings, prepare both jobs with the preset command."
@@ -94,11 +98,15 @@ def _findings(items: list[dict[str, Any]]) -> str:
     return "".join(f'<p><b>{"Pass" if item["ok"] else "Check"} · {escape(item["rule"])}</b> — {escape(item["message"])}</p>' for item in items)
 
 
-def _part(root: Path, result: dict[str, Any], name: str) -> str:
+def _part(root: Path, result: dict[str, Any], part: dict[str, Any]) -> str:
+    name = Path(part["file"]).stem
     job = result["jobs"].get(name)
     usable, failed = result["operator"]["counts"][name]
-    content = f'''<article class="card stack"><div class="row"><h3>{name.title()} × 1</h3>
+    content = f'''<article class="card stack"><div class="row"><h3>{name.title()} × {part['quantity']}</h3>
     <a href="design/{name}.stl" download>{name}.stl</a></div>'''
+    if "strict" in part:
+        orientation = "Wells up" if name == "tray" else "Roof on bed, hooks up"
+        content += f'''<p>{orientation} · <a href="design/parts.json">{'Strict pass' if part['strict'] else 'Geometry failed'}</a></p>'''
     if job:
         folder = job["directory"]
         image = _image(root / folder / "preview.png")
@@ -121,11 +129,65 @@ def _part(root: Path, result: dict[str, Any], name: str) -> str:
     return content + f'<p><b>{usable} / 1 usable</b> · {failed} failed prints recorded</p></article>'
 
 
+def _folio_views(root: Path, result: dict[str, Any], preview: str) -> str:
+    design = result["design"]
+    slide = result["loaded_fit"]["slide"]
+    items = "".join(f'<div><dt>{item["count"]} × {escape(name)}</dt><dd>{dimensions(item["size_mm"])}</dd></div>'
+                    for name, item in design["items"].items())
+    seats = "".join(f'<div><dt>{escape(name)} · seat {item["seat_mm"]:.2f} mm</dt>'
+                    f'<dd>Ø {item["push_diameter_mm"]:g} mm probe · {item["push_gap_mm"]:.2f} mm free</dd></div>'
+                    for name, item in result["loaded_fit"]["items"].items())
+    return f'''<div class="grid design"><figure><a href="design/preview.png"><img src="{preview}" alt="Assembled Folio and exploded view."></a>
+    <figcaption>Blue tray · amber cap · <a href="design/preview.png">All views and sections</a>. Exploded view is not the slide path.</figcaption></figure>
+    <div class="stack"><div><small>Overall outside</small><h3>{dimensions(result['outside_mm'])}</h3></div>
+    <dl>{items}<div><dt>Mass estimate</dt><dd>{result['mass_g']:g} g / 90 g</dd></div>
+    <div><dt>SD push opening</dt><dd>Ø {design['sd_push_mm']:g} mm</dd></div>
+    <div><dt>Rail gap per side</dt><dd>{design['rail_gap_mm']:g} mm</dd></div></dl></div></div>
+    <figure><a href="design/loading.png"><img src="{_image(root / 'design/loading.png')}" alt="Top view: four microSD far, four SD middle, two USB-C near. Hook section at right."></a>
+    <figcaption>Ten virtual gauges · outlines show push openings. Cylindrical probes check access, not finger comfort.</figcaption></figure>
+    <p><b>Loaded slide: {slide['travel_mm']:g} mm, no interference.</b> With ±{slide['allowance_yz_mm']:g} mm in Y and Z,
+    minimum gaps are {slide['tray']['gap_mm']:.2f} mm to the tray and {slide['items']['gap_mm']:.2f} mm to the items.
+    Hooks oppose lift. The stop limits closing. <b>No latch prevents opening.</b></p>
+    <details><summary>Seat heights and push access</summary><dl>{seats}</dl></details>
+    <div class="links"><a href="design/fit.json">Seats, access and slide</a><a href="design/parts.json">Individual checks</a>
+    <a href="design/assembly.md">Portable guide</a></div>'''
+
+
+def _box_views(result: dict[str, Any], preview: str) -> str:
+    design = result["design"]
+    return f'''<div class="grid design"><figure><a href="design/preview.png"><img src="{preview}" alt="Closed and exploded box with lid above body. Open all eight views."></a>
+    <figcaption>Blue body · amber lid · <a href="design/preview.png">All views and sections</a></figcaption></figure>
+    <div class="stack"><div><small>Clear inside</small><h3>{dimensions(design['inside_mm'])}</h3></div>
+    <div><small>Overall outside</small><h3>{dimensions(result['outside_mm'])}</h3></div>
+    <dl><div><dt>Wall / floor / roof</dt><dd>{design['wall_mm']:g} mm</dd></div><div><dt>Engagement</dt><dd>{design['engagement_mm']:g} mm</dd></div>
+    <div><dt>Gap per side</dt><dd>{design['clearance_mm']:g} mm</dd></div><div><dt>Latch</dt><dd>None</dd></div></dl></div></div>
+    <p>Measured side gap: <b>{result['lateral_gap_mm']:.9g} mm</b>. The roof should touch the rim. Sampled motion is not proof of physical fit.</p>'''
+
+
 def page(root: Path, result: dict[str, Any]) -> str:
     design, jobs, status = result["design"], result["jobs"], result["status"]
     operator = result["operator"]
+    findings = ""
+    if result["checks"]:
+        expanded = "" if result["geometry_strict"] else "open"
+        findings = f'<details {expanded}><summary>Fit measurements and findings</summary>{_findings(result["checks"])}</details>'
     stop = status in ("review-required", "design-failed") or operator["fit"] == "failed"
     preview = _image(root / "design/preview.png", design=True)
+    if design["schema"] == "printlint.folio":
+        title, material = "Folio · sliding media case", "PETG"
+        views = _folio_views(root, result, preview)
+        revision = "Change the SD push diameter (15–18 mm) or rail gap per side (0.38–0.55 mm)."
+        command = "printlint project ../folio-v2 --from . --sd-push 17.5 --rail-gap 0.42"
+        assembly = "".join(f"<li>{escape(step)}</li>" for step in STEPS)
+    else:
+        title, material = "Slip-on box", "PLA"
+        views = _box_views(result, preview)
+        revision = "To change the inside length, replace LENGTH with millimeters."
+        command = "printlint project ../box-v2 --from . --length LENGTH"
+        assembly = f'''<li>Inspect cooled parts. Set aside warped or incomplete prints. Clean the rim and lid opening.</li>
+        <li>Keep the body upright. Turn the lid over 180° about X and align the long sides.</li>
+        <li>Lower it straight down {design['engagement_mm']:g} mm until the roof rests on the rim. Stop if it binds. Never force it.</li>
+        <li>Check seating and free removal by hand. If tight, check calibration or revise the side gap.</li>'''
     prep = ""
     if jobs:
         manifest = jobs["body"]["manifest"]
@@ -146,31 +208,22 @@ def page(root: Path, result: dict[str, Any]) -> str:
         <code class="cmd">printlint project . --fit RESULT</code>'''
     return f'''{PAGE_START}<meta name="viewport" content="width=device-width, initial-scale=1">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'">
-    <title>Slip-on box · printlint project</title><style>{STYLE}</style></head><body><main>
+    <title>{title} · printlint project</title><style>{STYLE}</style></head><body><main>
     <header><strong>printlint / project</strong><nav><a href="#design">Design</a><a href="#parts">Parts</a><a href="#assembly">Assembly</a></nav></header>
-    <div class="hero stack"><div class="row"><h1>Slip-on box</h1><span class="badge {'stop' if stop else ''}">{LABELS[status]}</span></div>
-    <p>Geometry: <b>{escape(design['printer'])} · PLA · {'strict pass' if result['geometry_strict'] else 'failed'}</b> &nbsp; / &nbsp;
+    <div class="hero stack"><div class="row"><h1>{title}</h1><span class="badge {'stop' if stop else ''}">{LABELS[status]}</span></div>
+    <p>Geometry: <b>{escape(design['printer'])} · {material} · {'strict pass' if result['geometry_strict'] else 'failed'}</b> &nbsp; / &nbsp;
     Print counts: <b>{'complete' if operator['printed'] else 'incomplete'}</b> &nbsp; / &nbsp; Operator fit: <b>{escape(operator['fit'])}</b></p></div>
     <aside class="note {'stop' if stop else ''}"><strong>Next · </strong>{escape(result['next'])}<br>
     <span class="sub">Snapshot only. Before using files, run <code>printlint project .</code> in this folder and reload. Stop on any error.</span></aside>
     <section id="design"><div class="row"><h2>01 &nbsp; Closed dimensions</h2><small>Length × width × height</small></div>
-    <div class="grid design"><figure><a href="design/preview.png"><img src="{preview}" alt="Closed and exploded box with lid above body. Open all eight views."></a>
-    <figcaption>Blue body · amber lid · <a href="design/preview.png">All views and sections</a></figcaption></figure>
-    <div class="stack"><div><small>Clear inside</small><h3>{dimensions(design['inside_mm'])}</h3></div>
-    <div><small>Overall outside</small><h3>{dimensions(result['outside_mm'])}</h3></div>
-    <dl><div><dt>Wall / floor / roof</dt><dd>{design['wall_mm']:g} mm</dd></div><div><dt>Engagement</dt><dd>{design['engagement_mm']:g} mm</dd></div>
-    <div><dt>Gap per side</dt><dd>{design['clearance_mm']:g} mm</dd></div><div><dt>Latch</dt><dd>None</dd></div></dl></div></div>
-    <p>Measured side gap: <b>{result['lateral_gap_mm']:.9g} mm</b>. The roof should touch the rim. Sampled motion is not proof of physical fit.</p>
-    <details {'open' if not result['geometry_strict'] else ''}><summary>Fit measurements and findings</summary>{_findings(result['checks'])}</details>
+    {views}
+    {findings}
     <div class="links"><a href="design/design.json">Parameters</a><a href="design/brief.toml">Requirements</a><a href="design/check.json">All checks</a>
     <a href="design/inspect.json">Measurements</a><a href="design/submission.json">Parts and poses</a></div>
-    <p>To change the inside length, replace LENGTH with millimeters. Use a new sibling folder for each revision.</p>
-    <code class="cmd">printlint project ../box-v2 --from . --length LENGTH</code></section>
+    <p>{revision} Use a new sibling folder for each revision.</p>
+    <code class="cmd">{command}</code></section>
     <section id="parts"><h2>02 &nbsp; Parts and preparation</h2>{prep}<p>One piece per plate, both open side up. Nothing is sent to a printer.</p>
-    <div class="grid">{_part(root, result, 'body')}{_part(root, result, 'lid')}</div></section>
+    <div class="grid">{''.join(_part(root, result, part) for part in result['parts'])}</div></section>
     <section id="assembly"><div class="row"><h2>03 &nbsp; Manual assembly</h2><b>Operator fit: {escape(operator['fit'])}</b></div>
-    <ol><li>Inspect cooled parts. Set aside warped or incomplete prints. Clean the rim and lid opening.</li>
-    <li>Keep the body upright. Turn the lid over 180° about X and align the long sides.</li>
-    <li>Lower it straight down {design['engagement_mm']:g} mm until the roof rests on the rim. Stop if it binds. Never force it.</li>
-    <li>Check seating and free removal by hand. If tight, check calibration or revise the side gap.</li></ol>{confirmations}</section>
+    <ol>{assembly}</ol>{confirmations}</section>
     <footer>Local snapshot · Software checks do not confirm a print or physical fit. Keep the whole folder together.</footer></main></body></html>'''
