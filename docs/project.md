@@ -74,7 +74,9 @@ command. On resume, repeating it reuses the same intact pair, not a new slice.
 | `checked` | Both exported jobs passed strict independent readback. Inspect both previews and the machine setup yourself. This is not print or fit confirmation. |
 
 The page links to each job's toolpath image, readback, preset and manifest.
-It shows commanded temperatures at first model deposition, not sensor readings.
+It shows commanded temperatures at first model deposition. The exporter checks
+the nozzle and bed targets at every model deposition in both jobs. A mismatch
+even for one move stops preparation and identifies the part and layer.
 Compare the model centerline spans and top Z with the input extents. The
 footprint comparison also measures along the part's own axes. These checks
 cannot establish that every detail survived slicing. Jobs without current
@@ -121,10 +123,17 @@ operator record must match that ID, both job manifests and the design. Do not
 copy a progress file between projects. A review-only pair cannot accept print
 or fit observations.
 
-If the record is missing, belongs to another build or predates this binding,
-the project refuses to use it. It does not reset the counts or rewrite the
-old sheet or page. Do not rely on either snapshot. Restore the intact folder,
-or run this **inside the affected project** with an unused sibling name:
+Each resume, preset reuse or observation rechecks heater commands in both saved
+jobs, including jobs prepared by earlier builds. This needs no slicer installation.
+If a target is wrong or cannot be verified, the command refuses the pair and
+replaces the project page with a stop notice. It preserves the original jobs,
+assembly sheet and observations. Printed or previously opened pages are still
+snapshots. Stop using them if the command reports an error.
+
+If the observation record is missing, belongs to another build or predates the
+binding, the project refuses to use it and leaves the sheet and page unchanged.
+In either case, restore an intact, matching copy or create a new sibling.
+Run the following command **inside the affected project** with an unused name.
 
 ```sh
 printlint project ../recovered --from .

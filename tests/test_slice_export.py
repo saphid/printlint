@@ -10,6 +10,7 @@ import trimesh
 from PIL import Image
 
 import printlint.slice
+from printlint.gcode import parse_gcode
 from printlint.slice import SliceError, _evidence, _prusa, export_stl
 
 SELECTION = {
@@ -187,8 +188,9 @@ def test_active_targets_required_even_with_correct_preset(tmp_path, source, engi
         data = data.replace(b";TYPE:Perimeter\n", b"", 1)
         correction += b";TYPE:Perimeter\n"
     engine["output"] = data.replace(b"G1 X50 Y50 E1", correction + b"G1 X50 Y50 E1", 1)
-    with pytest.raises(SliceError, match=reason):
+    with pytest.raises(SliceError, match=reason) as exc:
         export_stl(source, tmp_path / "job", **SELECTION)
+    assert source.name in str(exc.value) and "layer 1" in str(exc.value)
     assert not (tmp_path / "job").exists()
 
 
@@ -199,11 +201,67 @@ def test_wait_targets_supersede_preheat_before_first_model_move(tmp_path, source
     data = data.replace(first, b"G1 E1\nG1 X30 Y30 E1\nM109 T0 R215\nM190 R60\n" + first + b"\nM104 S220\nM140 S65", 1)
     if delayed_label:
         data = data.replace(b";TYPE:Perimeter\n", b"", 1).replace(b"M140 S65", b"M140 S65\n;TYPE:Perimeter", 1)
-    engine["output"] = data
+    engine["output"] = data.replace(b"G1 X50 Y50 E1", b"M104 S215\nM140 S60\nG1 X50 Y50 E1", 1)
     manifest = export_stl(source, tmp_path / "job", **SELECTION)
     metrics = json.loads((tmp_path / "job" / "readback.json").read_bytes())["metrics"]["gcode"]
     assert metrics["nozzle_temp_c"] == 215 and metrics["bed_temp_c"] == 60
     assert manifest["evidence"]["first_model_targets"] == {"nozzle_c": metrics["nozzle_temp_c"], "bed_c": metrics["bed_temp_c"]}
+
+
+@pytest.mark.parametrize(("move", "change", "reason"), [
+    (b"G0 X30.2 E.01", b"M140 S45", "bed target mismatch"),
+    (b"G1 X30.2 E.01", b"M104 T0 S200", "nozzle target mismatch"),
+    (b"G1 X30.2 E.01", b"M140 S0", "bed target.*off"),
+    (b"G2 X30.2 Y30 I.1 J0 E.01", b"M190 R45", "bed target mismatch"),
+    (b"G3 X30.2 Y30 I.1 J0 E.01", b"M109 R0", "nozzle target.*off"),
+    (b"G2 I.1 J0 E.01", b"M104 S0", "nozzle target.*off"),
+    (b"G3 X30.2 Y30 R.1 E.01", b"M109 S225", "nozzle target mismatch"),
+    (b"G1 X30.2 E.01", b"M109 S215 R200", "Unknown heater target"),
+    (b"G1 X30.2 E.01", b"M104S0", "Unknown heater target"),
+    (b"G1 X30.2 E.01", b"M190", "Unknown heater target"),
+    (b"G1 X30.2 E.01", b"G4 P0 M104 S0", "Ambiguous"),
+    (b"G1 X30.2 E.01 E-1", b"M140 S0", "Ambiguous"),
+])
+def test_single_later_deposition_cannot_be_corrected_afterwards(tmp_path, source, engine, move, change, reason):
+    # Delay the feature label until after both the affected move and the correction.
+    layer = b";Z:0.6\n;TYPE:Perimeter\nG0 X30 Y30 Z0.6 F6000"
+    replacement = b"\n".join([b";Z:0.6", b"G0 X30 Y30 Z0.6 F6000", change, move, b"M104 S215", b"M140 S60", b";TYPE:Perimeter"])
+    engine["output"] = engine["output"].replace(layer, replacement)
+    inspection = tmp_path / "inspection.gcode"
+    inspection.write_bytes(engine["output"])
+    analysis = parse_gcode(inspection)
+    assert (analysis.nozzle_temp_c, analysis.bed_temp_c) == (215, 60)
+    with pytest.raises(SliceError, match=reason) as exc:
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert "layer 3" in str(exc.value) and source.name in str(exc.value)
+    assert not (tmp_path / "job").exists()
+
+
+@pytest.mark.parametrize("marker", [
+    b";Z:0.2", b";LAYER_CHANGE", b";CHANGE_LAYER", b";printing object test", b";MACHINE_START_GCODE_END", b"M486 S0", b"M624 AQ==",
+])
+def test_active_targets_before_first_feature_label(tmp_path, source, engine, marker):
+    data = engine["output"].replace(b";Z:0.2\n;TYPE:Perimeter", b";TYPE:Custom\n" + marker)
+    second = b"G1 X50 Y50 E1"
+    engine["output"] = data.replace(second, b"M140 S45\n" + second + b"\nM140 S60\n;TYPE:Perimeter", 1)
+    with pytest.raises(SliceError, match="bed target mismatch.*layer 1"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
+
+
+def test_heater_changes_during_travel_prime_and_wipe(tmp_path, source, engine):
+    travel = b"G0 X30 Y30 Z0.6 F6000"
+    moves = [b"M104 S0", b"M140 S45", travel, b"G1 E.5", b"G1 X30 Y30 E.5",
+             b"G1 X35 Y30 E-.25", b"G1 X30 E-.25", b"M109 R215 T0", b"M190 R60"]
+    engine["output"] = engine["output"].replace(travel, b"\n".join(moves))
+    assert export_stl(source, tmp_path / "job", **SELECTION)["status"] == "verified"
+
+
+def test_no_model_deposition_cannot_establish_heater_targets(tmp_path, source, engine):
+    engine["output"] = engine["output"].replace(b" E1", b" E-1")
+    with pytest.raises(SliceError, match="missing model deposition"):
+        export_stl(source, tmp_path / "job", **SELECTION)
+    assert not (tmp_path / "job").exists()
 
 
 @pytest.mark.parametrize(("old", "new", "axis"), [(b"X50", b"X35", "X"), (b"Y50", b"Y35", "Y")])
