@@ -10,7 +10,7 @@ from typing import Any
 
 from PIL import Image
 
-from ..design.folio import HANDOFF, STEPS
+from ..design import folio
 
 PAGE_START = '<!doctype html><html lang="en"><head><meta charset="utf-8"><!-- printlint-project-1 -->'
 
@@ -63,12 +63,14 @@ def estimates(values: dict[str, Any]) -> str:
 def next_step(result: dict[str, Any]) -> str:
     status, operator = result["status"], result["operator"]
     if status == "design-failed":
+        if result["design"]["schema"] == "printlint.folio":
+            return folio.STOP
         return "Stop. Resolve the geometry findings in a new revision before slicing."
     if status == "review-required":
         return "Do not print. Review the job findings and correct the cause before preparing a new revision."
     if status == "vendor-handoff":
         if result["design"]["schema"] == "printlint.folio":
-            return HANDOFF
+            return folio.HANDOFF
         return "No qualified local export. Import each STL separately in your vendor slicer and verify the exact machine, material and orientation."
     if status == "design-only":
         return "Check the dimensions. Only for the non-IS MK4 with the listed settings, prepare both jobs with the preset command."
@@ -153,6 +155,21 @@ def _folio_views(root: Path, result: dict[str, Any], preview: str) -> str:
     <a href="design/assembly.md">Portable guide</a></div>'''
 
 
+def _folio_handoff(cards: str) -> str:
+    tray, lid = map(escape, folio.PAIR_NAMES)
+    return f'''<div class="card stack"><h3>Labeled pair for returned plates</h3>
+    <p>{escape(folio.PAIR_SETUP)}</p>
+    <div><code class="cmd">{escape(folio.PAIR_COMMAND)}</code>
+    <code class="cmd">{escape(folio.PAIR_COMMAND)} --verify</code></div>
+    <p>{escape(folio.PAIR_CHECK)}</p>
+    <p>Import only the issued <code>{tray}</code> and <code>{lid}</code>.
+    Check that Studio keeps both full object names, including the same 32-character ID and <code>.stl</code>.</p>
+    <p><strong>{escape(folio.PAIR_EDIT)}</strong></p><p class="sub">{escape(folio.PAIR_LIMITS)}</p></div>
+    <h3>Direct STL downloads</h3><p>{escape(folio.DIRECT)} Older guides may show only this option.</p>
+    {cards}
+    <h3>In Bambu Studio</h3><p>{escape(folio.STUDIO)}</p>'''
+
+
 def _box_views(result: dict[str, Any], preview: str) -> str:
     design = result["design"]
     return f'''<div class="grid design"><figure><a href="design/preview.png"><img src="{preview}" alt="Closed and exploded box with lid above body. Open all eight views."></a>
@@ -173,12 +190,14 @@ def page(root: Path, result: dict[str, Any]) -> str:
         findings = f'<details {expanded}><summary>Fit measurements and findings</summary>{_findings(result["checks"])}</details>'
     stop = status in ("review-required", "design-failed") or operator["fit"] == "failed"
     preview = _image(root / "design/preview.png", design=True)
-    if design["schema"] == "printlint.folio":
+    is_folio = design["schema"] == "printlint.folio"
+    if is_folio:
         title, material = "Folio · sliding media case", "PETG"
         views = _folio_views(root, result, preview)
         revision = "Change the SD push diameter (15–18 mm) or rail gap per side (0.38–0.55 mm)."
         command = "printlint project ../folio-v2 --from . --sd-push 17.5 --rail-gap 0.42"
-        assembly = "".join(f"<li>{escape(step)}</li>" for step in STEPS)
+        steps = (folio.STOP,) if stop else folio.STEPS
+        assembly = "".join(f"<li>{escape(step)}</li>" for step in steps)
     else:
         title, material = "Slip-on box", "PLA"
         views = _box_views(result, preview)
@@ -199,6 +218,14 @@ def page(root: Path, result: dict[str, Any]) -> str:
         prep = f'''<p>No jobs yet. Preset: {escape(result['available_preset'])}.
         Requires local PrusaSlicer 2.7.2 and PrusaResearch 1.11.12 on Linux. Run from this project folder:</p>
         <code class="cmd">printlint project . --preset {result['available_alias']}</code>'''
+    if is_folio and stop:
+        prep = '<p>Review the <a href="design/check.json">project checks</a> and <a href="design/parts.json">part checks</a>.</p>'
+    else:
+        cards = f'''<div class="grid">{''.join(_part(root, result, part) for part in result['parts'])}</div>'''
+        if is_folio:
+            prep = _folio_handoff(cards)
+        else:
+            prep += f"<p>One piece per plate, both open side up. Nothing is sent to a printer.</p>\n    {cards}"
     confirmations = "<p>Operator recording is available only for two strictly checked local jobs.</p>"
     if status == "checked":
         confirmations = f'''<p><a href="{operator['sheet']}">Printable assembly sheet</a> · Report actual observations only.
@@ -222,8 +249,7 @@ def page(root: Path, result: dict[str, Any]) -> str:
     <a href="design/inspect.json">Measurements</a><a href="design/submission.json">Parts and poses</a></div>
     <p>{revision} Use a new sibling folder for each revision.</p>
     <code class="cmd">{command}</code></section>
-    <section id="parts"><h2>02 &nbsp; Parts and preparation</h2>{prep}<p>One piece per plate, both open side up. Nothing is sent to a printer.</p>
-    <div class="grid">{''.join(_part(root, result, part) for part in result['parts'])}</div></section>
+    <section id="parts"><h2>02 &nbsp; Parts and preparation</h2>{prep}</section>
     <section id="assembly"><div class="row"><h2>03 &nbsp; Manual assembly</h2><b>Operator fit: {escape(operator['fit'])}</b></div>
     <ol>{assembly}</ol>{confirmations}</section>
     <footer>Local snapshot · Software checks do not confirm a print or physical fit. Keep the whole folder together.</footer></main></body></html>'''
