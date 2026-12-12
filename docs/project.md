@@ -26,10 +26,10 @@ separate. Neither guarantees the fit of real prints.
 
 Give one rectangular box with a lid and one inside size. For other dimensions
 or features the parser asks for clarification rather than guessing. See
-[design limits](design.md) for the grammar, minimum dimensions, bed fit and
-sampling limitations. If a check fails, review the findings on the page. A
-fractional floor thickness can cause the sampled cavity depth to read low.
-The project does not bypass the failed check.
+[design limits](design.md) for the grammar, minimum dimensions and bed fit.
+The [cavity check](design.md#cavity-measurement) measures the exported mesh.
+A failed check blocks slicing. Reopening a project shows its saved findings.
+To check an older design again, create a new sibling with `--from`.
 
 ## Revise without overwriting
 

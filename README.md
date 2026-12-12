@@ -345,7 +345,7 @@ See [`examples/briefs/`](examples/briefs/) for full task briefs. Available `[[pr
 - `dims` — orientation-agnostic `min_dims_mm` / `max_dims_mm` and/or axis-specific `min_z_mm` / `max_z_mm`
 - `top_rest` — top load-rest footprint & curvature check (`min_len_mm`, `min_width_mm`, `max_flat_frac`)
 - `curved_face` — cylindrical curvature / sagitta verification on a specified face (`face`, `bend_axis`, `radius_mm`, `min_sagitta_mm`, optional `max_residual_mm`)
-- `cavity` — verifies an unobstructed internal pocket/bay of `min_size_mm = [lx, ly, lz]`
+- `cavity` — checks that one rectangle stays clear through the requested depth, `min_size_mm = [lx, ly, lz]`. The default `tol_mm = 0.15` applies once per dimension. See [what the probe can verify](docs/design.md#cavity-measurement).
 - `clearance` — verifies minimum surface gap (`min_mm..max_mm`) between print-in-place bodies or two assembled roles
 - `sweep_clearance` — verifies zero collision (and optional `min_clearance_mm`) along a discrete translation/rotation insertion or removal trajectory against stationary roles (including liners/keepers)
 

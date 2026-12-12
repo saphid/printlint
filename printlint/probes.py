@@ -16,7 +16,7 @@ import shapely
 import trimesh
 from shapely.geometry import MultiPoint, Point, Polygon
 
-from .geometry import load_mesh_strict, min_surface_distance, slice_xy_polygon, trimesh_to_manifold
+from .geometry import load_mesh_strict, min_surface_distance, trimesh_to_manifold
 from .geometry._spatial import section_polygons
 from .rules import BED_TOL_MM, Context, Finding, _gap_tolerance, placed_instances
 from .spec import DEFAULT_CAVITY_TOL_MM, DEFAULT_CLEARANCE_MAX_MM, MAX_SWEEP_STEPS, MESH_SUFFIXES, Probe, SpecError, validate_probe
@@ -439,83 +439,185 @@ def curved_face(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> It
     yield Finding("curved_face", ok, "; ".join(checks_msg), name, val, lim, tier=1)
 
 
+# Bound the number of Z intervals, edges in any section and total edges
+# processed, including repeated intersections of consecutive sections.
+_MAX_CAVITY_SLABS = 128
+_MAX_CAVITY_EDGES = 4096
+_MAX_CAVITY_WORK = 100_000
+
+
+def _slab_pockets(triangles: np.ndarray, shells: np.ndarray, low: float, high: float) -> shapely.Geometry:
+    """XY area enclosed and empty throughout the open slab between two vertex heights."""
+    if not len(triangles):
+        return Polygon()
+    # Each crossing triangle has two edges spanning the slab. Interpolate shared
+    # edges in the same direction so adjacent segments close without snapping.
+    other = np.roll(triangles, -1, axis=1)
+    crossing = (triangles[:, :, 2] <= low) != (other[:, :, 2] <= low)
+    a, b = triangles[crossing], other[crossing]
+    asc = a[:, 2:] < b[:, 2:]
+    bottom, top = np.where(asc, a, b), np.where(asc, b, a)
+
+    def section(z: float) -> np.ndarray:
+        t = (z - bottom[:, 2:]) / (top[:, 2:] - bottom[:, 2:])
+        return ((1 - t) * bottom[:, :2] + t * top[:, :2]).reshape(-1, 2, 2)
+
+    start, end = section(low), section(high)
+    # Fill each connected surface separately. A sealed void has an independent
+    # inner shell and must not cut a usable opening out of the outer solid.
+    _, labels = np.unique(shells, return_inverse=True)
+    order = np.argsort(labels)
+    lines = shapely.multilinestrings((start + end)[order] / 2, indices=labels[order])
+    if not shapely.is_simple(lines).all() or not shapely.is_empty(shapely.boundary(lines)).all():
+        raise ValueError("a cavity section is invalid")
+    sections = shapely.build_area(lines)
+    if shapely.is_empty(sections).any():
+        raise ValueError("a cavity section has no enclosed area")
+    solid = shapely.union_all(sections)
+    if solid.is_empty or not solid.is_valid:
+        raise ValueError("the cavity walls are invalid")
+    holes = [Polygon(ring) for part in shapely.get_parts(solid) for ring in part.interiors]
+    if not holes:
+        return Polygon()
+    # Remove islands as well as everything swept by sloping walls. A triangle
+    # clipped to this slab projects to the hull of its two end segments.
+    pockets = shapely.union_all(holes).difference(solid)
+    sloped = shapely.area(shapely.polygons(triangles[:, :, :2])) > 0
+    if sloped.any():
+        vertices = np.concatenate((start[sloped], end[sloped]), axis=1)
+        swept = shapely.convex_hull(shapely.multipoints(vertices))
+        pockets = pockets.difference(shapely.union_all(swept))
+    return pockets
+
+
+def _fits_pocket(pocket: Polygon, axes: np.ndarray, half: np.ndarray) -> bool:
+    """Search in rectangle coordinates, then verify the whole rectangle against the original pocket."""
+    points, rings = shapely.get_coordinates(shapely.get_rings(pocket), return_index=True)
+    points = points @ axes.T
+    low, high = points.min(axis=0) + half, points.max(axis=0) - half
+    if np.any(low > high):
+        return False
+    corners = half * np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]])
+    if pocket.covers(Polygon((corners + (low + high) / 2) @ axes)):
+        return True
+    # Exclude centers where the rectangle would cross an edge, including
+    # interior rings. Each exclusion is the rectangle swept along that edge.
+    edges = np.stack((points[:-1], points[1:]), axis=1)[rings[:-1] == rings[1:]]
+    sweeps = (edges[:, :, None, :] + corners).reshape(-1, 8, 2)
+    blocked = shapely.union_all(shapely.convex_hull(shapely.multipoints(sweeps)))
+    for region in shapely.get_parts(shapely.box(*low, *high).difference(blocked)):
+        if not region.is_empty and pocket.covers(Polygon((corners + region.representative_point().coords[0]) @ axes)):
+            return True
+    return False
+
+
+def _clear_rectangle(region: shapely.Geometry, width: float, length: float, xy_roundoff: float) -> tuple[float, float] | None:
+    """Use a bounding rectangle to propose a yaw, never as evidence of clearance."""
+    for pocket in shapely.get_parts(region):
+        if not isinstance(pocket, Polygon) or pocket.is_empty:
+            continue
+        rect = pocket.minimum_rotated_rectangle
+        if not isinstance(rect, Polygon):
+            continue
+        edges = np.diff(np.asarray(rect.exterior.coords), axis=0)
+        dx, dy = edges[np.argmax(np.linalg.norm(edges, axis=1))]
+        axes = np.array([[dx, dy], [-dy, dx]]) / math.hypot(dx, dy)
+        span_x, span_y = np.ptp(np.asarray(pocket.exterior.coords) @ axes.T, axis=0)
+        # Contact can pick up roundoff from both the original translation
+        # and the change of basis. Bound it by the vertex merge precision.
+        eps = min(1e-8, max(xy_roundoff, 32 * math.ulp(max(span_y, span_x))))
+        if width <= 2 * eps:
+            raise ValueError("the rectangle is below coordinate precision")
+        if span_y + eps < width or span_x + eps < length:
+            continue
+        if _fits_pocket(pocket, axes, np.array([span_x, span_y]) / 2 - eps):
+            return float(span_y), float(span_x)
+        for x, y in ((length, width), (width, length)):
+            if span_y + eps >= y and _fits_pocket(pocket, axes, np.array([x, y]) / 2 - eps):
+                return width, length
+    return None
+
+
+def _cavity_span(mesh: trimesh.Trimesh, width: float, length: float) -> tuple[float, float, float, float] | None:
+    """Find the deepest verified run, keeping one footprint across every intervening slab."""
+    levels = np.unique(mesh.vertices[:, 2])
+    if len(levels) > _MAX_CAVITY_SLABS + 1:
+        raise ValueError("the mesh has too many distinct heights")
+    if len(mesh.faces) > _MAX_CAVITY_WORK:
+        raise ValueError("the mesh exceeds the cavity face limit")
+    if not mesh.is_volume:
+        raise ValueError("cavity measurement requires a closed solid")
+    shells = trimesh.graph.connected_component_labels(mesh.face_adjacency, node_count=len(mesh.faces))
+    xy_roundoff = 4 * math.ulp(float(np.abs(mesh.bounds[:, :2]).max()))
+    triangles = np.array(mesh.triangles, dtype=np.float64)
+    triangles[:, :, :2] -= mesh.bounds[:, :2].mean(axis=0)
+    zmin, zmax = triangles[:, :, 2].min(axis=1), triangles[:, :, 2].max(axis=1)
+    remaining = _MAX_CAVITY_WORK
+    slabs = []
+    best = None
+    depth = 0.0
+    for low, high in zip(levels[:-1], levels[1:], strict=True):
+        crossing = (zmin <= low) & (zmax >= high)
+        count = int(crossing.sum())
+        remaining -= count
+        if count > _MAX_CAVITY_EDGES or remaining < 0:
+            raise ValueError("the section exceeds the cavity complexity limit")
+        common = _slab_pockets(triangles[crossing], shells[crossing], float(low), float(high))
+        slabs.append(common)
+        for i in range(len(slabs) - 1, -1, -1):
+            if i < len(slabs) - 1:
+                common = common.intersection(slabs[i])
+            if common.area == 0:
+                break
+            coordinates = int(shapely.get_num_coordinates(common))
+            remaining -= coordinates
+            if coordinates > _MAX_CAVITY_EDGES or remaining < 0:
+                raise ValueError("the intersection exceeds the cavity complexity limit")
+            # Openings can also meet at isolated points or edges. Only carry
+            # area into the next intersection, which needs a polygonal input.
+            if isinstance(common, shapely.GeometryCollection):
+                common = shapely.union_all([part for part in common.geoms if part.area])
+            span = float(high - levels[i])
+            if span > depth:
+                size = _clear_rectangle(common, width, length, xy_roundoff)
+                if size is not None:
+                    best = (*size, float(levels[i]), float(high))
+                    depth = span
+    return best
+
+
 @probe("cavity")
 def cavity(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Internal open pocket/bay: proves a contiguous clear rectangular volume [lx, ly, lz] fits inside the cavity."""
+    """Check one clear rectangular volume [lx, ly, lz] within the mesh's cavity walls."""
     need_dims = [float(v) for v in pr.params["min_size_mm"]]
     if len(need_dims) != 3:
         yield Finding("cavity", False, "min_size_mm must be [lx, ly, lz]", name, tier=1)
         return
-    need_w, need_l = sorted((need_dims[0], need_dims[1]))
+    need_w, need_l = sorted(need_dims[:2])
     need_h = need_dims[2]
     tol = float(pr.params.get("tol_mm", DEFAULT_CAVITY_TOL_MM))
-
-    zmin, zmax = float(mesh.bounds[0][2]), float(mesh.bounds[1][2])
-    span_z = zmax - zmin
-    if span_z < need_h - tol:
-        yield Finding("cavity", False, f"part height {span_z:.1f} mm < required cavity height {need_h:.1f} mm", name, tier=1)
+    required = f"{need_w}x{need_l}x{need_h} mm (tolerance {tol} mm)"
+    reason = "no common clear rectangle was found"
+    try:
+        result = _cavity_span(mesh, need_w - tol, need_l - tol)
+    except (ValueError, shapely.errors.GEOSException) as exc:
+        result, reason = None, str(exc)
+    if result is None:
+        message = f"could not verify a cavity of {required} because {reason}"
+        yield Finding(
+            "cavity", False, message, name, limit=need_h, tier=1,
+            plain=f"Printlint {message}.",
+            fix="Check the exported walls and any obstructions throughout the required depth.",
+        )
         return
-
-    inset = min(0.25, span_z * 0.05)
-    target_step = min(1.0, max(0.25, need_h / 6.0))
-    n_levels = min(120, max(8, int(math.ceil((span_z - 2.0 * inset) / target_step)) + 1))
-    zs = np.linspace(zmin + inset, zmax - inset, n_levels)
-    dz = float(zs[1] - zs[0]) if len(zs) > 1 else span_z
-
-    # Track contiguous XY-aligned eroded bay runs: list of (z_start, z_last, eroded_geom, eff_w, eff_l)
-    active: list[tuple[float, float, shapely.Geometry, float, float]] = []
-    max_depth = 0.0
-    best_xy = (0.0, 0.0)
-    r_erode = max(0.0, (need_w - tol) * 0.5 - 1e-4)
-
-    for z in zs:
-        solid = slice_xy_polygon(mesh, float(z))
-        level_hits: list[tuple[shapely.Geometry, float, float]] = []
-        if not solid.is_empty:
-            cav = solid.convex_hull.difference(solid)
-            for g in ([cav] if isinstance(cav, Polygon) else getattr(cav, "geoms", [])):
-                if not isinstance(g, Polygon) or g.area < (need_w * need_l) * 0.5:
-                    continue
-                eroded = g.buffer(-r_erode) if r_erode > 0 else g
-                if eroded.is_empty:
-                    continue
-                # Accept Polygon, LineString (exact width!), or Point (exact square!) eroded cores
-                mrr = eroded.minimum_rotated_rectangle
-                if isinstance(mrr, Polygon):
-                    xs, ys = mrr.exterior.coords.xy
-                    edges = sorted(float(math.hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i])) for i in range(4))
-                    eff_wid = edges[0] + 2.0 * r_erode
-                    eff_len = edges[-1] + 2.0 * r_erode
-                else:
-                    bx0, by0, bx1, by1 = eroded.bounds
-                    span_e = math.hypot(bx1 - bx0, by1 - by0)
-                    eff_wid = 2.0 * r_erode
-                    eff_len = span_e + 2.0 * r_erode
-                if eff_len >= need_l - tol and eff_wid >= need_w - tol:
-                    level_hits.append((eroded, eff_wid, eff_len))
-
-        next_active: list[tuple[float, float, shapely.Geometry, float, float]] = []
-        for er, ew, el in level_hits:
-            matched_start: float | None = None
-            er_buf = er.buffer(0.05)
-            for zs0, _, prev_er, _, _ in active:
-                if not prev_er.buffer(0.05).intersection(er_buf).is_empty:
-                    matched_start = zs0 if matched_start is None else min(matched_start, zs0)
-            z_start = matched_start if matched_start is not None else float(z)
-            span_run = float(z) - z_start + (0.5 * dz if matched_start is not None else 0.0)
-            if span_run > max_depth:
-                max_depth = span_run
-                best_xy = (ew, el)
-            next_active.append((z_start, float(z), er, ew, el))
-        active = next_active
-
-    ok = max_depth >= need_h - tol
+    width, length, low, high = result
+    depth = high - low
     yield Finding(
         "cavity",
-        ok,
-        f"clear bay {best_xy[0]:.1f}x{best_xy[1]:.1f}x{max_depth:.1f} mm vs required {need_w:g}x{need_l:g}x{need_h:g} mm",
+        depth >= need_h - tol,
+        f"verified clear bay {width:.9g}x{length:.9g}x{depth} mm (Z {low} to {high} mm) vs required {required}",
         name,
-        round(max_depth, 2),
+        depth,
         need_h,
         tier=1,
     )

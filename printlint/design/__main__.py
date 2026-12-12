@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
                 if finding.rule == "sweep_clearance":
                     print("  The probe rounds its display. Compare the measured gap with the requested minimum; STL precision can matter.")
                 elif finding.rule == "cavity":
-                    print("  The cavity probe samples depth. Verify the exported interior against design.json.")
+                    print("  Check the exported interior for one clear rectangle from floor to rim.")
                 elif finding.fix:
                     print(f"  {finding.fix}")
         return 1

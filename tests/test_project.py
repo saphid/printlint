@@ -125,14 +125,25 @@ def test_missing_project_record_invalidates_the_snapshot(box):
     assert "Stop." in (box / "index.html").read_text()
 
 
-def test_failed_geometry_blocks_slice(tmp_path, monkeypatch, capsys):
+def test_failed_geometry_blocks_slice(tmp_path, monkeypatch, capsys, raised_box_floor):
     monkeypatch.setattr(maker, "export_stl", lambda *args, **kwargs: pytest.fail("must not slice"))
     root = tmp_path / "failed"
-    assert main(["project", str(root), REQUEST, "--wall", "1.7", "--preset", maker.PRESET, "--json"]) == 1
+    assert main(["project", str(root), REQUEST, "--preset", maker.PRESET, "--json"]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "design-failed" and not result["geometry_strict"] and not result["jobs"]
+    failure, = [item for item in result["checks"] if not item["ok"]]
+    assert (failure["rule"], failure["value"], failure["limit"]) == ("cavity", 24, 25)
     assert "cavity" in _page(root, 1)
     assert _call(root, preset=maker.PRESET)["structuredContent"]["status"] == "design-failed"
+
+
+def test_fractional_floor_reaches_slicer(tmp_path, slicer, capsys):
+    root = tmp_path / "thin"
+    assert main(["project", str(root), REQUEST, "--wall", "1.7", "--preset", maker.PRESET, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["geometry_strict"] and result["status"] == "checked"
+    assert set(result["jobs"]) == {"body", "lid"}
+    assert _call(root)["structuredContent"] == result
 
 
 @pytest.fixture

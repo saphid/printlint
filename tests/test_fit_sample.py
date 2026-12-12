@@ -246,14 +246,20 @@ def test_incompatible_design_or_setup(tmp_path, original):
     assert result["geometry_strict"]
     with pytest.raises(ValueError):
         create(small, target, SETUP)
-    failed = tmp_path / "failed"
-    result = project(str(failed), request="box with lid inside 35x67x20 mm", printer="mk4", wall=1.5)
-    assert not result["geometry_strict"]
-    with pytest.raises(ValueError):
-        create(failed, target, SETUP)
     (small / "project.json").write_text('{"format":"folio"}')
     with pytest.raises(ValueError):
         create(small, target, SETUP)
+    assert not target.exists()
+
+
+def test_failed_cavity_blocks_trial(tmp_path, raised_box_floor):
+    source, target = tmp_path / "failed", tmp_path / "trial"
+    result = project(str(source), request="box with lid inside 35x67x20 mm", printer="mk4", wall=1.5)
+    assert not result["geometry_strict"]
+    failure, = [item for item in result["checks"] if not item["ok"]]
+    assert (failure["rule"], failure["value"], failure["limit"]) == ("cavity", 19, 20)
+    with pytest.raises(ValueError, match="source design checks"):
+        create(source, target, SETUP)
     assert not target.exists()
 
 
