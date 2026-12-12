@@ -1268,7 +1268,7 @@ def no_collisions(ctx: Context) -> Iterator[Finding]:
 
 @rule("A002", tier=3, severity="warning", scope="universal")
 def assembly_engagement(ctx: Context) -> Iterator[Finding]:
-    """All assembled multi-part instances form one connected group (surface gap <= 3 mm between neighbours)."""
+    """Assembly instances form one group through neighbors with surface gaps of at most 3 mm. The ends of a chain can be farther apart. Proximity does not prove contact, attachment or retention."""
     placed = placed_instances(ctx)
     n = len(placed)
     if n < 2:
@@ -1303,7 +1303,9 @@ def assembly_engagement(ctx: Context) -> Iterator[Finding]:
         yield Finding(
             "A002",
             True,
-            f"all {n} instances engaged (closest gap {closest_overall[0]:.2f} mm, {closest_overall[1]})",
+            f"All {n} instances form one group through neighbors within 3 mm "
+            f"(closest gap {closest_overall[0]:.2f} mm, {closest_overall[1]}). "
+            "Proximity does not prove contact, attachment or retention.",
             None,
             round(closest_overall[0], 3),
             3.0,
@@ -1316,17 +1318,19 @@ def assembly_engagement(ctx: Context) -> Iterator[Finding]:
         yield Finding(
             "A002",
             False,
-            f"{len(isolated)} disconnected instance(s): {', '.join(isolated[:3])} (min gap {inter_gap:.2f} mm > 3.0 mm)",
+            f"{plural(len(isolated), 'instance')} ({', '.join(isolated[:3])}) disconnected from the group containing {placed[0][0]} "
+            f"(minimum gap {inter_gap:.2f} mm, neighbor limit 3 mm)",
             None,
             round(inter_gap, 3),
             3.0,
             severity="warning",
             tier=3,
             plain=(
-                f"{plural(len(isolated), 'part')} ({', '.join(isolated[:3])}) {'does' if len(isolated) == 1 else 'do'}"
-                f" not touch the rest of the assembly (closest gap {mm(inter_gap)})."
+                f"{plural(len(isolated), 'part')} ({', '.join(isolated[:3])}) {'is' if len(isolated) == 1 else 'are'} "
+                f"outside the group containing {placed[0][0]}. The closest gap to that group is {inter_gap:.2f} mm. "
+                "Neighbors must be within 3 mm."
             ),
-            fix="Check where these parts are placed in assembly_instances, or how they attach.",
+            fix="Check the positions and rotations in assembly_instances and look for missing parts.",
         )
 
 
