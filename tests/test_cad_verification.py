@@ -184,15 +184,19 @@ def test_assembled_clearance_includes_every_instance(tmp_path):
     assert not gap.ok and gap.value == pytest.approx(0.1)
 
 
-@pytest.mark.parametrize("gap", [0.399, 0.3999, 0.4, 0.401, 0.599, 0.6, 0.6001, 0.601])
-def test_inclusive_clearance_across_copies(tmp_path, gap):
+@pytest.mark.parametrize(
+    "origin,gap",
+    [(0, gap) for gap in (0.399, 0.401, 0.599, 0.601)]
+    + [(origin, gap) for origin in (0, 100, 1000, 10000.1, 10000.9) for gap in (0.3999, 0.4, 0.6, 0.6001)],
+)
+def test_inclusive_clearance_across_copies(tmp_path, origin, gap):
     _block(tmp_path / "tray.stl")
     _block(tmp_path / "cap.stl")
     parts = [{"file": "tray.stl", "role": "tray"}, {"file": "cap.stl", "role": "cap", "quantity": 2}]
     instances = [
-        {"file": "tray.stl"},
-        {"file": "cap.stl", "translate_mm": [21, 0, 0]},
-        {"file": "cap.stl", "translate_mm": [-20 - gap, 0, 0]},
+        {"file": "tray.stl", "translate_mm": [origin, 0, 0]},
+        {"file": "cap.stl", "translate_mm": [origin + 21, 0, 0]},
+        {"file": "cap.stl", "translate_mm": [origin - 20 - gap, 0, 0]},
     ]
     (tmp_path / "submission.json").write_text(json.dumps({"parts": parts, "assembly_instances": instances}))
     profile = tmp_path / "profile.toml"

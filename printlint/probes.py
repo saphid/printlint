@@ -521,6 +521,16 @@ def cavity(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterato
     )
 
 
+def _assembled_gap(left: trimesh.Trimesh, right: trimesh.Trimesh) -> tuple[float, float]:
+    """Center both instances together before manifold conversion rounds vertices to float32."""
+    low = np.minimum(left.bounds[0], right.bounds[0])
+    high = np.maximum(left.bounds[1], right.bounds[1])
+    origin = (low + high) * 0.5
+    local_left = left.copy().apply_translation(-origin)
+    local_right = right.copy().apply_translation(-origin)
+    return min_surface_distance(local_left, local_right), _gap_tolerance(local_left, local_right)
+
+
 @probe("clearance")
 def clearance_probe(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
     """Minimum surface gap between print-in-place bodies (same STL) or between two assembled roles."""
@@ -540,10 +550,7 @@ def clearance_probe(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -
         if len(first) != p_a.quantity or len(second) != p_b.quantity:
             yield Finding("clearance", False, "assembly_instances must match quantity for both clearance roles", name, tier=1)
             return
-        gap, tolerance = min(
-            (min_surface_distance(left, right, n_points=1200), _gap_tolerance(left, right))
-            for left in first for right in second
-        )
+        gap, tolerance = min(_assembled_gap(left, right) for left in first for right in second)
         ok = lo - tolerance <= gap <= hi + tolerance
         value = round(gap, 6)
         message = f"{p_a.file} <-> {p_b.file} gap {value:g} mm (want {lo:g}..{hi:g})"
