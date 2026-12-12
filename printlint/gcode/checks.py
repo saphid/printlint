@@ -181,7 +181,7 @@ def _crosses_sparse_infill(distances: np.ndarray, xy_tol_mm: float) -> bool:
     if len(contacts) < _MIN_GAP_SAMPLES:
         return False
     gaps = np.diff(contacts, prepend=-1, append=len(distances)) - 1
-    return int(gaps.max()) < _MIN_GAP_SAMPLES
+    return int(gaps.max(axis=0)) < _MIN_GAP_SAMPLES
 
 
 def _check_layer_connectivity(
