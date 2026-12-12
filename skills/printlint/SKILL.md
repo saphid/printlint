@@ -13,7 +13,7 @@ metadata:
 
 # printlint Skill
 
-printlint is an executable linter for 3D-printable meshes (`.stl`, `.3mf`, `.obj`, optional `.step`/`.stp`), CAD submission directories and sliced G-code (`.gcode`, `.gcode.3mf`). It returns pass/fail findings with an epistemic tier and, for common CAD failures, a structured `hint` you can turn into an exact model edit. It does not slice, repair or edit models; you fix the source and re-check.
+printlint checks 3D-printable meshes (`.stl`, `.3mf`, `.obj`, optional `.step`/`.stp`), CAD submission directories and sliced G-code (`.gcode`, `.gcode.3mf`). Each finding has an evidence tier. Common CAD failures include a structured `hint` for the model edit. Fix the source and re-check. printlint never sends a job to a printer.
 
 ## When to Use
 
@@ -24,22 +24,34 @@ printlint is an executable linter for 3D-printable meshes (`.stl`, `.3mf`, `.obj
 
 ## Prerequisites
 
-Install the CLI pinned to a release (STEP support is the optional `cad` extra):
+Install the pinned release for file checks. Use the second command for STEP support.
 
 ```sh
 pip install "git+https://github.com/saphid/printlint@v0.7.0"
 pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.7.0"  # adds .step/.stp
 ```
 
-Optional MCP server (same checks as tools instead of shell calls): run `printlint mcp` as a stdio server named `printlint`. It exposes `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_orient`, `printlint_rules`, `printlint_profiles`, `printlint_project`, `printlint_handoff` and `printlint_feedback`. Hermes registers them as `mcp_printlint_printlint_check` and so on. Setup snippets for Hermes, Claude Code and Codex are in the printlint README, section "Agent Skill and MCP Setup".
+For MCP, run `printlint mcp` as a stdio server named `printlint`. The seven tools in the v0.7.0 release are `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_orient`, `printlint_rules`, `printlint_profiles` and `printlint_feedback`. Hermes registers them as `mcp_printlint_printlint_check` and so on. See "Agent Skill and MCP Setup" in the README.
 
-For a fitted box, call `printlint_project` with a new `target` directory, `request` such as “box with lid inside 80x50x25 mm” and the maker's `printer`. Return the local page path. Resume with `target` alone. Only slice with explicit agreement on the exact `preset`; only record `counts` or `fit` when the operator reports the actual outcome. `checked` is a software result, never proof of printing or assembly.
+Both the release and the source build below report `0.7.0`. Before using an optional feature, check the connected MCP server's `tools/list` or run `printlint --help` for the CLI. Use only what that interface lists.
 
-For a strict Folio P1S/PETG project, use `printlint_handoff` with the original `target` and a new `directory` outside it. Add `verify: true` to recheck an existing pair. Return both labeled filenames and the manual import instructions. This verifies copies, not job provenance, printing, or fit.
+The release lacks `project`, `handoff` and `folio-return`. If a tool is missing, say so and offer to check an exported model or sliced file. Try `printlint check part.stl --json` or `printlint inspect tray.gcode.3mf --json`. Neither verifies a pair.
 
-When available, call `printlint_folio_return` with the original `target`, issued `pair` folder, separate `tray` and `lid` Studio archives and a new `out` folder. Return the review page and any reasons to stop. A `consistent` result is a best-effort comparison only. Never infer origin, available filament, printing or fit from it.
+On either build, `printlint check part.stl --slicer auto --json` can run an installed slicer for a filament estimate. It discards the temporary job. If `metrics.mass_source` is `heuristic`, the estimate came from the model.
 
-## How to Run
+## Source-only projects
+
+Source at `17f83c4` adds three MCP tools for ten total. If you switch to a separate source environment, recheck its CLI and MCP server.
+
+- **Design.** Call `printlint_project` with a new `target` directory. For a box, pass a `request` like "box with lid inside 80x50x25 mm" and the maker's `printer` for geometry checks. For Folio, use `design: "folio"` instead. Return the local `page` path. Resume with `target` alone.
+- **Slice a fitted box locally.** Set `preset: "mk4-quality-pla"` only with the maker's explicit agreement on the exact setup. It requires Linux, PrusaSlicer 2.7.2, PrusaResearch 1.11.12, Original Prusa MK4 (non-IS), 0.4 mm nozzle, `0.20mm QUALITY @MK4 0.4` and `Prusament PLA @PG`. Review both saved jobs' toolpath previews and readbacks. For other setups, use the vendor slicer manually.
+- **Hand off Folio for manual slicing.** After a strict P1S/PETG pass, call `printlint_handoff` with the original `target` and a new `directory` outside it. Repeat with `verify: true` to check the labeled STLs against the project. Stop on failure. Return both filenames and import instructions.
+- **Prepare files for review.** Have the maker slice each labeled STL separately in Bambu Studio 02.09.02.65, keeping its full object name. Use P1S (C12), 0.4 mm standard flow, 0.20 mm Standard, Bambu PETG HF in slot 1, Textured PEI Plate and no supports. Save two single-plate `.gcode.3mf` files outside both folders, one per part.
+- **Review Folio offline.** Call `printlint_folio_return` with the original `target`, issued `pair` folder, separate `tray` and `lid` files and a new `out` folder outside the inputs. Check `status` even on MCP success. Return the page and any `stop` reasons. The project stays at `vendor-handoff`. A `consistent` result cannot prove origin or loaded filament.
+
+The operator starts each print manually. For a `checked` box, record `counts` or `fit` separately and only when the operator reports them. Software checks cannot confirm printing, assembly or fit.
+
+## How to run file checks
 
 Run the CLI from a shell (in Hermes, the `terminal` tool). Always pass `--json` to `check` and `inspect` and parse stdout. Exit codes: `0` pass, `1` lint failure or incomplete inspection, `2` bad arguments, brief or config. Exit `2` prints no JSON: read the error on stderr and fix the command or input. If `inspect` reports `load_errors`, fix those files first. The measurements cover only the files that loaded.
 
