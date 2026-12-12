@@ -103,7 +103,10 @@ def export_stl(
             (work / "preset.ini").write_bytes(preset)
             version = _prusa.run_slicer(work, model, timeout_s)
             gcode = work / "job.gcode"
-            evidence = verify_output(gcode, model)
+            try:
+                evidence = verify_output(gcode, model)
+            except SliceError as exc:
+                raise SliceError(f"{Path(source).name}: {exc}") from exc
             profile = resolve_profile(printer, "pla", nozzle_mm=0.4, layer_height_mm=0.2)
             findings, analysis = check_gcode(gcode, profile, explicit_printer=True, explicit_nozzle=True)
             metrics = analysis.to_metrics()

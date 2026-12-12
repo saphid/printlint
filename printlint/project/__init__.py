@@ -16,7 +16,8 @@ from ..assembly import BuildSheet, ChangedInputs, Fit, _locked, _replace, build_
 from ..design import Box, generate, load_design, parse_request
 from ..design.folio import Folio, is_folio_request
 from ..gcode import MAX_GCODE_TOTAL_BYTES
-from ..slice import _prusa, export_stl
+from ..slice import SliceError, _prusa, export_stl
+from ..slice._evidence import verify_output
 from ._page import PAGE_START, next_step, page
 
 PRESET = "mk4-quality-pla"
@@ -28,9 +29,9 @@ COMMON_FILES = ("design.json", "brief.toml", "submission.json", "lid.stl", "chec
 DESIGN_FILES = (*COMMON_FILES, "body.stl")
 FOLIO_FILES = (*COMMON_FILES, "tray.stl", "parts.json", "fit.json", "loading.png")
 JOB_FILES = ("manifest.json", "preset.ini", "job.gcode", "readback.json", "preview.png")
-RECOVERY = ("Cannot confirm this assembly record belongs to the prepared jobs. Keep the original folder. "
-            "From inside it, run `printlint project ../recovered --from .` with a new sibling name. "
+_SIBLING = ("Keep the original folder. From inside it, run `printlint project ../recovered --from .` with a new sibling name. "
             "In MCP, use this project as source and a new sibling as target.")
+RECOVERY = "Cannot confirm this assembly record belongs to the prepared jobs. " + _SIBLING
 STOP_PAGE = (PAGE_START + '<title>Check required</title></head><body><h1>Stop. Project not confirmed.</h1>'
              'Run printlint project . in this directory and resolve any errors before use.</body></html>')
 
@@ -124,16 +125,15 @@ def _create(root: Path, model: Box | Folio) -> None:
         stage.rename(root)
 
 
-def _require_evidence(job: dict[str, Any], report: dict[str, Any]) -> None:
+def _require_evidence(part: str, job: dict[str, Any], report: dict[str, Any]) -> None:
     evidence = job.get("evidence")
     if not isinstance(evidence, dict) or "first_model_targets" not in evidence:
-        raise ChangedInputs("Missing first model heater evidence. Prepare a new revision with the current exporter.")
+        raise ChangedInputs(f"{part}: Missing first model heater evidence for layer 1. {_SIBLING}")
     metrics = report["metrics"]["gcode"]
-    targets = {"nozzle_c": metrics["nozzle_temp_c"], "bed_c": metrics["bed_temp_c"]}
-    if evidence["first_model_targets"] != targets or not all(
-        type(value) in (int, float) and 0 < value and math.isfinite(value) for value in targets.values()
-    ):
-        raise ChangedInputs("Mismatched first model heater targets. Prepare a new revision.")
+    targets = {"nozzle_c": metrics.get("nozzle_temp_c"), "bed_c": metrics.get("bed_temp_c")}
+    expected = {"nozzle_c": float(_prusa.IDENTITY["first_layer_temperature"]), "bed_c": float(_prusa.IDENTITY["first_layer_bed_temperature"])}
+    if evidence["first_model_targets"] != targets or targets != expected:
+        raise ChangedInputs(f"{part}: Mismatched first model heater targets for layer 1. {_SIBLING}")
     geometry = evidence.get("geometry")
     if not isinstance(geometry, dict):
         raise ChangedInputs("Missing model geometry. Prepare a new revision.")
@@ -194,7 +194,7 @@ def _slice(root: Path, state: dict[str, Any], box: Box) -> None:
             source = f"{part}.stl"
             manifest = export_stl(design / source, stage / part, printer=box.printer, machine=_prusa.MACHINE,
                                   process=_prusa.PROCESS, filament=_prusa.FILAMENT)
-            _require_evidence(manifest, _read(stage / part / "readback.json"))
+            _require_evidence(part, manifest, _read(stage / part / "readback.json"))
             hashes[part] = _hashes(stage / part, JOB_FILES)
             if manifest["input_sha256"] != state["design"][source] or manifest["artifacts"] != {
                 name: digest for name, digest in hashes[part].items() if name != "manifest.json"
@@ -218,10 +218,13 @@ def _jobs(root: Path, state: dict[str, Any]) -> dict[str, Any]:
     jobs = {}
     for part in PARTS:
         directory = root / folder / part
-        _verify(directory, JOB_FILES, state["hashes"][part])
-        job = _read(directory / "manifest.json")
-        report = _read(directory / "readback.json")
-        _require_evidence(job, report)
+        try:
+            _verify(directory, JOB_FILES, state["hashes"][part])
+            job = _read(directory / "manifest.json")
+            report = _read(directory / "readback.json")
+        except (OSError, ValueError) as error:
+            raise ChangedInputs(f"{part}: {error} {_SIBLING}") from error
+        _require_evidence(part, job, report)
         if job["artifacts"] != {name: state["hashes"][part][name] for name in JOB_FILES if name != "manifest.json"}:
             raise ChangedInputs(f"{part} artifacts do not match their manifest. Prepare a new revision.")
         if job["input_sha256"] != state["design"][f"{part}.stl"] or not SELECTION.items() <= job["preset"].items():
@@ -237,6 +240,16 @@ def _jobs(root: Path, state: dict[str, Any]) -> dict[str, Any]:
             **{key: metrics[key] for key in ("layer_count", "nozzle_temp_c", "bed_temp_c")},
         }
     return jobs
+
+
+def _verify_saved_commands(root: Path, jobs: dict[str, Any]) -> None:
+    """Older jobs can predate the all-moves check. A broken assembly record must not mask a bad job."""
+    for part, job in jobs.items():
+        model = Path(job["manifest"]["input_sha256"] + ".stl")
+        try:
+            verify_output(root / job["directory"] / "job.gcode", model)
+        except (OSError, SliceError) as error:
+            raise ChangedInputs(f"{part}: {error}. Do not print. {_SIBLING}") from error
 
 
 def _summary(root: Path, state: dict[str, Any], model: Box | Folio, report: dict[str, Any], jobs: dict[str, Any],
@@ -349,6 +362,7 @@ def project(
             state, model, report = _validated_design(root)
             directory = root / "design"
             jobs = _jobs(root, state)
+            _verify_saved_commands(root, jobs)
             validating = False
             if preset and report["passed"] and not jobs:
                 unsliced = _summary(root, state, model, report, {}, None, None)
