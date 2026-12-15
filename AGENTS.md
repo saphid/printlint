@@ -14,6 +14,11 @@ Every commit must keep all three green. CI runs these plus CLI smoke checks acro
 
 Locally, use the repo venv: `.venv/bin/pytest -q` (likewise `.venv/bin/ruff`, `.venv/bin/mypy`).
 
+## Replay a failed check offline
+
+Run `python3 tools/replay.py .venv/bin/printlint` to reproduce G003 and its passing control.
+See [replay.md](docs/replay.md) to substitute your own inputs, keep the CLI reports or compare two installations.
+
 ## Review & Release
 
 - Every code change gets an adversarial review loop before it is released.
