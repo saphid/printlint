@@ -1,8 +1,147 @@
-# Empirical Evaluation Summary
+# Physical-design benchmarks and earlier CAD studies
 
-`printlint` was designed using pre-registered controlled ablations rather than intuition. Every major decision — keeping agent instructions minimal, turning recurring failure modes into executable probes, and building a Z-buffered multi-view renderer — comes from measured data.
+**Physical status — untested.** The [public cases](../benchmarks/public/cases.json)
+measure whether software flags five specific design or job defects. Each defect
+has a matched control. All inputs are original synthetic examples in millimetres.
+The G-code files are readback excerpts only. **Never send them to a printer.**
+No part has been manufactured or measured for this corpus.
 
-## 1. Instruction Text Ablation: Executable Checks Beat Long Prompts
+## Replay the public cases
+
+Use Python 3.11+ and an installed `printlint` executable. The runner uses only
+the standard library. It needs the [benchmarks directory](../benchmarks/)
+alongside its `public/` inputs. From the checkout with a wheel installed in
+`.venv`, run the following in a POSIX shell.
+
+```sh
+suite="$PWD/benchmarks"
+lint="$PWD/.venv/bin/printlint"
+work="$(mktemp -d)"
+cd "$work"
+python3 -I "$suite/run.py" --printlint "$lint"
+python3 -I "$suite/run.py" --printlint "$lint" --json > results.json
+```
+
+You can also copy the entire directory elsewhere. Both executable options
+accept absolute paths. Defaults are `printlint` and `prusa-slicer` on PATH.
+Use `--prusa-slicer /path/to/executable` for another offline installation.
+Each case runs in a temporary directory with neutral filenames and a private
+Printlint cache. Only the part, assembly or toolpath and any required brief
+reach the programs. The JSON includes the input SHA-256 hashes, profile,
+tool versions, label reasoning, observations and counts by risk.
+Record the wheel hash or source revision too. Several builds can report the same version.
+
+## What counts as evidence
+
+The manifest fixes each requirement and both labels before either tool runs.
+[The tests](../tests/test_outcome_benchmark.py) independently check the solids,
+placed boxes, extrusion loops and material declaration against those labels.
+The runner invokes `printlint check --json` with A1, PLA, 0.4 mm nozzle,
+0.2 mm layers and slicer estimates off. Only the specified finding decides
+the case. The overall lint score and unrelated failures earn no credit.
+A relevant warning counts, even when the command exits 0.
+
+These are the observed results for the installed build from `f0d2c8b` and
+offline PrusaSlicer 2.7.2. Each row covers one defect and one control.
+
+| Risk and evidence | Defect | Control | Printlint result | PrusaSlicer comparison |
+|---|---|---|---|---|
+| Lid fit, `dims` | 6.4 mm stop under a 6 mm cover | 5.6 mm stop | Detected, control clear | Reported 6.4 and 5.6 mm |
+| Assembly, `A001` | Slider overlaps the rail by 1 × 20 × 4 = 80 mm³ | 0.5 mm each side | Detected, control clear | Unsupported |
+| Sliced layer loss, `G003` | Collar lacks loops at Z = 0.6 and 0.8 mm | All six loops present | Missed, control clear | Unsupported |
+| Critical local wall, `P006` | 0.8 mm rib with a 1.2 mm minimum | 1.6 mm rib | Missed, control clear | Unsupported |
+| Material declaration, `G008` | PETG declared for PLA job | PLA declared | Warning detected, control clear | Unsupported |
+
+The comparator uses PrusaSlicer's `--info` on the same OBJ. The benchmark
+applies the brief's 6 mm maximum to the reported `size_z`. The threshold is
+external to PrusaSlicer. Both stops are well outside Printlint's 0.05 mm
+boundary tolerance. This measurement covers overall height only. It cannot
+settle a placed collision, a gap in an existing toolpath, a local minimum or a
+filament request. No slicing success is used as a proxy for those outcomes.
+
+Two misses illustrate why the requirements matter.
+
+- The collar has four depositing heights. Readback inferred a 0.4 mm layer
+  height and reported zero floating islands despite the missing loops.
+  Connectivity alone does not establish that every intended layer survived.
+- The rib is small relative to its 40 × 30 mm base. The wall check reported a
+  0.80 mm minimum but the sampled fraction below threshold stayed within its
+  2% allowance. A local minimum can matter even on a large, thick part.
+
+## Interpret a run
+
+For each risk and tool, `detected` and `missed` count flags and clears on
+defects. `false_alarm` and `cleared` count flags and clears on controls.
+`coverage` is the number of determinate decisions divided by **all** examples
+for that risk. It includes misses and false alarms in the numerator. The
+following remain in the denominator only.
+
+- `unknown` means the check was attempted but timed out, returned malformed
+  output, lacked an unambiguous target finding or could not measure the part.
+- `unsupported` means the comparison has no equivalent test for this risk.
+- `unavailable` means the required executable could not be found.
+
+The default exit code is 1 for any Printlint false alarm, missing decision or
+new miss. The two documented misses remain visible under `known_misses` as
+long as they reproduce. A future detection is welcome. Use `--require-all`
+to fail on **every** Printlint miss. The optional comparator never decides
+the exit code. To verify the regression check, run this from the repository.
+
+```sh
+.venv/bin/pytest -q tests/test_outcome_benchmark.py -k replay_one_prediction
+```
+
+The test replays the low stop's real prediction for both heights and checks
+for exit 1 and a miss on the high stop. The inverse must produce a false alarm.
+The independent labels stay fixed in both runs.
+
+## Extend without contaminating a held-out evaluation
+
+Add a pair with a unique relative input path per example, one changed feature,
+the requirement, origin and analytic derivation. Check the labels against the
+actual inputs before running software. Register a new risk's evidence in
+`RULES` and test the reader, including unavailable or unmeasured cases.
+Version changes to the public fixtures. This set is for development. One pair
+per risk cannot estimate failure rates in the field.
+
+For a later held-out evaluation, separate entire design families and their
+variants before tuning. Keep the hidden inputs and labels outside this tree.
+Freeze the tool versions, risk mappings, comparator settings and acceptance
+criteria before disclosing any results. Have an independent evaluator join
+predictions to the sealed labels. Report each risk's counts and coverage,
+including abstentions, without the public regression exceptions.
+
+## Manual measurement protocol for a future trial
+
+1. Assign blind sample IDs and record the design and job hashes, printer,
+   material lot, process settings, orientation and instrument resolution.
+   Keep the physical record separate from the synthetic labels. Mark every
+   unobserved outcome `untested`. Use only separately reviewed jobs.
+2. Zero calibrated calipers and check them against a reference. On cooled
+   specimens, take three readings at each location. Keep the raw readings,
+   spread and uncertainty. Mark borderline results inconclusive if the
+   uncertainty interval crosses the requirement.
+3. Measure the stop from its seating face to the highest point and check
+   closure against a 6 mm gauge. Measure the rail spacing and slider at both
+   ends and the middle. Check the declared pose without forcing an interference.
+   Record binding separately from dimensional clearance.
+4. Measure the rib across its short axis at both ends and the middle using
+   suitable jaws or calibrated optical magnification. Compare the smallest
+   reading with 1.2 mm. Record any missing section.
+5. For an approved collar specimen, compare the intended six heights, the
+   archived deposition paths and a calibrated cross-section. Record any gap
+   and its height. For material, compare the request, file declaration and
+   independently recorded spool identity. Stop on a mismatch. A header alone
+   cannot establish what was loaded.
+
+## Earlier CAD-agent and slicer studies
+
+The historical ablations below measured agent output, lint scores and blind
+judgments. The mass comparison measured agreement with a slicer's estimates.
+These studies have separate tasks and denominators. They supply no labels or
+manufacturing success rates for the public corpus.
+
+### 1. Instruction Text Ablation: Executable Checks Beat Long Prompts
 
 **Question:** Once `printlint` enforces mechanical printability, budgets, and geometric probes, does a 14.8 KB CAD skill/prompt guide improve output quality over a 0.7 KB root contract?
 
@@ -17,7 +156,7 @@
 - Adding 14.8 KB of CAD prose moved medians by `-0.20` to `+0.05` (noise).
 - Turning two recurring judge complaints (recessed screw heads, curved headband saddle) into executable probes (`head_recess`, `top_rest`) lifted blind judge medians by **~+1.5 points** across all conditions.
 
-## 2. Tool Ablation: WITH vs WITHOUT `printlint`
+### 2. Tool Ablation: WITH vs WITHOUT `printlint`
 
 **Question:** Does giving a frontier model `printlint` measurably improve 3D-printable designs on unseen tasks?
 
@@ -40,7 +179,7 @@
   3. Curved door face sagitta (`fridge_screen` R3500) was invisible in small renders -> added the `curved_face` probe.
   4. Real-world Bambu P1S printing revealed that ~76% of organic tree-support paths use `G2`/`G3` arcs and enclosed PLA prints hit heat-creep warnings -> added `printlint.gcode` (`G001–G006`) with full arc interpolation and thermal/connectivity readback.
 
-## 3. Tier-2 Slicer Calibration (Analytical Mass Heuristic vs PrusaSlicer 2.7.2)
+### 3. Tier-2 Slicer Calibration (Analytical Mass Heuristic vs PrusaSlicer 2.7.2)
 
 Measured on PETG (`1.27 g/cm³`, `0.4 mm` nozzle, `0.2 mm` layers, 4 perimeters, `22%` infill) comparing `printlint`'s zero-dependency `estimate_mass_g` fallback against headless `prusa-slicer --export-gcode` (`--slicer auto`):
 
@@ -52,4 +191,5 @@ Measured on PETG (`1.27 g/cm³`, `0.4 mm` nozzle, `0.2 mm` layers, 4 perimeters,
 | Thin 2.4 mm sliding lid | 21.3 g | 18.0 g | +18.8% |
 | Solid 130×120 mm pedestal | 512.8 g | 546.9 g | -6.2% |
 
-Pass `--slicer auto` (or `--slicer prusa|orca|bambu`) whenever a slicer binary is installed for exact Tier-2 ground-truth filament mass; the analytical fallback stays within ~4–8% on typical functional parts without external dependencies.
+Pass `--slicer auto` (or `--slicer prusa|orca|bambu`) with an installed slicer
+for its Tier-2 mass estimate. Neither estimate measures actual consumption.
