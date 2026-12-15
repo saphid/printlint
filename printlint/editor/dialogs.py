@@ -138,12 +138,26 @@ class Prompt:
         follow(self.window, job, finish, self.error)
 
 
-def details(root: tk.Tk, title: str, sections: list[tuple[str, str]]) -> tk.Toplevel:
+def details(root: tk.Tk, title: str, sections: list[tuple[str, str]],
+            edit: tuple[str, Callable[[], None]] | None = None) -> tk.Toplevel:
     window = _window(root, title)
     body = ttk.Frame(window, padding=16)
     body.pack(fill="both", expand=True)
-    close = ttk.Button(body, text="Close", command=window.destroy)
-    close.pack(side="bottom", anchor="e", pady=(10, 0))
+    buttons = ttk.Frame(body)
+    buttons.pack(side="bottom", fill="x", pady=(10, 0))
+    close = ttk.Button(buttons, text="Close", command=window.destroy)
+    close.pack(side="left")
+    if edit:
+        field, action = edit
+
+        def adjust() -> None:
+            window.destroy()
+            action()
+
+        ttk.Button(buttons, text=f"Edit {field.lower()}", command=adjust, style="Edit.TButton").pack(side="right")
+        window.bind("<Control-e>", lambda event: adjust())
+        if root.tk.call("tk", "windowingsystem") == "aqua":
+            window.bind("<Command-e>", lambda event: adjust())
     text = tk.Text(body, wrap="word", width=68, height=21, padx=12, pady=6, background=PAPER, foreground=INK, borderwidth=0,
                    highlightthickness=2, highlightcolor=FOCUS, font="TkDefaultFont", spacing2=3, takefocus=True)
     scroll = ttk.Scrollbar(body, command=text.yview, takefocus=False)

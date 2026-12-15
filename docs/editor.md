@@ -1,8 +1,9 @@
 # Design a fitted box offline
 
-Use the editor to make a box with a slip-on lid, then save a longer version
-beside it. Each project contains both STL files, the measurements, and the
-geometry checks. The editor works offline and has no slicing or printer controls.
+Select the body or lid to see its measurements, change the design and compare
+the checked parts at the same scale. Each saved project contains both STL
+files, the measurements and the geometry checks. The editor works offline
+and has no slicing or printer controls.
 
 ## Start the editor
 
@@ -17,6 +18,40 @@ If the window does not open, run `python -m tkinter` in the same environment.
 If Python cannot import Tk, install the matching Tk package for your Python
 distribution. On Debian and Ubuntu, the system package is `python3-tk`.
 The [project command and MCP server](project.md) work without a display or Tk.
+
+## Fix a stability warning
+
+Try this in a folder where you can create two projects. This example
+intentionally fails the strict geometry check. The project command reports
+the failure and leaves a folder you can inspect.
+
+```sh
+printlint project Tall "a box with a lid, inside 5 x 5 x 60 mm" --printer mk4
+```
+
+1. In the editor, choose **Open**, select `Tall` and choose **Open project**.
+   The editor highlights the **Body**. Click either part in the drawing or
+   choose **Body** or **Lid** to inspect it.
+2. Read **P003** below the model. The 60 mm inside height plus the 2 mm floor
+   makes the exported body 62 mm tall. Its short side is only 9 mm. The ratio
+   is 6.9 times the base width, above the warning threshold of 6. **Review**
+   shows the original finding. Warnings block a strict save.
+3. Choose **Edit height** and enter `40`. You can keep typing while the draft
+   appears. **Review**, **Compare** and saving wait for the current checks.
+   Incomplete input clears the model and results.
+4. When geometry passes, compare **Before** and **Now**. The body is now
+   42 mm tall on the same base. The ratio fell to 4.7 and the warning cleared.
+   Choose **Compare** to switch between the pair and the current design.
+   The pair shows the last two different checked designs in this session.
+5. Choose **Undo** to bring the warning back and **Redo** to restore the
+   repair. **Save revision** creates a new sibling folder. Name it `Shorter`.
+6. Choose **Open original**, then **Open project**. The original still shows
+   60 mm inside. Reopen `Shorter` to return to 40 mm. After restarting the
+   editor, use **Open** and select either folder directly.
+
+The editor keeps up to 50 edits in memory, including printer choices and
+changes made with **Describe**. Opening, saving, reverting or starting a new
+box clears this history. Undo and redo never change saved files.
 
 ## Make the first box
 
@@ -36,22 +71,46 @@ The [project command and MCP server](project.md) work without a display or Tk.
 5. Compare **Lifted** and **Closed**. The editor fits each view to the window.
    The lid rises for visibility in **Lifted**. With the lid on, the example
    measures 88.6 × 58.6 × 29 mm outside.
-6. Choose **Review** to read the measurements and findings. A change clears
-   the previous result. Wait for **Geometry passed** before saving.
+6. Choose **Review** to read the measurements and findings. Wait for
+   **Geometry passed** before saving.
 7. Choose **Save project**. Enter `Field kit` as the new folder name.
    Select an existing parent folder. Choose **Save in new folder** and check
    the path shown in **Project folder**.
 
-Use Tab and Shift+Tab to move between controls. Press Enter or Space on a
+## Inspect the lid fit
+
+Select **Lid** and choose **Edit side gap**. The **Fit** view cuts through
+the closed rim on the side with the smallest measured clearance. The amber
+lid roof rests on the teal body, so the seated surface gap is zero. The
+horizontal gap between the walls lets the lid slide on and off.
+
+Try `0.45` mm per side. Compare the two sections to see the extra space.
+Choose **Lifted** to compare the full parts. The overview rounds the measured
+values. **Review** shows the more precise STL dimensions, the side gap,
+the sampled removal check and any coordinate roundoff it allowed. A passing
+check cannot confirm physical fit. Undo the change to keep the example size.
+
+## Keyboard controls
+
+Use Tab and Shift+Tab to move between controls. Enter or Space activates a
 button. Use the arrow keys to choose a printer. Escape closes a dialog.
-Ctrl+D opens **Describe**, Ctrl+R opens **Review**, and Ctrl+S opens **Save**.
-Ctrl+O opens a project, Ctrl+N starts a new example, and Ctrl+Q quits.
 On macOS, you can also use Command for these shortcuts.
+
+| Action | Shortcut |
+| --- | --- |
+| Select body or lid | Ctrl+B or Ctrl+L |
+| Edit the highlighted measurement, including from Review | Ctrl+E |
+| Compare with the previous checked model | Ctrl+K |
+| Undo or redo | Ctrl+Z or Ctrl+Y (also Ctrl+Shift+Z) |
+| Describe or review | Ctrl+D or Ctrl+R |
+| New, open or save | Ctrl+N, Ctrl+O or Ctrl+S |
+| Quit | Ctrl+Q |
 
 ## Save a longer revision
 
 1. Change **Length** to 90 mm. Leave the other fields unchanged.
-2. Check for a length change of 80 to 90 mm. The new outside length is 98.6 mm.
+2. Choose **Compare** to see the change from 80 to 90 mm. The new outside
+   length is 98.6 mm.
 3. Choose **Save revision** and name the new folder `Long kit`.
    The editor generates both parts again. It leaves `Field kit` intact.
 4. Choose **Open** and select the original `Field kit` folder containing
