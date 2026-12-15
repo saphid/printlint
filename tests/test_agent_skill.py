@@ -110,21 +110,21 @@ def _version() -> str:
 
 
 @pytest.mark.parametrize("doc", SKILL_DOCS, ids=lambda p: p.name)
-def test_skill_repo_refs_are_pinned_to_current_release(doc: Path):
-    """AGENTS.md invariant: never send agents to `main`. Allowlist: every repo URL must carry this release's tag."""
+def test_skill_repo_refs_are_pinned_to_public_release(doc: Path):
+    """Development builds have no release tag. Keep all remote links on the published version."""
     text = doc.read_text(encoding="utf-8")
-    ver = re.escape(f"v{_version()}")
-    pinned = re.compile(rf"^(?:\.git)?@{ver}(?![\w.])|^/(?:blob|tree)/{ver}/")
+    tag = "v0.7.0"
+    ver = re.escape(tag)
+    pinned = re.compile(rf"^(?:\.git)?@{ver}$|^/(?:blob|tree)/{ver}/")
     raw_pinned = re.compile(rf"^/{ver}/")
     urls = re.findall(r"(github\.com|raw\.githubusercontent\.com)/saphid/printlint([^\s\"'`)>]*)", text)
     if doc == SKILL_MD:
         assert urls, "SKILL.md should pin its install commands"
     for host, rest in urls:
         ok = raw_pinned.match(rest) if host.startswith("raw.") else pinned.match(rest)
-        assert ok, f"{doc.name}: unpinned printlint URL {host}/saphid/printlint{rest} (must use v{_version()})"
-    shapes = re.search(r"Shapes produced by printlint v(\d+\.\d+\.\d+)", text)
-    if shapes:
-        assert shapes.group(1) == _version(), f"{doc.name}: report reference says v{shapes.group(1)}"
+        assert ok, f"{doc.name}: unpinned printlint URL {host}/saphid/printlint{rest} (must use {tag})"
+    if doc == REPORT_MD:
+        assert f"Shapes produced by printlint v{_version()}. " in text
 
 
 def _cli_option_strings() -> set[str]:
@@ -249,7 +249,7 @@ def test_skill_commands_parse_with_real_cli(doc: Path):
 
 
 def test_skill_separates_pinned_release_tools_from_source_projects():
-    # The published 0.7.0 inventory is fixed even though the source server reports the same version.
+    # The published 0.7.0 inventory is fixed independently of the development server.
     released = {
         "printlint_check", "printlint_inspect", "printlint_render", "printlint_orient",
         "printlint_rules", "printlint_profiles", "printlint_feedback",
