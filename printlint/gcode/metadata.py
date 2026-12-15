@@ -36,7 +36,10 @@ _ENDER3_RE = re.compile(
 _NOZZLE_DIAM_RE = re.compile(r"^;\s*nozzle_diameter\s*[:=]\s*(.+)$", re.IGNORECASE)
 _FILAMENT_TYPE_RE = re.compile(r"^;\s*filament_type\s*[:=]\s*(.+)$", re.IGNORECASE)
 _FILAMENT_DENSITY_RE = re.compile(r"^;\s*filament_density\s*[:=]\s*(.+)$", re.IGNORECASE)
-_FILAMENT_USAGE_RE = re.compile(r"^;\s*(?:total )?filament (?:used|weight|length) \[(?:g|mm|m)\]\s*[:=]\s*(.+)$", re.IGNORECASE)
+_FILAMENT_USAGE_RE = re.compile(
+    r"^;\s*(?P<total>total )?filament (?:used|weight|length|volume) \[(?P<unit>g|mm|m|cm\^3)\]\s*[:=]\s*(?P<values>.*)$",
+    re.IGNORECASE,
+)
 _PLATE_NUM_RE = re.compile(r"plate[_\-]?(\d+)", re.IGNORECASE)
 
 _PRINTER_MODEL_ID_MAP: dict[str, str] = {
@@ -98,14 +101,21 @@ def _try_float(raw: Any) -> float | None:
         return None
 
 
-def _filament_values(raw: Any) -> list[Any]:
+def _filament_values(raw: Any, limit: int = 255) -> list[Any]:
     """Keep empty positions aligned with T0..T254 without splitting unbounded lists."""
     if isinstance(raw, list):
-        return raw[:255]
+        return raw[:limit]
     if isinstance(raw, str):
-        fields = re.finditer(r"([^,;]*)(?:[,;]|$)", raw)
-        return [match[1] for match in islice(fields, 255) if match[0]]
+        fields = re.finditer(r"(?:^|[,;])([^,;]*)", raw)
+        return [match[1] for match in islice(fields, limit)]
     return [raw]
+
+
+def _filament_types(raw: Any) -> tuple[str, ...]:
+    """An unnamed slot still occupies a position in the project inventory."""
+    if not isinstance(raw, (str, list)):
+        return ()
+    return tuple((_clean_meta_str(v) or "") if isinstance(v, str) else "" for v in _filament_values(raw))
 
 
 def _invalid_density_slots(raw: Any) -> frozenset[int]:
@@ -224,12 +234,17 @@ def _material_family(raw: str) -> str | None:
     return None
 
 
+def _has_filament_usage(fil: dict[str, Any]) -> bool:
+    return bool(
+        (fil.get("used_g") or 0) > 0
+        or (fil.get("used_m") or 0) > 0
+        or fil.get("used_for_object")
+        or fil.get("used_for_support")
+    )
+
+
 def _is_filament_used(fil: dict[str, Any]) -> bool:
-    ug = fil.get("used_g")
-    um = fil.get("used_m")
-    if ug is None and um is None:
-        return True
-    return (ug is not None and ug > 0.0) or (um is not None and um > 0.0)
+    return _has_filament_usage(fil) or (fil.get("used_g") is None and fil.get("used_m") is None)
 
 
 def _parse_bool_attr(raw: str | None) -> bool | None:
@@ -329,7 +344,7 @@ def _parse_project_settings_json(raw_bytes: bytes) -> _ProjectMeta | None:
             data.get("printer_settings_id") if isinstance(data.get("printer_settings_id"), str) else None
         ),
         nozzle_diameter_mm=_parse_first_float(data.get("nozzle_diameter")),
-        filament_types=_parse_str_list(data.get("filament_type")),
+        filament_types=_filament_types(data.get("filament_type")),
         invalid_density_slots=_invalid_density_slots(data.get("filament_density")),
         curr_bed_type=_clean_meta_str(
             data.get("curr_bed_type") if isinstance(data.get("curr_bed_type"), str) else None

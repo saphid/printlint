@@ -64,8 +64,11 @@ _BED_TEMP_KEY = {
 def _used_filaments(analysis: GcodeAnalysis) -> list[tuple[int | None, str, str | None, dict[str, Any]]]:
     """(0-based slot, type, family, raw) for every used filament on this plate."""
     out = []
+    # Studio can confirm all the rows by deposition, including rounded
+    # zeros. Other manifests may retain explicit idle slots.
+    has_idle_rows = analysis.used_filament_count < len(analysis.filaments)
     for f in analysis.filaments:
-        if not _is_filament_used(f) or not f.get("type"):
+        if not f.get("type") or (has_idle_rows and not _is_filament_used(f)):
             continue
         slot: int | None = None
         try:
@@ -97,6 +100,23 @@ def _slot_value(vals: list[float | None], slot: int | None) -> float | None:
     return vals[0] if len(vals) == 1 else None
 
 
+def _check_filament_identity(analysis: GcodeAnalysis, src: str) -> list[Finding]:
+    """G008: configured slots alone cannot establish a material match."""
+    if analysis.declared_filament_types or analysis.first_deposition is None or analysis.filament_g is None:
+        return []
+    untyped_deposit = not analysis.slice_info_present and any(f.get("used_g") is None for f in analysis.filaments)
+    if "filament_type" not in analysis.slicer_config and not untyped_deposit:
+        return []
+    return [
+        Finding(
+            "G008", False, "cannot verify the active filament type from this plate's slot and usage metadata",
+            src, severity="warning", tier=2,
+            plain="The file lists filament settings, but the deposited paths do not confirm which material was used.",
+            fix="Check the filament assignments in the slicer and export the sliced plate with its material details.",
+        )
+    ]
+
+
 def check_mixed_materials(analysis: GcodeAnalysis, src: str) -> list[Finding]:
     """G010: incompatible material families both printing model regions on one plate."""
     used = _used_filaments(analysis)
@@ -108,14 +128,15 @@ def check_mixed_materials(analysis: GcodeAnalysis, src: str) -> list[Finding]:
     for _, ftype, fam, raw in used:
         if fam is None:
             continue
-        if raw.get("used_for_object") is False and raw.get("used_for_support"):
-            support_only.append(ftype)
+        if raw.get("used_for_object") is False:
+            if raw.get("used_for_support"):
+                support_only.append(ftype)
             continue
         usage_known = usage_known and "used_for_object" in raw
         obj_fams.setdefault(fam, []).append(ftype)
     fams = sorted(obj_fams)
     if len(fams) < 2:
-        if support_only and fams:
+        if support_only and fams and usage_known:
             return [
                 Finding(
                     "G010",
@@ -139,11 +160,14 @@ def check_mixed_materials(analysis: GcodeAnalysis, src: str) -> list[Finding]:
         "incompatible_pairs": [[_FAMILY_LABEL[a], _FAMILY_LABEL[b]] for a, b in bad],
     }
     if not bad:
+        if not usage_known:
+            hint["usage_unknown"] = True
+        labels = " + ".join(_FAMILY_LABEL[f] for f in fams)
         return [
             Finding(
                 "G010",
                 True,
-                f"model materials {' + '.join(_FAMILY_LABEL[f] for f in fams)} bond together",
+                f"model materials {labels} bond together" if usage_known else f"{labels} on this plate, model and support use unknown",
                 src,
                 severity="warning",
                 tier=3,
@@ -499,7 +523,8 @@ def check_brim(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list
 
 def run_preflight(analysis: GcodeAnalysis, profile: PrintProfile, src: str) -> list[Finding]:
     return (
-        check_mixed_materials(analysis, src)
+        _check_filament_identity(analysis, src)
+        + check_mixed_materials(analysis, src)
         + check_flush_waste(analysis, src)
         + check_bed_type(analysis, src)
         + check_brim(analysis, profile, src)
