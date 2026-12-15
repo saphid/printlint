@@ -352,6 +352,7 @@ PyPI 0.7.0 can accept zero density for a used filament slot and report 0 g even 
 See [`examples/briefs/`](examples/briefs/) for full task briefs. Available `[[probes]]` types:
 
 - `hole_pattern` — slab-aware through-hole pattern (`pitch_mm = [x, y]` or `[x]`, `dia_min..dia_max`, plus optional same-face `recess_dia_min` / `recess_depth_min`)
+- `fastener_stack` (source build) — checks screw seating, obstruction beyond a gap and any declared minimum engagement. See [two separate adapter joints](docs/assembly.md#check-screw-seating-at-two-joints).
 - `dims` — orientation-agnostic `min_dims_mm` / `max_dims_mm` and/or axis-specific `min_z_mm` / `max_z_mm`
 - `top_rest` — top load-rest footprint & curvature check (`min_len_mm`, `min_width_mm`, `max_flat_frac`)
 - `curved_face` — cylindrical curvature / sagitta verification on a specified face (`face`, `bend_axis`, `radius_mm`, `min_sagitta_mm`, optional `max_residual_mm`)

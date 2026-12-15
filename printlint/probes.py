@@ -1446,6 +1446,72 @@ def insertion_path(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
 PROBES["insertion_path"] = insertion_path
 
 
+def fastener_stack(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
+    """Check one joint's declared under-head screw length against its stack, insertion limit, optional gap and minimum engagement."""
+    params = pr.params
+    joint = params["joint"]
+    where = f"{where} (fastener_stack) joint {joint!r}"
+    matches = [f for f in ctx.sub.fastener_list if f.joint == joint]
+    if len(matches) != 1:
+        raise SpecError(f"{where}: expected exactly one fasteners entry in submission.json, found {len(matches)}")
+    screw = matches[0]
+    length = screw.under_head_length(where)
+    # Work in decimal mm (8.3 - 2.8 seats at exactly 5.5). The allowed finite
+    # inputs span at most 309 integer places and 324 fractional places.
+    stack = Decimal(str(params["stack_mm"]))
+    depth = Decimal(str(params["usable_depth_mm"]))
+    gap = Decimal(str(params["gap_mm"])) if "gap_mm" in params else None
+    minimum = Decimal(str(params["min_engagement_mm"])) if "min_engagement_mm" in params else None
+    with localcontext(DecimalContext(prec=640)):
+        reach = max(Decimal(0), length - stack)
+        engagement = min(reach, depth)
+        proud = reach - engagement
+        obstruction = max(Decimal(0), proud - gap) if gap is not None else None
+        short = max(Decimal(0), minimum - engagement) if minimum is not None else None
+    # Keep a nonzero discrepancy from vanishing in the numeric JSON hints.
+    if any(value and float(value) < sys.float_info.min for value in (proud, obstruction, engagement, short)):
+        raise SpecError(f"{where}: calculated distance is outside the supported decimal precision")
+
+    source = "measured stop" if params["depth_source"] == "measured_stop" else "external insertion limit"
+    message = (
+        f"{joint} ({screw.quantity} x {screw.spec}) needs {reach} mm of insertion "
+        f"({length} mm under head, {stack} mm stack). At the {depth} mm {source}, "
+        f"seating shortfall is {proud} mm and available engagement is {engagement} mm."
+    )
+    if gap is not None:
+        message += f" Gap {gap} mm, obstruction {obstruction} mm."
+    if minimum is not None:
+        message += f" Minimum engagement {minimum} mm, shortfall {short} mm."
+
+    plain = fix = None
+    if proud:
+        plain = (
+            f"The {length} mm screw at {joint} cannot seat. With {stack} mm of stack and the {depth} mm {source}, "
+            f"it stands {proud} mm proud."
+        )
+        if gap is not None:
+            plain += f" The {gap} mm gap leaves {obstruction} mm of obstruction."
+        fix = "Choose a shorter screw and recheck the available engagement."
+    elif short:
+        plain = (
+            f"The {length} mm screw at {joint} can seat. After {stack} mm of stack it has "
+            f"{engagement} mm of engagement, {short} mm short of the {minimum} mm minimum."
+        )
+        fix = f"Choose a longer screw and keep insertion at or below {depth} mm."
+    yield Finding(
+        pr.type, not proud and not short, message,
+        hint={
+            **params, "spec": screw.spec, "quantity": screw.quantity, "length_mm": screw.length_mm,
+            "seating_shortfall_mm": float(proud), "obstruction_mm": float(obstruction) if obstruction is not None else None,
+            "engagement_mm": float(engagement), "engagement_shortfall_mm": float(short) if short is not None else None,
+        },
+        plain=plain, fix=fix,
+    )
+
+
+PROBES["fastener_stack"] = fastener_stack
+
+
 def _part_probe(ctx: Context, pr: Probe, where: str, fn: ProbeFn) -> Iterator[Finding]:
     roles = [part.role for part in ctx.sub.parts]
     if pr.role is None and len(ctx.sub.parts) > 1:
@@ -1470,9 +1536,15 @@ def _part_probe(ctx: Context, pr: Probe, where: str, fn: ProbeFn) -> Iterator[Fi
 
 def run_probes(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
+    joints: set[str] = set()
     for index, pr in enumerate(ctx.brief.probes):
         where = f"probes[{index}]"
         validate_probe(pr, where, min_clearance_mm=ctx.profile.min_clearance_mm)
+        if pr.type == "fastener_stack":
+            joint = pr.params["joint"]
+            if joint in joints:
+                raise SpecError(f"{where}: duplicate fastener_stack joint {joint!r}")
+            joints.add(joint)
         out.extend(PROBES[pr.type](ctx, pr, where))
     return out
 

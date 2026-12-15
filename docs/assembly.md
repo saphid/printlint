@@ -76,6 +76,65 @@ It cannot establish other motions, retention, strength, manufacturing
 tolerances or physical assembly. Use `sweep_clearance` for the existing
 sampled motion check of a printed part.
 
+## Check screw seating at two joints
+
+For the [VESA adapter](../examples/briefs/vesa_adapter_plate.toml), use one
+`fasteners` row per joint in `submission.json`. Here each row represents four
+identical screws. Match each `joint` name exactly once in the brief.
+
+```json
+[
+  {"joint": "monitor-75", "kind": "screw", "spec": "M4", "length_mm": 10, "quantity": 4},
+  {"joint": "arm-100", "kind": "screw", "spec": "M4", "length_mm": 10, "quantity": 4}
+]
+```
+
+Append these example dimensions to a copy of the adapter brief. Measure
+`length_mm` to the tip and `stack_mm` to the receiver entrance from the
+same surface under the seated head. Include any washers. On this 6 mm
+plate the inner heads seat 3 mm down, leaving 3 mm of intervening material.
+
+```toml
+[[probes]]
+type = "fastener_stack"
+joint = "monitor-75"
+datum = "under_head"
+stack_mm = 3
+usable_depth_mm = 5
+depth_source = "external_limit"
+gap_mm = 0.4
+
+[[probes]]
+type = "fastener_stack"
+joint = "arm-100"
+datum = "under_head"
+stack_mm = 6
+usable_depth_mm = 4
+depth_source = "measured_stop"
+min_engagement_mm = 2
+```
+
+Run `printlint check adapter --brief adapter.toml --strict --details`.
+The inner screws would enter 7 mm when seated. At the 5 mm limit they
+stand 2 mm proud of the seated envelope, obstructing the 0.4 mm gap by
+1.6 mm. A larger gap still leaves them unseated. Changing only the arm
+screws to 8 mm leaves this failure. Change the **monitor** screws to 8 mm
+to meet the limit. The arm screws can stay at 10 mm.
+
+Use a positive measured stop or a stated maximum insertion. For example,
+the [fridge screen](../examples/briefs/fridge_screen.toml) needs an explicit
+`external_limit` of 4 mm. The request text, clearance holes, plate thickness
+and head recess supply no receiver depth. Only under-head metric screws
+with a positive `length_mm` and quantity are supported. Use a bare metric
+label such as `M4` or a matching `M4x10`. Countersunk heads and free-text
+labels are unsupported.
+
+The JSON and MCP reports give the dimensions and shortfalls in each
+finding's `hint`. Omit `gap_mm` or `min_engagement_mm` to leave that
+comparison unchecked. With both omitted, only seating affects the verdict.
+Engagement here is axial reach into the receiver, capped at the limit.
+This check cannot establish thread contact, holding strength or physical fit.
+
 ## Record what happened
 
 Record **one action per invocation**. To correct two files, run `--counts`

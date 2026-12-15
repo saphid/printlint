@@ -263,9 +263,14 @@ def check(
     # Require submission.json when checking a directory against an explicit task brief;
     # allow zero-manifest auto-discovery for single mesh files or zero-brief ad-hoc checks.
     require_manifest = (brief is not None) and target.is_dir()
+    fastener_joints = eff_brief.fastener_joints
     try:
-        sub = load_submission(target, require_manifest=require_manifest, require_assembly=eff_brief.requires_assembly)
+        sub = load_submission(
+            target, require_manifest=require_manifest, require_assembly=eff_brief.requires_assembly, fastener_joints=fastener_joints
+        )
     except (SpecError, ValueError) as e:
+        if fastener_joints:
+            raise  # Invalid stack evidence is an input error, distinct from an unseated screw.
         return Report([Finding("M000", False, str(e), tier=1)])
 
     meshes, scene_objects, load_errors = load_scene_meshes(sub)
@@ -307,7 +312,7 @@ def check(
                 return Report([Finding("S000", False, f"requested slicer '{slicer}' failed to slice submission", tier=2)])
 
     findings = run_rules(ctx)
-    if ctx.meshes or eff_brief.requires_assembly:
+    if ctx.meshes or eff_brief.requires_assembly or fastener_joints:
         findings += run_probes(ctx)
     if do_rebuild:
         findings.append(rebuild(ctx))
