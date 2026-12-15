@@ -17,12 +17,10 @@ from typing import Any
 
 import numpy as np
 
+from .filaments import _FilamentHeader
 from .metadata import (
     _EXCLUDE_OBJ_NAME_RE,
     _FILAMENT_DENSITY_RE,
-    _FILAMENT_TYPE_RE,
-    _FILAMENT_USAGE_RE,
-    _FILAMENT_USED_G_RE,
     _NOZZLE_DIAM_RE,
     _PRINTER_MODEL_ID_RE,
     _PRINTER_MODEL_RE,
@@ -30,17 +28,15 @@ from .metadata import (
     _PRINTING_OBJ_RE,
     _SPIRAL_VASE_RE,
     _TIME_RE,
-    _TOTAL_FILAMENT_G_RE,
     _aggregate_filaments,
     _clean_meta_str,
-    _filament_values,
+    _has_filament_usage,
     _invalid_density_slots,
     _is_filament_used,
     _parse_duration_s,
     _parse_first_float,
     _parse_project_settings_json,
     _parse_slice_info_xml,
-    _parse_str_list,
     _plate_index_from_name,
     _plate_sort_key,
     _ProjectMeta,
@@ -81,6 +77,7 @@ SLICER_CONFIG_KEYS = frozenset(
         "supertack_plate_temp_initial_layer",
         "filament_density",
         "filament_diameter",
+        "filament_type",
     }
 )
 # Z slack above a marker layer (and below its bottom) that still counts as inside that layer.
@@ -692,11 +689,8 @@ def _parse_gcode_text(
 ) -> GcodeAnalysis:
     """Parse one plate's G-code text with full G0/G1/G2/G3 arc support and metadata extraction."""
     max_gcode_lines = _resolve_cap("MAX_GCODE_LINES", MAX_GCODE_LINES, _DEFAULT_MAX_GCODE_LINES)
-    total_filament_g: float | None = None
-    header_filament_weights: list[float] = []
-    header_filament_types: list[str] = []
+    filament_header = _FilamentHeader()
     invalid_density = set(project_meta.invalid_density_slots) if project_meta else set()
-    used_slots: set[int] = set()
     depositing_tools: set[int | None] = set()
     header_printer_model: str | None = None
     header_printer_model_id: str | None = None
@@ -814,34 +808,11 @@ def _parse_gcode_text(
             # Fast-skip short or plain comments that carry no metadata/markers
             if len(line) < 4:
                 continue
+            filament_header.read(line)
             has_kv = (":" in line) or ("=" in line)
             if has_kv:
                 if density := _FILAMENT_DENSITY_RE.match(line):
                     invalid_density.update(_invalid_density_slots(density[1]))
-                if usage := _FILAMENT_USAGE_RE.match(line):
-                    values = _filament_values(usage[1])
-                    if len(values) > 1:
-                        used_slots.update(slot for slot, value in enumerate(values, 1) if (_try_float(value) or 0) > 0)
-                m_tg = _TOTAL_FILAMENT_G_RE.search(line)
-                if m_tg:
-                    t_vals = [
-                        v for part in re.split(r"[,;\s]+", m_tg.group(1).strip()) if (v := _try_float(part)) is not None
-                    ]
-                    if t_vals:
-                        if total_filament_g is None:
-                            total_filament_g = round(sum(t_vals), 4)
-                        if len(t_vals) > 1 and not header_filament_weights:
-                            header_filament_weights = t_vals
-                elif not header_filament_weights:
-                    m_ug = _FILAMENT_USED_G_RE.search(line)
-                    if m_ug:
-                        vals = [
-                            v
-                            for part in re.split(r"[,;\s]+", m_ug.group(1).strip())
-                            if (v := _try_float(part)) is not None
-                        ]
-                        if vals:
-                            header_filament_weights = vals
                 if total_time_s is None:
                     for estimate in _TIME_RE.finditer(line):
                         duration = _parse_duration_s(estimate["duration"])
@@ -870,10 +841,6 @@ def _parse_gcode_text(
                     m_nz = _NOZZLE_DIAM_RE.match(line)
                     if m_nz:
                         header_nozzle_mm = _parse_first_float(m_nz.group(1))
-                if not header_filament_types:
-                    m_ft = _FILAMENT_TYPE_RE.match(line)
-                    if m_ft:
-                        header_filament_types = list(_parse_str_list(m_ft.group(1)))
                 if not spiral_vase and _SPIRAL_VASE_RE.match(line):
                     spiral_vase = True
                 if "=" in line:
@@ -1380,9 +1347,7 @@ def _parse_gcode_text(
             layer_h = float(np.median(diffs))
 
     # Resolve filament mass: header total > header per-slot sum > slice_info weight > slice_info filament sum > extrusion est.
-    filament_g: float | None = total_filament_g
-    if filament_g is None and header_filament_weights:
-        filament_g = round(sum(header_filament_weights), 2)
+    filament_g = filament_header.mass
     if filament_g is None and plate_meta is not None:
         if plate_meta.weight_g is not None:
             filament_g = round(plate_meta.weight_g, 2)
@@ -1391,6 +1356,8 @@ def _parse_gcode_text(
             if fil_weights:
                 filament_g = round(sum(fil_weights), 2)
     plate_filaments = plate_meta.filaments if plate_meta else ()
+    usage = filament_header.resolve(project_meta, plate_filaments, depositing_tools)
+    used_slots = usage.used_slots
     declared_slots: set[int] = set()
     for filament in plate_filaments:
         slot_id = filament.get("id") or ""
@@ -1398,12 +1365,7 @@ def _parse_gcode_text(
         if not 1 <= slot <= 255:
             continue
         declared_slots.add(slot)
-        if (
-            (filament.get("used_m") or 0) > 0
-            or (filament.get("used_g") or 0) > 0
-            or filament.get("used_for_object")
-            or filament.get("used_for_support")
-        ):
+        if _has_filament_usage(filament):
             used_slots.add(slot)
     ambiguous_invalid_density = False
     if None in depositing_tools:
@@ -1438,52 +1400,6 @@ def _parse_gcode_text(
         or (project_meta.nozzle_diameter_mm if project_meta else None)
     )
     eff_bed_type = (project_meta.curr_bed_type if project_meta else None) or _clean_meta_str(slicer_cfg.get("curr_bed_type"))
-
-    filaments: list[dict[str, Any]] = []
-    used_filament_count = 0
-    if plate_meta is not None and plate_meta.filaments:
-        filaments = [dict(f) for f in plate_meta.filaments]
-        used_filament_count = sum(1 for f in filaments if _is_filament_used(f))
-    elif header_filament_weights:
-        used_indices = [idx for idx, w in enumerate(header_filament_weights) if w > 0.0]
-        used_filament_count = len(used_indices)
-        for idx in used_indices:
-            ftype: str | None = None
-            if idx < len(header_filament_types):
-                ftype = header_filament_types[idx]
-            elif len(header_filament_types) == 1:
-                ftype = header_filament_types[0]
-            filaments.append(
-                {
-                    "id": str(idx + 1),
-                    "type": ftype,
-                    "color": None,
-                    "used_g": round(header_filament_weights[idx], 2),
-                    "used_m": None,
-                    "tray_info_idx": None,
-                }
-            )
-    elif header_filament_types:
-        # Types-only headers list configured AMS/extruder slots, not necessarily used filaments.
-        for idx, ftype in enumerate(header_filament_types):
-            filaments.append(
-                {
-                    "id": str(idx + 1),
-                    "type": ftype,
-                    "color": None,
-                    "used_g": None,
-                    "used_m": None,
-                    "tray_info_idx": None,
-                }
-            )
-
-    declared_types: list[str] = [
-        str(f["type"]) for f in filaments if _is_filament_used(f) and f.get("type")
-    ]
-    if not declared_types and header_filament_types:
-        declared_types = list(header_filament_types)
-    if not declared_types and project_meta is not None and project_meta.filament_types:
-        declared_types = list(project_meta.filament_types)
 
     # Minimum layer time across upper layers (skip very top cap and first 2 layers)
     min_lt: float | None = None
@@ -1551,9 +1467,9 @@ def _parse_gcode_text(
         printer_settings_id=eff_printer_settings_id,
         nozzle_diameter_mm=eff_nozzle_mm,
         bed_type=eff_bed_type,
-        filaments=tuple(filaments),
-        declared_filament_types=tuple(declared_types),
-        used_filament_count=used_filament_count,
+        filaments=usage.filaments,
+        declared_filament_types=usage.declared_types,
+        used_filament_count=usage.used_count,
         slice_info_present=plate_meta is not None,
         dropped_printer_model_id=bool(plate_meta.dropped_printer_model_id) if plate_meta is not None else False,
         plate_label=plate_label,
