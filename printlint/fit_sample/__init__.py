@@ -15,11 +15,12 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from ..assembly import _locked, _replace
+from ..calibration import FitReport, Origin, _guidance
 from ..design import Box, generate, load_design
-from ..profiles import resolve_profile
+from ..profiles import MATERIAL_PROFILES, resolve_profile
 from ..project import DESIGN_FILES, _hashes, _read, _verify, project
 
-__all__ = ["Setup", "add", "apply", "create", "inspect", "record"]
+__all__ = ["Setup", "add", "apply", "create", "inspect", "recommend", "record", "relocate", "report"]
 
 _STEPS = {"A": -2, "B": -1, "C": 0, "D": 1, "E": 2}
 _BODY = "body-common.stl"
@@ -35,6 +36,7 @@ class Setup:
     material: str
     nozzle_mm: float
     process: str
+    material_base: str | None = None
 
     def __post_init__(self) -> None:
         for name in (self.printer, self.machine, self.material, self.process):
@@ -44,6 +46,17 @@ class Setup:
             raise ValueError("Use a named printer profile, not a generic bed.")
         if type(self.nozzle_mm) not in (int, float) or not 0 < self.nozzle_mm <= 10:
             raise ValueError("Provide a positive nozzle diameter in mm.")
+        if self.material_base is not None:
+            if not isinstance(self.material_base, str) or self.material_base not in MATERIAL_PROFILES:
+                raise ValueError("Choose a known material base.")
+            if self.material.lower() in MATERIAL_PROFILES and self.material.lower() != self.material_base:
+                raise ValueError("Material name and base disagree.")
+
+    def to_dict(self) -> dict[str, Any]:
+        fields = asdict(self)
+        if self.material_base is None:
+            del fields["material_base"]  # Preserve existing trial bindings.
+        return fields
 
 
 def _source(source: Path, setup: Setup) -> Box:
@@ -87,6 +100,7 @@ def _lid(letter: str, box: Box) -> str:
 def _guide(trial_id: str, sample: Box, setup: Setup) -> str:
     gap = sample.clearance_mm
     band = sample.inside_mm[2] + sample.wall_mm - sample.engagement_mm
+    material = setup.material if setup.material_base is None else f"{setup.material} (base {setup.material_base})"
     return f"""# Slip-fit trial {trial_id}
 
 Start with just **{_BODY}** and **{_lid('C', sample)}**.
@@ -95,7 +109,7 @@ C: {_mm(gap)} mm per side, {_mm(2 * gap)} mm total on each axis. Reuse the body.
 
 Operator setup (not verified):
 
-    {setup.machine} / {setup.material} / {setup.nozzle_mm:g} mm nozzle / {setup.process}
+    {setup.machine} / {material} / {setup.nozzle_mm:g} mm nozzle / {setup.process}
 
 Geometry only. Check the actual machine, surface, profiles and preview. Slice separately,
 open side up at 100%. Keep each lid with its filename. Mark the cooled outer roof
@@ -120,7 +134,10 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _manifest(source: Path, root: Path, box: Box, setup: Setup, trial_id: str, letters: list[str], choice: str | None) -> dict[str, Any]:
+def _manifest(
+    source: Path, root: Path, box: Box, setup: Setup, trial_id: str, letters: list[str], choice: str | None,
+    *, fit: FitReport | None = None, moved_from: Path | None = None,
+) -> dict[str, Any]:
     nominal = _sample(box, "C")
     lids = {}
     for letter in letters:
@@ -133,12 +150,18 @@ def _manifest(source: Path, root: Path, box: Box, setup: Setup, trial_id: str, l
         raise ValueError("Trial guide or setup changed.")
     if choice is not None and (not isinstance(choice, str) or (choice != "none" and choice not in lids)):
         raise ValueError("Record a generated, tested lid or 'none'.")
-    state = {
-        "format": "printlint.fit-sample-1", "trial_id": trial_id, "location": _digest(str(root)),
+    state: dict[str, Any] = {
+        "format": "printlint.fit-sample-1", "trial_id": trial_id, "location": _digest(str(moved_from or root)),
         "source": _digest(str(source)), "design": _hashes(source / "design", DESIGN_FILES),
-        "joint": "box/outside-slip/roof-on-rim", "setup": asdict(setup), "sample": nominal.to_dict(),
+        "joint": "box/outside-slip/roof-on-rim", "setup": setup.to_dict(), "sample": nominal.to_dict(),
         "body": _BODY, "lids": lids, "sha256": hashes, "choice": choice,
     }
+    if setup.material_base is not None or fit is not None:
+        state["format"] = "printlint.fit-sample-2"
+    if fit is not None:
+        selected, _ = fit.select(lids)
+        state["report"] = asdict(fit)
+        state["choice"] = selected if fit.origin == "operator" and selected else "none"
     return {**state, "binding": _digest(_json(state))}
 
 
@@ -160,7 +183,7 @@ def _new(path: str | Path) -> Path:
     return target
 
 
-def _load(source: Path, root: Path, setup: Setup) -> tuple[Box, dict[str, Any]]:
+def _load(source: Path, root: Path, setup: Setup, *, moved_from: Path | None = None) -> tuple[Box, dict[str, Any]]:
     saved = _read(root / _RECORD)
     trial_id, lids = saved.get("trial_id"), saved.get("lids")
     if not isinstance(trial_id, str) or not re.fullmatch("[a-f0-9]{32}", trial_id) or not isinstance(lids, dict) or "C" not in lids:
@@ -169,9 +192,10 @@ def _load(source: Path, root: Path, setup: Setup) -> tuple[Box, dict[str, Any]]:
         if not isinstance(setup, Setup) or setup != Setup(**saved["setup"]):
             raise ValueError("Setup changed. Start a separate trial.")
         box = _source(source, setup)
-        expected = _manifest(source, root, box, setup, trial_id, list(lids), saved.get("choice"))
+        fit = FitReport(**saved["report"]) if "report" in saved else None
+        expected = _manifest(source, root, box, setup, trial_id, list(lids), saved.get("choice"), fit=fit, moved_from=moved_from)
         if _json(saved) != _json(expected):
-            raise ValueError("Stale or foreign trial. Check the original source, trial directory and artifacts.")
+            raise ValueError("Stale or foreign trial. Check the original source and artifacts. For a moved folder, use relocate.")
     except (KeyError, TypeError, RecursionError) as error:
         raise ValueError("Malformed fit trial.") from error
     return box, expected
@@ -225,8 +249,11 @@ def _same_lid(target: Path, witness: Path) -> bool:
     )
 
 
-def _updated(source: Path, root: Path, box: Box, setup: Setup, saved: dict[str, Any], letters: list[str], choice: str | None) -> dict[str, Any]:
-    state = _manifest(source, root, box, setup, saved["trial_id"], letters, choice)
+def _updated(
+    source: Path, root: Path, box: Box, setup: Setup, saved: dict[str, Any], letters: list[str], choice: str | None,
+    *, fit: FitReport | None = None,
+) -> dict[str, Any]:
+    state = _manifest(source, root, box, setup, saved["trial_id"], letters, choice, fit=fit)
     if state["design"] != saved["design"] or not saved["sha256"].items() <= state["sha256"].items():
         raise ValueError("Inputs changed during update. Start a separate trial.")
     return state
@@ -262,7 +289,10 @@ def _publish_lid(source: Path, root: Path, box: Box, setup: Setup, saved: dict[s
             raise
 
 
-def _update(source: str | Path, trial: str | Path, setup: Setup, *, letter: str | None = None, choice: str | None = None) -> dict[str, Any]:
+def _update(
+    source: str | Path, trial: str | Path, setup: Setup, *, letter: str | None = None, choice: str | None = None,
+    fit: FitReport | None = None,
+) -> dict[str, Any]:
     original, root = _directory(source), _directory(trial)
     _load(original, root, setup)
     with _locked(root):
@@ -273,7 +303,7 @@ def _update(source: str | Path, trial: str | Path, setup: Setup, *, letter: str 
             raise FileExistsError("Lid already exists. Do not overwrite it.")
         if letter is not None:
             return _publish_lid(original, root, box, setup, saved, letter)
-        state = _updated(original, root, box, setup, saved, list(saved["lids"]), choice)
+        state = _updated(original, root, box, setup, saved, list(saved["lids"]), choice, fit=fit)
         _replace(root / _RECORD, _json(state))
         return state
 
@@ -292,13 +322,56 @@ def record(source: str | Path, trial: str | Path, setup: Setup, choice: str) -> 
     return _update(source, trial, setup, choice=choice)
 
 
+def report(source: str | Path, trial: str | Path, setup: Setup, outcomes: dict[str, str], *, origin: Origin) -> dict[str, Any]:
+    """Seal the trial with per-lid outcomes. Synthetic reports can never be applied."""
+    return _update(source, trial, setup, fit=FitReport(origin, outcomes))
+
+
+def recommend(source: str | Path, trial: str | Path, setup: Setup) -> dict[str, Any]:
+    """Recheck the source, setup and trial files before interpreting a result."""
+    _, state = _load(_directory(source), _directory(trial), setup)
+    material = setup.material_base or setup.material.lower()
+    if material in MATERIAL_PROFILES:
+        reference = resolve_profile(setup.printer, material, nozzle_mm=setup.nozzle_mm)
+    else:
+        # A filament nickname alone cannot identify a material family.
+        reference = resolve_profile("generic", "pla")
+    return _guidance(state, reference)
+
+
+def _vacated(path: Path) -> Path:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return path.resolve()
+    raise ValueError("Previous path still exists. Only relocate a moved trial, never a copy.")
+
+
+def relocate(source: str | Path, trial: str | Path, setup: Setup, previous: str | Path) -> dict[str, Any]:
+    """Rebind a moved, intact trial after checking the old location and all evidence."""
+    original, root = _directory(source), _directory(trial)
+    if not isinstance(previous, (str, Path)) or not previous:
+        raise ValueError("Provide the previous trial directory.")
+    old = Path(previous)
+    if (root / "project.json").exists() or any((p / _RECORD).exists() or (p / "project.json").exists() for p in root.parents):
+        raise ValueError("Keep the moved trial separate from projects and other trials.")
+    _load(original, root, setup, moved_from=_vacated(old))
+    with _locked(root):
+        box, saved = _load(original, root, setup, moved_from=_vacated(old))
+        fit = FitReport(**saved["report"]) if "report" in saved else None
+        state = _updated(original, root, box, setup, saved, list(saved["lids"]), saved["choice"], fit=fit)
+        _replace(root / _RECORD, _json(state))
+        return state
+
+
 def apply(source: str | Path, trial: str | Path, setup: Setup, output: str | Path) -> dict[str, Any]:
     """Use only the chosen clearance in a fresh full-size project revision."""
     original, root, target = _directory(source), _directory(trial), _new(output)
     if target.parent != original.parent:
         raise ValueError("Use a new sibling of the source project.")
-    _, state = _load(original, root, setup)
-    choice = state["choice"]
-    if choice not in state["lids"]:
-        raise ValueError("No tested lid selected. Cannot apply a pending or 'none' result.")
-    return project(str(target), source=str(original), clearance=state["lids"][choice]["per_side_mm"])
+    advice = recommend(original, root, setup)
+    if advice["evidence"] == "synthetic":
+        raise ValueError("Synthetic results are for preview only. Report an actual fit in a new trial.")
+    if advice["recommendation"] is None:
+        raise ValueError(f"No tested lid selected. {advice['reason']}")
+    return project(str(target), source=str(original), clearance=advice["recommendation"]["per_side_mm"])
