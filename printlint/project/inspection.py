@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from ..assembly import ChangedInputs
+from ..check import Report
 from ..design import Box, generate
 from . import DESIGN_FILES, _hashes, _read, _summary, _validated_design, next_step
 from .handoff import _plain
@@ -44,7 +47,10 @@ def _stamp(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _identity(root: Path) -> tuple[tuple[int, ...], ...]:
+_Identity = tuple[tuple[int, ...], ...]
+
+
+def _identity(root: Path) -> _Identity:
     """Detect a moved folder or a replacement even if its bytes are identical."""
     paths = [root, root / "design", root / "project.json", *(root / "design" / name for name in DESIGN_FILES)]
     paths.extend(root / name for name in ("index.html", ".assembly.lock") if (root / name).exists() or (root / name).is_symlink())
@@ -55,28 +61,47 @@ def _identity(root: Path) -> tuple[tuple[int, ...], ...]:
     return tuple(identity)
 
 
+def _verify_unchanged(root: Path, identity: _Identity, record: dict[str, str], files: dict[str, str]) -> None:
+    try:
+        if (_identity(root) == identity and _hashes(root, ("project.json",)) == record
+                and _hashes(root / "design", DESIGN_FILES) == files):
+            return
+    except (ValueError, OSError):
+        pass
+    raise ValueError("The source moved or changed. Reopen an intact project before saving a revision.")
+
+
 @dataclass(frozen=True)
 class SavedDesign:
     root: Path
     box: Box
     summary: dict[str, Any]
-    _identity: tuple[tuple[int, ...], ...]
+    _identity: _Identity
     _record: dict[str, str]
     _files: dict[str, str]
 
     def verify(self) -> None:
         """Check again before using an open project as a revision's source."""
-        try:
-            if (_identity(self.root) == self._identity and _hashes(self.root, ("project.json",)) == self._record
-                    and _hashes(self.root / "design", DESIGN_FILES) == self._files):
-                return
-        except (ValueError, OSError):
-            pass
-        raise ValueError("The source moved or changed. Reopen an intact project before saving a revision.")
+        _verify_unchanged(self.root, self._identity, self._record, self._files)
 
 
-def inspect_design(target: str | Path) -> SavedDesign:
-    """Return an intact, job-free box, including its failures. Never write in the source."""
+@dataclass(frozen=True)
+class _Comparison:
+    """The recorded report is still untrusted until a reader applies its own policy."""
+
+    root: Path
+    box: Box
+    identity: _Identity
+    record: dict[str, str]
+    state: dict[str, Any]
+    historical: dict[str, Any]
+    current: Report
+    different_files: tuple[str, ...]
+
+
+@contextmanager
+def _compare_design(target: str | Path) -> Iterator[_Comparison]:
+    """Guard the entire read, including construction of the caller's result."""
     if not isinstance(target, (str, Path)) or not target:
         raise ValueError("Choose a saved project folder.")
     root = Path(target).absolute()
@@ -108,16 +133,11 @@ def inspect_design(target: str | Path) -> SavedDesign:
         # mesh to the dimensions. Reproduce the evidence from parameters alone.
         with TemporaryDirectory() as temporary:
             fresh = Path(temporary) / "design"
-            generate(box, fresh)
-            for name in DESIGN_FILES:
-                if not _matches(fresh / name, state["design"][name]):
-                    raise ValueError(f"{name} does not match this build's fitted box. Open an intact project from the same build.")
+            current = generate(box, fresh)
+            different = tuple(name for name in DESIGN_FILES if not _matches(fresh / name, state["design"][name]))
 
-        summary = _summary(root, state, box, report, {}, None, None)
-        summary["next"] = next_step(summary)
-        saved = SavedDesign(root, box, summary, identity, record, state["design"])
-        saved.verify()
-        return saved
+        yield _Comparison(root, box, identity, record, state, report, current, different)
+        _verify_unchanged(root, identity, record, state["design"])
     except ChangedInputs as error:
         detail = str(error).partition(" Use --from")[0]
         raise ValueError(f"{detail} Open an intact copy of the project.") from error
@@ -126,3 +146,15 @@ def inspect_design(target: str | Path) -> SavedDesign:
         raise ValueError(f"Cannot read {name}. Choose an intact project folder and check access.") from error
     except (json.JSONDecodeError, UnicodeError, KeyError, TypeError, IndexError, AttributeError, OverflowError, RecursionError) as error:
         raise ValueError("Invalid project evidence. Choose an intact fitted-box project.") from error
+
+
+def inspect_design(target: str | Path) -> SavedDesign:
+    """Return an intact, job-free box, including its failures. Never write in the source."""
+    with _compare_design(target) as comparison:
+        if comparison.different_files:
+            name = comparison.different_files[0]
+            raise ValueError(f"{name} does not match this build's fitted box. Open an intact project from the same build.")
+
+        summary = _summary(comparison.root, comparison.state, comparison.box, comparison.historical, {}, None, None)
+        summary["next"] = next_step(summary)
+        return SavedDesign(comparison.root, comparison.box, summary, comparison.identity, comparison.record, comparison.state["design"])
