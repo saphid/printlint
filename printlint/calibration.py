@@ -54,7 +54,7 @@ def _guidance(state: dict[str, Any], reference: PrintProfile) -> dict[str, Any]:
     selected = None
     if "report" in state:
         report = FitReport(**state["report"])
-        evidence = "measured" if report.origin == "operator" else "synthetic"
+        evidence = "operator_reported" if report.origin == "operator" else "synthetic"
         selected, reason = report.select(state["lids"])
     elif choice is None:
         reason = "Pending. Compare the cooled samples and report the results first."

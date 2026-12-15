@@ -86,7 +86,10 @@ def test_operator_flow_moves_folder_and_revises_only_the_gap(box, tmp_path, caps
     assert {key for key in reported if reported[key] != restored[key]} == {"location", "binding"}
     assert command("recommend", moved) == 0
     text = capsys.readouterr().out
-    assert "Evidence: measured" in text and "0.35 mm per side, 0.7 mm total" in text and "apply" in text
+    assert "Evidence: operator-reported" in text and "Evidence: measured" not in text
+    assert "operator's fit report" in text and "lid D's nominal design gap" in text
+    assert "0.35 mm per side, 0.7 mm total" in text and "apply" in text
+    assert "No physical dimensions or full-size fit verified" in text
     assert command("recommend", moved, "--json") == 0
     advice = json.loads(capsys.readouterr().out)
     assert advice == recommend(source, moved, SETUP)
@@ -95,7 +98,7 @@ def test_operator_flow_moves_folder_and_revises_only_the_gap(box, tmp_path, caps
     assert advice["report"] == {"origin": "operator", "outcomes": {"C": "tight", "D": "fits", "E": "loose"}}
     assert advice["recommendation"] == {"lid": "D", "per_side_mm": 0.35, "total_mm": 0.7}
     assert advice["synthetic_preview"] is None
-    assert advice["nominal_per_side_mm"] == 0.3 and advice["evidence"] == "measured"
+    assert advice["nominal_per_side_mm"] == 0.3 and advice["evidence"] == "operator_reported"
     evidence = snapshot(moved)
     assert command("apply", moved, str(output)) == 0
     revised = project(str(output))
@@ -150,6 +153,7 @@ def test_unsuitable_trial_keeps_evidence_and_cannot_be_applied(pair, tmp_path):
     state = report(source, trial, SETUP, {"C": "fits", "D": "tight"}, origin="operator")
     assert state["choice"] == "none"
     advice = recommend(source, trial, SETUP)
+    assert advice["evidence"] == "operator_reported"
     assert advice["report"] == state["report"] and advice["recommendation"] is None
     with pytest.raises(ValueError, match="Inconsistent"):
         apply(source, trial, SETUP, tmp_path / "output")

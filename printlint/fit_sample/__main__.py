@@ -44,10 +44,16 @@ def _show_advice(advice: dict[str, Any]) -> None:
         print("Synthetic results" if fit["origin"] == "synthetic" else "Operator-reported fit")
         for letter, outcome in sorted(fit["outcomes"].items()):
             print(f"  {letter} · {advice['lids'][letter]['per_side_mm']} mm per side · {outcome}")
-    print(f"Evidence: {advice['evidence']}. {advice['reason']}")
+    reported = advice["evidence"] == "operator_reported"
+    evidence = "operator-reported" if reported else advice["evidence"]
+    print(f"Evidence: {evidence}. {advice['reason']}")
     if advice["recommendation"]:
         gap = advice["recommendation"]
-        print(f"Use lid {gap['lid']}'s nominal gap: {gap['per_side_mm']} mm per side, {gap['total_mm']} mm total per axis.")
+        if reported:
+            label = f"Based on the operator's fit report, use lid {gap['lid']}'s nominal design gap"
+        else:
+            label = f"Use lid {gap['lid']}'s nominal gap"
+        print(f"{label}: {gap['per_side_mm']} mm per side, {gap['total_mm']} mm total per axis.")
         print("Run apply with this source, trial and setup to make a new sibling. Recheck the full-size fit.")
     else:
         if preview := advice["synthetic_preview"]:

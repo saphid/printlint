@@ -62,7 +62,7 @@ python -m printlint.fit_sample recommend box trial "${setup[@]}"
 
 Use `tight` for binding, `fits` for the seating and removal you want, `loose` for excess play and `mixed` for inconsistent repeats of one lid. The tool recommends a gap only when **one** lid fits and all other reported lids agree with it. Tighter alternatives must bind and wider ones must be loose. With no fit, multiple fits or contradictory results, it explains what to recheck. It never averages gaps or invents an untested one.
 
-For a single preference you can still use `record box trial D` with the same setup flags **instead of** `report`. Use `none` if nothing worked. Earlier records remain single preferences. There is no automatic conversion to measured evidence.
+For a single preference you can still use `record box trial D` with the same setup flags **instead of** `report`. Use `none` if nothing worked. Earlier records remain single preferences without a per-lid report.
 
 ### Read the recommendation
 
@@ -70,7 +70,7 @@ For a single preference you can still use `record box trial D` with the same set
 | --- | --- |
 | `generic` | With no identifiable filament family, only the generic PLA geometry limit is available. |
 | `preset` | The resolved material profile supplies a reference minimum. For P1S with PETG it is 0.25 mm. It cannot select a lid. |
-| `measured` | The operator reported how the generated lids fit. The number is the **nominal design gap** on the fitting lid. Printlint never measured the printed parts or verified the observation. |
+| `operator_reported` | The operator described how the sample lids fit. When the results agree on one lid, Printlint recommends its **nominal design gap**. The report supplies no physical dimensions or confirmation of full-size fit. |
 | `preference` | A single recorded lid can guide a revision without a detailed fit report. |
 | `synthetic` | An example or software test can preview a decision. It cannot supply a recommendation or make a revision. |
 
