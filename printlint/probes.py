@@ -10,7 +10,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Context as DecimalContext
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -24,11 +24,21 @@ import shapely
 import trimesh
 from shapely.geometry import MultiPoint, Point, Polygon
 
+from .assembly_motion import MAX_MOTION_FACES, Motion, measure_motion
 from .geometry import MAX_MESH_FACES, count_degenerate_faces, load_mesh_strict, min_surface_distance, trimesh_to_manifold
 from .geometry._spatial import section_polygons
 from .plain import plural
 from .rules import BED_TOL_MM, Context, Finding, _gap_tolerance, placed_instances
-from .spec import DEFAULT_CAVITY_TOL_MM, DEFAULT_CLEARANCE_MAX_MM, MAX_SWEEP_STEPS, MESH_SUFFIXES, Probe, SpecError, validate_probe
+from .spec import (
+    DEFAULT_CAVITY_TOL_MM,
+    DEFAULT_CLEARANCE_MAX_MM,
+    MAX_MOTION_PROBES,
+    MAX_SWEEP_STEPS,
+    MESH_SUFFIXES,
+    Probe,
+    SpecError,
+    validate_probe,
+)
 
 ProbeFn = Callable[[Context, Probe, trimesh.Trimesh, str], Iterator[Finding]]
 PROBES: dict[str, Callable[[Context, Probe, str], Iterator[Finding]]] = {}
@@ -1215,7 +1225,7 @@ def _insertion_rotation(angles: tuple[float, float, float]) -> tuple[np.ndarray,
 
 
 @dataclass(frozen=True)
-class _InsertionMember:
+class _PlacedMember:
     """Rotated local vertices in units of 1/scale mm. Translation is still separate."""
 
     index: int
@@ -1225,7 +1235,7 @@ class _InsertionMember:
 
 
 def _insertion_hits(
-    member: _InsertionMember, faces: np.ndarray, shift: np.ndarray, seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
+    member: _PlacedMember, faces: np.ndarray, shift: np.ndarray, seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
 ) -> _Interference | None:
     """Find a witness in the first continuous run of surface interference."""
     path, path_scale = _integer_grid(np.vstack((shift, seat, half, offset)))
@@ -1262,9 +1272,17 @@ def _insertion_hits(
     return _Interference(first, last, point)
 
 
-def _insertion_members(ctx: Context, roles: set[str]) -> list[_InsertionMember]:
+def _placed_members(ctx: Context, *, roles: set[str] | None = None, indices: set[int] | None = None) -> list[_PlacedMember]:
+    """Insertion expands roles. Motion selects only the specified copies, with exact quarter turns."""
     if not ctx.sub.manifest_present or not ctx.sub.instances:
         raise ValueError("the probe needs a submission.json with assembly_instances")
+    copies = Counter[str]()
+    if indices is not None:
+        for i in sorted(indices):
+            if i >= len(ctx.sub.instances):
+                raise ValueError(f"assembly instance {i} does not exist")
+            ctx.sub.instances[i].validate_motion_pose(i)
+            copies[ctx.sub.instances[i].file] += 1
     counts = Counter(inst.file for inst in ctx.sub.instances)
     unknown = counts.keys() - {part.file for part in ctx.sub.parts}
     if unknown:
@@ -1274,21 +1292,23 @@ def _insertion_members(ctx: Context, roles: set[str]) -> list[_InsertionMember]:
     for part in ctx.sub.parts:
         if not isinstance(part.role, str) or not part.role or part.role != part.role.strip():
             raise ValueError(f"{part.file} needs an unambiguous role in submission.json")
-        if part.role not in roles:
+        if part.file not in copies and (roles is None or part.role not in roles):
             continue
         if not counts[part.file] or counts[part.file] != part.quantity:
             raise ValueError(f"{part.role!r} needs {part.quantity} placements of {part.file}, found {counts[part.file]}")
         mesh = ctx.meshes.get(part.file)
         if mesh is None or part.file in ctx.load_errors:
             raise ValueError(f"the check could not load {part.file} for role {part.role!r}")
-        faces += len(mesh.faces) * part.quantity
+        faces += len(mesh.faces) * (copies[part.file] if indices is not None else part.quantity)
+        if indices is not None and faces > MAX_MOTION_FACES:
+            raise ValueError(f"the selected instances exceed the motion limit of {MAX_MOTION_FACES} placed triangles")
         if faces > MAX_MESH_FACES:
             raise ValueError(f"the selected instances exceed the insertion limit of {MAX_MESH_FACES} placed triangles")
         if not mesh.is_volume or not math.isfinite(mesh.volume) or count_degenerate_faces(mesh) or not trimesh_to_manifold(mesh)[1]:
             raise ValueError(f"{part.file} ({part.role}) must be a closed manifold solid")
         selected[part.file] = part.role
 
-    missing = roles - set(selected.values())
+    missing = (roles or set()) - set(selected.values())
     if missing:
         raise ValueError(f"submission.json is missing these assembled roles: {', '.join(sorted(missing))}")
     result = []
@@ -1300,17 +1320,22 @@ def _insertion_members(ctx: Context, roles: set[str]) -> list[_InsertionMember]:
         if pose in seen:
             raise ValueError(f"instance {index} duplicates a placement of {instance.file}")
         seen.add(pose)
+        if indices is not None:
+            if index not in indices:
+                continue
+            if any(degrees % 90 for degrees in pose[2]):
+                raise ValueError(f"instance {index} needs a quarter-turn pose for assembly motion")
         vertices, scale = _integer_grid(np.asarray(ctx.meshes[instance.file].vertices))
         if any(instance.rotate_deg):
             rotation, unit = _insertion_rotation(instance.rotate_deg)
             vertices = vertices @ rotation
             scale *= unit
-        result.append(_InsertionMember(index, selected[instance.file], vertices, scale))
+        result.append(_PlacedMember(index, selected[instance.file], vertices, scale))
     return result
 
 
 def _check_insertion_poses(
-    ctx: Context, members: list[_InsertionMember], seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
+    ctx: Context, members: list[_PlacedMember], seat: np.ndarray, half: np.ndarray, offset: np.ndarray,
 ) -> None:
     """Verify an outside start and plausible coordinates, independently of collision.
 
@@ -1375,7 +1400,7 @@ def insertion_path(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
     roles = set(pr.params["already_in_place"])
     try:
         with np.errstate(over="raise", invalid="raise"):
-            members = _insertion_members(ctx, roles)
+            members = _placed_members(ctx, roles=roles)
             _check_insertion_poses(ctx, members, seat, half, offset)
             # From outside, any positive solid overlap must cross a boundary
             # triangle through the box interior, even if the seat is enclosed.
@@ -1444,6 +1469,107 @@ def insertion_path(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
 
 
 PROBES["insertion_path"] = insertion_path
+
+
+def _motion_measurements(ctx: Context, moving: int, fixed: list[int], delta: list[float], axis: int) -> Motion:
+    members = _placed_members(ctx, indices={moving, *fixed})
+    shifts = [ctx.sub.instances[m.index].translate_mm for m in members]
+    path, unit = _integer_grid(np.asarray([delta, *shifts], dtype=float))
+    scale = max(unit, *(m.scale for m in members))
+    if scale > 1 << 128:
+        raise ValueError("the path or mesh exceeds 128 fractional bits of coordinate precision")
+    path *= scale // unit
+    solids = {}
+    for m, shift in zip(members, path[1:], strict=True):
+        mesh = ctx.meshes[ctx.sub.instances[m.index].file]
+        points = m.vertices * (scale // m.scale) + shift
+        if np.max(np.abs(points)) > (1 << 26) * scale:
+            raise ValueError(f"instance {m.index} exceeds the supported assembly coordinate range")
+        solids[m.index] = points[mesh.faces]
+    return measure_motion(solids, moving, axis, path[0, axis], scale)
+
+
+def assembly_motion(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
+    """Check travel, removal or obstruction of one moving_instance along an assembly axis against explicit fixed_instances."""
+    params = pr.params
+    moving, fixed = params["moving_instance"], list(params["fixed_instances"])
+    delta, intent = params["translate_mm"], params["intent"]
+    axis = next(i for i, v in enumerate(delta) if v)
+    direction = ("+" if delta[axis] > 0 else "-") + "XYZ"[axis]
+    length = abs(delta[axis])
+    method = params.get("joining_method")
+    note = f" Declared joining method {method!r} was not tested." if method else ""
+    roles = {p.file: p.role for p in ctx.sub.parts}
+    names = {i: ctx.sub.instances[i].file for i in [moving, *fixed] if i < len(ctx.sub.instances)}
+    hint = {
+        "intent": intent, "moving_instance": moving, "fixed_instances": fixed,
+        "direction": direction, "travel_mm": length, "joining_method": method,
+        "instances": [{"index": i, "file": file, "role": roles.get(file)} for i, file in names.items()],
+    }
+    try:
+        with np.errstate(over="raise", invalid="raise"):
+            result = _motion_measurements(ctx, moving, fixed, delta, axis)
+    except (ArithmeticError, ValueError, RuntimeError) as exc:
+        message = f"Could not verify the {length} mm {direction} path of instance {moving} because {exc}.{note}"
+        yield Finding(
+            pr.type, False, f"{where}: {message}", hint={**hint, "status": "inconclusive"},
+            plain=message, fix="Check the indices, quantities and poses. Use closed solids within the motion limits.",
+        )
+        return
+
+    hint.update(
+        start_margin_mm=result.start_margin_mm, exit_margin_mm=result.exit_margin_mm,
+        blockers=[
+            {**asdict(b), "file": names[b.instance], "role": roles[names[b.instance]], "interval_mm": list(b.interval_mm)}
+            for b in result.blockers
+        ],
+    )
+    subject = f"Instance {moving} ({roles[names[moving]]})"
+    installed = "instance " + str(fixed[0]) if len(fixed) == 1 else "instances " + ", ".join(map(str, fixed))
+    path = f"{length} mm along {direction} with {installed} installed"
+    first = next(iter(result.blockers), None)
+    if first is not None:
+        obstacle = f"instance {first.instance} ({roles[names[first.instance]]})"
+        if first.include_start:
+            status, ok = "initial_overlap", False
+            hint["clear_travel_mm"] = None
+            message = f"{subject} already overlaps {obstacle} before moving {path}."
+            fix = "Correct the assembled pose before checking motion."
+        else:
+            status, ok = "blocked", intent == "retain"
+            hint["clear_travel_mm"] = first.interval_mm[0]
+            message = f"{subject} cannot move {path}. It hits {obstacle} after {first.interval_mm[0]} mm."
+            fix = "Make room along the path or check the operation before fitting the blocking part."
+        amount = f" of {first.overlap_mm3:.12g} mm^3" if first.overlap_mm3 is not None else ""
+        if first.point_mm is None:
+            message += f" Overlap{amount}. See the exact witness in the JSON report."
+        else:
+            position = ", ".join(str(v) for v in first.point_mm)
+            message += f" Overlap{amount} at {first.witness_travel_mm} mm of travel near ({position}) mm."
+    else:
+        hint["clear_travel_mm"] = length
+        message = f"{subject} moves freely for {path}."
+        if result.start_margin_mm > 0:
+            status, ok = "inconclusive", False
+            message += " It starts beyond the selected group, so this path cannot demonstrate release."
+            fix = "Start from the assembled pose and select the installed members of the joint."
+        elif result.exit_margin_mm > 0:
+            status, ok = "clear_exit", intent != "retain"
+            message += f" It fully exits with {result.exit_margin_mm:.15g} mm to spare along {direction}."
+            fix = "Check the joint and model the geometry that should stop this motion."
+        else:
+            status, ok = "clear_short", intent == "travel"
+            message += " This distance does not establish complete exit or retention."
+            fix = "Extend the path until the whole moving part would pass the selected group."
+    hint["status"] = status
+    yield Finding(
+        pr.type, ok, message + note, names[moving], first.overlap_mm3 if first else None,
+        location=first.point_mm if first else None, hint=hint,
+        plain=None if ok else message + note, fix=None if ok else fix,
+    )
+
+
+PROBES["assembly_motion"] = assembly_motion
 
 
 def fastener_stack(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
@@ -1537,6 +1663,8 @@ def _part_probe(ctx: Context, pr: Probe, where: str, fn: ProbeFn) -> Iterator[Fi
 def run_probes(ctx: Context) -> list[Finding]:
     out: list[Finding] = []
     joints: set[str] = set()
+    if sum(isinstance(p, Probe) and p.type == "assembly_motion" for p in ctx.brief.probes) > MAX_MOTION_PROBES:
+        raise SpecError(f"a brief supports at most {MAX_MOTION_PROBES} assembly_motion probes")
     for index, pr in enumerate(ctx.brief.probes):
         where = f"probes[{index}]"
         validate_probe(pr, where, min_clearance_mm=ctx.profile.min_clearance_mm)
