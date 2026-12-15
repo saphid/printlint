@@ -61,6 +61,7 @@ _LABEL_ID_RE = re.compile(r"^;\s*start printing object, unique label id:\s*(\d+)
 _STOP_PRINTING_OBJ_RE = re.compile(r"^;\s*stop\s+printing\s+object\b", re.IGNORECASE)
 _FLUSH_MARKER_RE = re.compile(r"^;\s*FLUSH_(START|END)\s*$", re.IGNORECASE)
 _FEATURE_PREFIXES = (";TYPE:", "; FEATURE:", ";FEATURE:")
+_STARTUP_LABELS = ("custom", "purge", "prime")
 _PRINT_START = ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END")
 _MACHINE_START = ("START_GCODE", "MACHINE_START", "MACHINE_START_GCODE")
 _MACHINE_END = ("END_GCODE", "MACHINE_END", "MACHINE_END_GCODE", "EXECUTABLE_BLOCK_END")
@@ -117,6 +118,34 @@ def _resolve_cap(name: str, local_val: int | float, default_val: int) -> int:
     return int(local_val)
 
 
+@dataclass(slots=True)
+class _ToolSelection:
+    """Keep real selections for change counting even while the active tool is unknown."""
+
+    last_explicit: int | None = None
+    unresolved: str | None = None
+    changes: int = 0
+
+    @property
+    def active(self) -> int | None:
+        # Only the initial, implicit selection can default to the first heater.
+        return None if self.unresolved is not None else self.last_explicit or 0
+
+    def select(self, cmd: str) -> None:
+        digits = cmd[1:].lstrip("0") or "0"
+        if digits in ("255", "1000", "1100"):
+            return  # Bambu controls neither select a filament nor resolve a missing selection.
+        # Bound both integer conversion and the diagnostic for long command words.
+        tool = int(digits) if len(digits) <= 3 else None
+        if tool is None or tool > 254:
+            self.unresolved = "T" + (digits if len(digits) <= 16 else digits[:16] + "…")
+            return
+        if self.last_explicit is not None and self.last_explicit != tool:
+            self.changes += 1
+        self.last_explicit = tool
+        self.unresolved = None
+
+
 @dataclass(frozen=True, slots=True)
 class _StartupStroke:
     """A straight run, without merging or resampling the recorded toolpath."""
@@ -126,7 +155,7 @@ class _StartupStroke:
     x1: float
     y1: float
     z: float
-    tool: int
+    tool: int | None
     extrusion: float
     flat_line: bool
     uniform: bool = True
@@ -313,10 +342,15 @@ class GcodeAnalysis:
     plate_number: int = 1
     invalid_density_slots: tuple[int, ...] = ()
     ambiguous_invalid_density: bool = False
+    unresolved_deposition: tuple[str, int] | None = None  # selector and first affected line on this plate
 
     @property
     def has_invalid_density(self) -> bool:
         return bool(self.invalid_density_slots) or self.ambiguous_invalid_density
+
+    @property
+    def _mass_unavailable(self) -> bool:
+        return any(pl.has_invalid_density or pl.unresolved_deposition is not None for pl in self.plates or (self,))
 
     def _filament_g_per_mm(self) -> float:
         dens = _first_cfg_float(self.slicer_config.get("filament_density")) or 1.24
@@ -325,13 +359,13 @@ class GcodeAnalysis:
 
     @property
     def flush_g(self) -> float | None:
-        if self.has_invalid_density:
+        if self._mass_unavailable:
             return None
         return round(self.flush_mm * self._filament_g_per_mm(), 2)
 
     @property
     def prime_tower_g(self) -> float | None:
-        if self.has_invalid_density:
+        if self._mass_unavailable:
             return None
         return round(self.prime_tower_mm * self._filament_g_per_mm(), 2)
 
@@ -710,8 +744,10 @@ def _parse_gcode_text(
     bed_target: float | None = None
     nozzle_temp: float | None = None
     bed_temp: float | None = None
-    tool_changes = 0
-    current_tool: int | None = None
+    targets_in_start_block: bool | None = None
+    tools = _ToolSelection()
+    unresolved_deposition: tuple[str, int] | None = None
+    unresolved_startup: tuple[str, int] | None = None
     has_start = False
     has_end = False
     first_deposition: ToolpathSegment | None = None
@@ -719,6 +755,7 @@ def _parse_gcode_text(
     first_in_start_block = False
     spiral_vase = False
     in_start_block = False
+    executable_preamble = False
     saw_model_marker = False
     saw_preamble = False
     saw_layer_metadata = False
@@ -735,6 +772,7 @@ def _parse_gcode_text(
     abs_xyz = True
     abs_e = False
     x = y = z = e = 0.0
+    retracted_mm = 0.0
     total_e = 0.0
     feed_mm_min = 1800.0
     feature = "model"
@@ -782,11 +820,20 @@ def _parse_gcode_text(
     reset_or_retracted = False
     brim_segs: list[tuple[float, float, float, float]] = []
 
-    def _end_startup_label() -> None:
+    def _reset_feature() -> None:
         nonlocal feature, role, feature_label_low, startup_label
         feature, role = "model", "perimeter"
         feature_label_low = ""
         startup_label = False
+
+    def _begin_model_block() -> None:
+        nonlocal in_start_block, saw_model_marker
+        in_start_block = False
+        saw_model_marker = True
+        # The first move can precede its wall label. Retire startup labels
+        # here, including a stale Custom label when a print resumes.
+        if startup_label or feature_label_low == "custom":
+            _reset_feature()
 
     def _in_marker_layer(zv: float) -> bool:
         if marker_z is None:
@@ -886,8 +933,7 @@ def _parse_gcode_text(
                     if m_lid.group(1) not in label_ids_seen:
                         label_ids_seen.add(m_lid.group(1))
                         label_ids.append(m_lid.group(1))
-                    in_start_block = False
-                    saw_model_marker = True
+                    _begin_model_block()
                     continue
                 m_obj = _PRINTING_OBJ_RE.match(line)
                 if m_obj:
@@ -904,7 +950,7 @@ def _parse_gcode_text(
                 if pending_object and _STOP_PRINTING_OBJ_RE.match(line):
                     pending_object = False
                     if startup_label:
-                        _end_startup_label()
+                        _reset_feature()
                     continue
             up = line.upper()
             marker = up[1:].strip()
@@ -923,14 +969,13 @@ def _parse_gcode_text(
                 feature_label_low = low_lbl
                 if pending_wall and (feature != "model" or not re.search(r"\b(?:perimeter|wall)\b", low_lbl)):
                     pending_wall = False
-                startup_label = not saw_model_marker and low_lbl in ("custom", "purge", "prime")
+                startup_label = not saw_model_marker and low_lbl in _STARTUP_LABELS
                 last_startup = None
                 corner_leg = None
                 confirmed_return = False
                 reset_or_retracted = False
                 if "custom" not in low_lbl and "prime" not in low_lbl and "purge" not in low_lbl:
-                    in_start_block = False
-                    saw_model_marker = True
+                    _begin_model_block()
                 if "support interface" in low_lbl and z > 0:
                     support_interface_zs.add(round(z, 2))
             elif _LAYER_CHANGE_RE.match(marker):
@@ -940,13 +985,11 @@ def _parse_gcode_text(
                     prev_marker_z = marker_z
                 marker_z = None
                 marker_h = None
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
             elif marker.startswith(("LAYER_CHANGE", "CHANGE_LAYER")):
                 saw_layer_metadata = True
             elif _mesh_start(marker):
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
             elif m_lz := _LAYER_Z_MARKER_RE.match(line):
                 if marker_z is not None:
                     prev_marker_z = marker_z
@@ -956,19 +999,18 @@ def _parse_gcode_text(
                 layer_seen = True
                 in_flush = False
                 marker_h = None
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
             elif m_lh := _LAYER_H_MARKER_RE.match(line):
                 h_val = float(m_lh.group(1))
                 marker_h = h_val if h_val > 0.0 else None
             elif marker in _PRINT_START:
                 has_start = True
-                if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_label:
-                    saw_model_marker = True
-                else:
-                    # Bambu's executable block may begin with a Custom nozzle-load line.
+                if marker == "EXECUTABLE_BLOCK_START" and startup_only and not (in_start_block or startup_label or saw_model_marker):
+                    # An unlabelled wall is enough to rule out an initial nozzle load.
+                    executable_preamble = True
                     saw_preamble = True
-                in_start_block = False
+                else:
+                    _begin_model_block()
             elif marker in _MACHINE_START:
                 pending_wall = False
                 has_start = True
@@ -976,7 +1018,16 @@ def _parse_gcode_text(
             elif marker in _MACHINE_END:
                 pending_wall = False
                 has_end = True
-                in_start_block = True
+                # End only the paired startup feature. An executable block may
+                # also span the entire print and end with a real shutdown purge.
+                closes_executable = executable_preamble and marker == "EXECUTABLE_BLOCK_END"
+                ends_startup = in_start_block or (closes_executable and not saw_model_marker)
+                if ends_startup and feature_label_low in _STARTUP_LABELS:
+                    _reset_feature()
+                    saw_preamble = True
+                if closes_executable:
+                    executable_preamble = False
+                in_start_block = False
             continue
 
         code_part = line.split(";", 1)[0].strip()
@@ -1021,16 +1072,14 @@ def _parse_gcode_text(
                     named_objects_seen.add(obj_name)
                     named_objects.append(obj_name)
             if cmd == "EXCLUDE_OBJECT_START":
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
             continue
         if cmd == "M624":
             payload = code_part[4:].strip()
             if payload and payload not in m624_objects_seen:
                 m624_objects_seen.add(payload)
                 m624_objects.append(payload)
-            in_start_block = False
-            saw_model_marker = True
+            _begin_model_block()
             continue
         if cmd == "M625":
             continue
@@ -1060,10 +1109,15 @@ def _parse_gcode_text(
             if target is None or not math.isfinite(target):
                 continue
             if cmd in ("M104", "M109"):
-                tool = params.get("T", float(current_tool or 0))
-                if not tool.is_integer() or not 0 <= tool < 255:
+                tool = params.get("T", tools.active)
+                if tool is None:
+                    # Only matching targets are certain regardless of which heater
+                    # received the command. S0 still supplies shutdown evidence below.
+                    nozzle_targets = {idx: temp for idx, temp in nozzle_targets.items() if temp == target}
+                elif not 0 <= tool < 255 or int(tool) != tool:
                     continue
-                nozzle_targets[int(tool)] = target if target >= 150.0 else None
+                else:
+                    nozzle_targets[int(tool)] = target if target >= 150.0 else None
             else:
                 bed_target = target if target >= 30.0 else None
             if target == 0.0:
@@ -1072,16 +1126,12 @@ def _parse_gcode_text(
         if cmd == "M84":
             has_end = True
             continue
-        if cmd.startswith("T") and len(cmd) >= 2 and cmd[1:].isdigit():
-            t_idx = int(cmd[1:])
-            # Bambu Studio emits T255 (end filament unload) and T1000 (AMS ready / nozzle load sync)
-            # on single-filament prints; count only transitions between real filament tools (T0..T254).
-            if t_idx < 255:
-                if current_tool is not None and t_idx != current_tool:
-                    tool_changes += 1
-                if t_idx != (current_tool or 0):
-                    pending_wall = False
-                current_tool = t_idx
+        if cmd.startswith("T") and cmd.isascii() and cmd[1:].isdigit():
+            prior = tools.active
+            tools.select(cmd)
+            if tools.active != prior:
+                pending_wall = False
+                retracted_mm = 0.0
             continue
 
         if cmd not in ("G0", "G1", "G2", "G3"):
@@ -1093,6 +1143,11 @@ def _parse_gcode_text(
 
         nx, ny, nz, e, de = _move_endpoint(params, x, y, z, e, abs_xyz, abs_e)
         extruding = de > 1e-6
+        # A Z hop can end on the same move that restores a retraction. Track
+        # E deltas in either mode, independently of the extruder coordinate.
+        recovering = extruding and de <= retracted_mm + 1e-6
+        if de < -1e-6 or retracted_mm:
+            retracted_mm = max(0.0, retracted_mm - de)
         if extruding:
             total_e += de
             if in_flush:
@@ -1141,18 +1196,15 @@ def _parse_gcode_text(
             if not has_xy:
                 pending_wall = False
             if pending_object and has_xy:
-                in_start_block = False
-                saw_model_marker = True
+                _begin_model_block()
                 pending_object = False
-            depositing = (nz > 0.0 or nz < -0.5) and (has_xy or abs(dz) > _MOTION_EPS)
+            depositing = (nz > 0.0 or nz < -0.5) and (has_xy or (not recovering and abs(dz) > _MOTION_EPS))
             lateral = depositing and has_xy
-            if lateral and startup_label and saw_model_marker:
-                _end_startup_label()
-            elif lateral and startup_label and not in_start_block:
+            if lateral and startup_label and not in_start_block:
                 # Compare actual lateral strokes. Resets, Z hops and stationary
                 # unretractions between them can occur in either order.
                 flat = abs(dz) <= _MOTION_EPS
-                stroke = _StartupStroke(x, y, nx, ny, nz, current_tool or 0, de, cmd in ("G0", "G1") and flat)
+                stroke = _StartupStroke(x, y, nx, ny, nz, tools.active, de, cmd in ("G0", "G1") and flat)
                 if last_startup is not None:
                     moved_xy = math.hypot(x - last_startup.x1, y - last_startup.y1) > _MOTION_EPS
                     moved_z = abs(z - last_startup.z) > _MOTION_EPS
@@ -1181,7 +1233,7 @@ def _parse_gcode_text(
                             ):
                                 prior_z = round(last_startup.z, 2)
                                 unmarked_level = prior_z, layer_times.get(prior_z, 0.0), level_len.get(prior_z, 0.0)
-                            _end_startup_label()
+                            _reset_feature()
                             pending_wall = flat and startup_only and first_deposition is None and not saw_preamble
                     elif not moved_z and stroke.flat_line and last_startup.flat_line:
                         extended = last_startup.extend(stroke)
@@ -1194,8 +1246,9 @@ def _parse_gcode_text(
                 last_startup = stroke
                 reset_or_retracted = False
             if lateral and not (startup_label or in_start_block):
-                # Unlabelled deposition after the preamble still belongs to the print.
-                if saw_preamble:
+                # The first stroke outside a provisional machine block anchors
+                # the print and its heater targets, even before a feature label.
+                if saw_preamble or first_in_start_block:
                     saw_model_marker = True
                 if startup_only:
                     # Only the initial run of explicit startup moves is provisional. If its
@@ -1243,8 +1296,24 @@ def _parse_gcode_text(
                         np_overflow = True
 
             if depositing:
-                if not in_start_block:
-                    depositing_tools.add(current_tool)
+                # Capture at the physical move, including excess extrusion on a
+                # Z return with no XY segment. Only startup targets are provisional.
+                if (
+                    nz > 0 and feature != "brim"
+                    and (targets_in_start_block is None or (targets_in_start_block and not in_start_block))
+                ):
+                    active = tools.active
+                    nozzle_temp = nozzle_targets.get(active) if active is not None else None
+                    bed_temp = bed_target
+                    targets_in_start_block = in_start_block
+                if tools.unresolved is None:
+                    if not in_start_block:
+                        depositing_tools.add(tools.last_explicit)
+                elif feature != "brim":
+                    if in_start_block and startup_only:
+                        unresolved_startup = unresolved_startup or (tools.unresolved, line_count)
+                    elif unresolved_deposition is None:
+                        unresolved_deposition = tools.unresolved, line_count
                 if cmd in ("G2", "G3"):
                     arc_moves += 1
                 else:
@@ -1283,8 +1352,6 @@ def _parse_gcode_text(
                         if nz > 0:
                             if first_deposition is None or (seg_in_model and first_in_start_block):
                                 first_deposition = ToolpathSegment(nz, sx0, sy0, sx1, sy1, feature, seg_in_model, role)
-                                nozzle_temp = nozzle_targets.get(current_tool or 0)
-                                bed_temp = bed_target
                                 started_before_deposition = has_start
                                 first_in_start_block = in_start_block
                             has_end = False
@@ -1319,6 +1386,10 @@ def _parse_gcode_text(
         if extruding or (nx, ny, nz) != (x, y, z):
             np_run_open = is_candidate  # travel or a planar extrusion ends a run; feed-rate-only or retract lines don't
         x, y, z = nx, ny, nz
+
+    if startup_only and unresolved_startup is not None:
+        # Without a subsequent print, the provisional machine block supplies the raw layers.
+        unresolved_deposition = unresolved_startup
 
     if unmarked_level is not None and not saw_model_marker:
         prior_z, seconds, length = unmarked_level
@@ -1416,7 +1487,7 @@ def _parse_gcode_text(
                 ambiguous_invalid_density = declared_slots <= invalid_density
     used_slots.update(tool + 1 for tool in depositing_tools if tool is not None)
     invalid_used = tuple(sorted(invalid_density & used_slots))
-    if invalid_used or ambiguous_invalid_density:
+    if invalid_used or ambiguous_invalid_density or unresolved_deposition is not None:
         filament_g = None
     elif filament_g is None and total_e > 0:
         filament_g = round((total_e * 2.4053 / 1000.0) * 1.24, 2)
@@ -1495,7 +1566,6 @@ def _parse_gcode_text(
     if not math.isfinite(min_x):
         min_x = min_y = min_z = max_x = max_y = max_z = 0.0
 
-    actual_changes = tool_changes
     id_to_name = dict(plate_meta.object_names_by_id) if plate_meta is not None else {}
     if named_objects:
         object_names = tuple(named_objects)
@@ -1520,7 +1590,7 @@ def _parse_gcode_text(
         layer_height_mm=layer_h,
         nozzle_temp_c=nozzle_temp,
         bed_temp_c=bed_temp,
-        tool_changes=actual_changes,
+        tool_changes=tools.changes,
         has_start_gcode=started_before_deposition if first_deposition else has_start,
         has_end_gcode=has_end,
         first_deposition=first_deposition,
@@ -1537,6 +1607,7 @@ def _parse_gcode_text(
         slicer_config=dict(slicer_cfg),
         invalid_density_slots=invalid_used,
         ambiguous_invalid_density=ambiguous_invalid_density,
+        unresolved_deposition=unresolved_deposition,
         flush_mm=round(flush_e, 2),
         prime_tower_mm=round(prime_e, 2),
         brim_segments=tuple(brim_segs),
@@ -1751,7 +1822,7 @@ def parse_gcode(path: str | Path, *, max_segments: int = 1_000_000, plate: int |
 
     return GcodeAnalysis(
         source=p.name,
-        filament_g=round(sum(fil_vals), 2) if fil_vals and not (invalid_used or ambiguous_invalid_density) else None,
+        filament_g=round(sum(fil_vals), 2) if fil_vals and not any(pl._mass_unavailable for pl in plates) else None,
         invalid_density_slots=invalid_used,
         ambiguous_invalid_density=ambiguous_invalid_density,
         print_time_s=round(sum(time_vals), 1) if time_vals else None,
