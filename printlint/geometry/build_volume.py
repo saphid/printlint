@@ -12,6 +12,7 @@ import math
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
+from io import BytesIO
 from itertools import chain, combinations
 from typing import Any, Literal
 
@@ -21,7 +22,10 @@ import trimesh
 
 from .io_3mf import MAX_MESH_FACES, _get_cap
 
-_MAX_BYTES = 16 * 1024
+# Bump when the placement algorithm or transform convention changes. Package
+# versions alone do not identify a solver across development builds.
+SOLVER_REVISION = "build-volume-1"
+MAX_VOLUME_BYTES = 16 * 1024
 _MAX_MM = 1_000_000
 _MAX_CORNERS = 128
 _MAX_HULL = 256
@@ -31,7 +35,7 @@ _Point = tuple[float, float]
 _Polygon = tuple[_Point, ...]
 _Pair = tuple[int, int]
 _Grid = list[_Pair]
-_Mode = Literal["fixed", "translate", "yaw"]
+Mode = Literal["fixed", "translate", "yaw"]
 
 
 @dataclass(frozen=True)
@@ -149,10 +153,10 @@ class BuildVolume:
     footprint: _Disk | _Polygon
 
     def __init__(self, definition: str | bytes):
-        if not isinstance(definition, (str, bytes)) or len(definition) > _MAX_BYTES:
+        if not isinstance(definition, (str, bytes)) or len(definition) > MAX_VOLUME_BYTES:
             raise ValueError("Supply at most 16 KiB of UTF-8 JSON.")
         raw = definition.encode() if isinstance(definition, str) else definition
-        if len(raw) > _MAX_BYTES:
+        if len(raw) > MAX_VOLUME_BYTES:
             raise ValueError("Supply at most 16 KiB of UTF-8 JSON.")
         try:
             data = json.loads(raw.decode(), object_pairs_hook=_unique, parse_float=Decimal)
@@ -179,7 +183,7 @@ class BuildVolume:
     def sha256(self) -> str:
         return hashlib.sha256(self.to_json().encode()).hexdigest()
 
-    def place(self, mesh: trimesh.Trimesh, *, mode: _Mode) -> Placement:
+    def place(self, mesh: trimesh.Trimesh, *, mode: Mode) -> Placement:
         """Check as supplied, allow XY translation, or also search yaw. Never reseat."""
         if not isinstance(mode, str) or mode not in ("fixed", "translate", "yaw"):
             raise ValueError("Choose fixed, translate or yaw.")
@@ -233,6 +237,23 @@ class BuildVolume:
 
 def _face_limit() -> int:
     return min(MAX_MESH_FACES, _get_cap("MAX_MESH_FACES"))
+
+
+def load_print_stl(data: bytes) -> trimesh.Trimesh:
+    """Read the binary STL emitted by a project, retaining every vertex occurrence.
+
+    Merging even near-coincident vertices can erase an out-of-bounds point.
+    Check the fixed-width triangle count before allocating any mesh arrays.
+    """
+    if not isinstance(data, bytes) or len(data) > _get_cap("MAX_MESH_BYTES"):
+        raise ValueError("Expected binary STL bytes within the mesh size cap.")
+    count = int.from_bytes(data[80:84], "little")
+    if not 1 <= count <= _face_limit() or len(data) != 84 + 50 * count:
+        raise ValueError("Invalid binary STL length or face count exceeds the limit.")
+    mesh = trimesh.load_mesh(BytesIO(data), file_type="stl", process=False)
+    if len(mesh.faces) != count or len(_vertices(mesh)) != 3 * count:
+        raise ValueError("Cannot confirm all original STL vertices.")
+    return mesh
 
 
 def _check_vertices(vertices: np.ndarray) -> None:
@@ -424,7 +445,7 @@ def _width2(points: _Grid, a: _Pair, b: _Pair) -> Fraction:
     return Fraction((max(projection) - min(projection)) ** 2, nx * nx + ny * ny)
 
 
-def _obstruction(shape: _Polygon, inset: float, xy: np.ndarray, mode: _Mode) -> str | None:
+def _obstruction(shape: _Polygon, inset: float, xy: np.ndarray, mode: Mode) -> str | None:
     """Only exact, necessary conditions may rule out every allowed transform."""
     points = [(float(x), float(y)) for x, y in xy]
     grid = _grid([(inset, 0), *points, *shape])
