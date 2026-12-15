@@ -1,0 +1,7 @@
+title = "Lid stop"
+request = "Keep the stop within the 6 mm space under the cover."
+archetype = "structural"
+
+[[probes]]
+type = "dims"
+max_z_mm = 6.0

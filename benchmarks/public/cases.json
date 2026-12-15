@@ -1,0 +1,38 @@
+{
+  "id": "functional-public-v1",
+  "source": "Original synthetic solids, assembly poses and toolpath excerpts authored for this benchmark. Dimensions in mm. MIT.",
+  "physical_status": "untested",
+  "pairs": [
+    {
+      "risk": "fit",
+      "requirement": "The lid stop must fit beneath a cover 6 mm above its base.",
+      "brief": "stop/brief.toml",
+      "defect": {"input": "stop/high.obj", "basis": "4 + 2.4 = 6.4 mm, 0.4 mm too tall"},
+      "control": {"input": "stop/low.obj", "basis": "4 + 1.6 = 5.6 mm, 0.4 mm spare"}
+    },
+    {
+      "risk": "assembly",
+      "requirement": "A 12 mm slider seated at X = 0.5 must not intersect either guide rail.",
+      "defect": {"input": "guide/tight", "basis": "Right rail starts at 11.5. Overlap is (12.5 - 11.5) x 20 x 4 = 80 mm^3"},
+      "control": {"input": "guide/clear", "basis": "Rail faces at 0 and 13 leave 0.5 mm on each side"}
+    },
+    {
+      "risk": "layer_loss",
+      "requirement": "A 1.2 mm square collar needs six complete perimeters at 0.2 mm intervals.",
+      "defect": {"input": "collar/gap.gcode", "basis": "No deposition at Z = 0.6 or 0.8 between the 0.4 and 1.0 mm loops"},
+      "control": {"input": "collar/full.gcode", "basis": "One closed loop at each Z = 0.2, 0.4, 0.6, 0.8, 1.0, 1.2"}
+    },
+    {
+      "risk": "local_wall",
+      "requirement": "The 6 mm locating rib alone must be at least 1.2 mm thick throughout its 2 mm rise.",
+      "defect": {"input": "rib/narrow.obj", "basis": "Y span 15.4 - 14.6 = 0.8 mm"},
+      "control": {"input": "rib/wide.obj", "basis": "Y span 15.8 - 14.2 = 1.6 mm"}
+    },
+    {
+      "risk": "material",
+      "requirement": "The single-material shim file must declare PLA for the specified PLA job.",
+      "defect": {"input": "shim/petg.gcode", "basis": "Declared PETG differs from requested PLA"},
+      "control": {"input": "shim/pla.gcode", "basis": "Declared PLA matches requested PLA"}
+    }
+  ]
+}

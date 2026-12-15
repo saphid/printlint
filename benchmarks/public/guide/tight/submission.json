@@ -1,0 +1,11 @@
+{
+  "parts": [
+    {"file": "rail.obj", "quantity": 2},
+    {"file": "slider.obj"}
+  ],
+  "assembly_instances": [
+    {"file": "rail.obj", "translate_mm": [-4, 0, 0]},
+    {"file": "rail.obj", "translate_mm": [11.5, 0, 0]},
+    {"file": "slider.obj", "translate_mm": [0.5, 5, 0]}
+  ]
+}
