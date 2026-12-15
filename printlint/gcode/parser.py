@@ -61,6 +61,7 @@ _LABEL_ID_RE = re.compile(r"^;\s*start printing object, unique label id:\s*(\d+)
 _STOP_PRINTING_OBJ_RE = re.compile(r"^;\s*stop\s+printing\s+object\b", re.IGNORECASE)
 _FLUSH_MARKER_RE = re.compile(r"^;\s*FLUSH_(START|END)\s*$", re.IGNORECASE)
 _FEATURE_PREFIXES = (";TYPE:", "; FEATURE:", ";FEATURE:")
+_STARTUP_LABELS = ("custom", "purge", "prime")
 _PRINT_START = ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END")
 _MACHINE_START = ("START_GCODE", "MACHINE_START", "MACHINE_START_GCODE")
 _MACHINE_END = ("END_GCODE", "MACHINE_END", "MACHINE_END_GCODE", "EXECUTABLE_BLOCK_END")
@@ -743,6 +744,7 @@ def _parse_gcode_text(
     bed_target: float | None = None
     nozzle_temp: float | None = None
     bed_temp: float | None = None
+    targets_in_start_block: bool | None = None
     tools = _ToolSelection()
     unresolved_deposition: tuple[str, int] | None = None
     unresolved_startup: tuple[str, int] | None = None
@@ -753,6 +755,7 @@ def _parse_gcode_text(
     first_in_start_block = False
     spiral_vase = False
     in_start_block = False
+    executable_preamble = False
     saw_model_marker = False
     saw_preamble = False
     saw_layer_metadata = False
@@ -827,9 +830,9 @@ def _parse_gcode_text(
         nonlocal in_start_block, saw_model_marker
         in_start_block = False
         saw_model_marker = True
-        # A shutdown Custom label can outlast the block it describes. The next
-        # object or layer may start printing before its first wall label arrives.
-        if feature_label_low == "custom":
+        # The first move can precede its wall label. Retire startup labels
+        # here, including a stale Custom label when a print resumes.
+        if startup_label or feature_label_low == "custom":
             _reset_feature()
 
     def _in_marker_layer(zv: float) -> bool:
@@ -966,7 +969,7 @@ def _parse_gcode_text(
                 feature_label_low = low_lbl
                 if pending_wall and (feature != "model" or not re.search(r"\b(?:perimeter|wall)\b", low_lbl)):
                     pending_wall = False
-                startup_label = not saw_model_marker and low_lbl in ("custom", "purge", "prime")
+                startup_label = not saw_model_marker and low_lbl in _STARTUP_LABELS
                 last_startup = None
                 corner_leg = None
                 confirmed_return = False
@@ -1002,11 +1005,12 @@ def _parse_gcode_text(
                 marker_h = h_val if h_val > 0.0 else None
             elif marker in _PRINT_START:
                 has_start = True
-                if marker == "MACHINE_START_GCODE_END" or in_start_block or startup_label or saw_model_marker:
-                    _begin_model_block()
-                else:
-                    # The initial executable block may begin with a Custom nozzle-load line.
+                if marker == "EXECUTABLE_BLOCK_START" and startup_only and not (in_start_block or startup_label or saw_model_marker):
+                    # An unlabelled wall is enough to rule out an initial nozzle load.
+                    executable_preamble = True
                     saw_preamble = True
+                else:
+                    _begin_model_block()
             elif marker in _MACHINE_START:
                 pending_wall = False
                 has_start = True
@@ -1014,7 +1018,15 @@ def _parse_gcode_text(
             elif marker in _MACHINE_END:
                 pending_wall = False
                 has_end = True
-                # A shutdown comment does not make subsequent deposition a startup purge.
+                # End only the paired startup feature. An executable block may
+                # also span the entire print and end with a real shutdown purge.
+                closes_executable = executable_preamble and marker == "EXECUTABLE_BLOCK_END"
+                ends_startup = in_start_block or (closes_executable and not saw_model_marker)
+                if ends_startup and feature_label_low in _STARTUP_LABELS:
+                    _reset_feature()
+                    saw_preamble = True
+                if closes_executable:
+                    executable_preamble = False
                 in_start_block = False
             continue
 
@@ -1188,9 +1200,7 @@ def _parse_gcode_text(
                 pending_object = False
             depositing = (nz > 0.0 or nz < -0.5) and (has_xy or (not recovering and abs(dz) > _MOTION_EPS))
             lateral = depositing and has_xy
-            if lateral and startup_label and saw_model_marker:
-                _reset_feature()
-            elif lateral and startup_label and not in_start_block:
+            if lateral and startup_label and not in_start_block:
                 # Compare actual lateral strokes. Resets, Z hops and stationary
                 # unretractions between them can occur in either order.
                 flat = abs(dz) <= _MOTION_EPS
@@ -1286,6 +1296,16 @@ def _parse_gcode_text(
                         np_overflow = True
 
             if depositing:
+                # Capture at the physical move, including excess extrusion on a
+                # Z return with no XY segment. Only startup targets are provisional.
+                if (
+                    nz > 0 and feature != "brim"
+                    and (targets_in_start_block is None or (targets_in_start_block and not in_start_block))
+                ):
+                    active = tools.active
+                    nozzle_temp = nozzle_targets.get(active) if active is not None else None
+                    bed_temp = bed_target
+                    targets_in_start_block = in_start_block
                 if tools.unresolved is None:
                     if not in_start_block:
                         depositing_tools.add(tools.last_explicit)
@@ -1332,9 +1352,6 @@ def _parse_gcode_text(
                         if nz > 0:
                             if first_deposition is None or (seg_in_model and first_in_start_block):
                                 first_deposition = ToolpathSegment(nz, sx0, sy0, sx1, sy1, feature, seg_in_model, role)
-                                active = tools.active
-                                nozzle_temp = nozzle_targets.get(active) if active is not None else None
-                                bed_temp = bed_target
                                 started_before_deposition = has_start
                                 first_in_start_block = in_start_block
                             has_end = False
