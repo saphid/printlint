@@ -3,7 +3,7 @@
 printlint checks a 3D model before you print it and tells you what is likely to go wrong: overhangs that will sag without supports, walls too thin for your nozzle, a base with too little contact with the bed, pieces that start in mid-air, and parts too big for your printer. It shows where each problem is on the model, so you can fix it before you waste filament.
 
 - **[Check a file](#try-it)** with the PyPI release (0.7.0). Check a model before slicing or G-code afterwards.
-- **[Make a fitted box or a sliding media case](#create-a-design-from-source)** with a separate install from source. The release has no project commands.
+- **[Make a fitted box or a sliding media case](#create-a-design-from-source)** with the development build (`0.8.0.dev0`). The release has no project commands.
 
 ![printlint result for an example part: a red marker on an overhang that needs support, yellow markers on thin fins that may snap](docs/images/owl-check.png)
 
@@ -18,7 +18,19 @@ On GitHub, choose **Code → Download ZIP** on the main branch. Unzip it and ope
 - **macOS or Linux** — run `python3 -m venv .venv`, then `source .venv/bin/activate`.
 - **Windows PowerShell** — run `py -m venv .venv`, then `.\.venv\Scripts\Activate.ps1`.
 
-Run `python -m pip install .` (include the dot). In the same terminal, move to an empty folder outside the source tree. Both builds report 0.7.0, so check that `printlint --help` lists `project` and `handoff` before you continue.
+Run `python -m pip install .` (include the dot). Keep this terminal open and move to an empty folder **outside the source tree** so Python uses your installation. Run the [offline installation check](#check-your-installation) before you start.
+
+### Check your installation
+
+```sh
+python -m printlint.doctor
+```
+
+Look for `0.8.0.dev0` on the first line and `project`, `handoff` and `folio-return` under **CLI commands**. Earlier source copies also said `0.7.0`, so use the listed commands and tools to tell what you can do. If the shell finds a different copy, use `python -m printlint` in place of `printlint`, including `python -m printlint mcp`. For an already connected assistant, check its own `tools/list`.
+
+The check runs locally. It tries Tk on a local desktop and looks for optional STEP packages and slicers for filament estimates. It sends nothing and runs no slicer. Detection alone cannot verify a particular slicing preset. Missing optional components are tips. An installation error gives a named error and exit code 1. Add `--json` for a machine-readable report including rule IDs.
+
+**No doctor module, or trouble importing printlint?** PyPI 0.7.0 predates this check. In the source folder, keep the virtual environment you want to check active and run `python -I printlint/doctor.py`. This uses the check from the folder and inspects the environment's installation, even if it is the public release. Without a source copy, use `printlint --version` and `printlint --help` to see the installed commands.
 
 ### Make a box with a fitted lid
 
@@ -121,7 +133,7 @@ To check a file with the released package, type commands in a terminal window (P
 
 </details>
 
-Check it worked with `printlint --version`. To update later: `pipx upgrade printlint` (or `py -m pip install --upgrade printlint` on Windows).
+Check it worked with `printlint --version`. To update the public release later, use `pipx upgrade printlint` (or `py -m pip install --upgrade printlint` on Windows). For project commands or the editor, use the [separate source install](#create-a-design-from-source).
 
 **2. Check a model.** Type `printlint check`, then a space, then drag your STL file into the terminal window (this types its full path for you), then add your printer:
 
@@ -405,6 +417,8 @@ Parametric CAD agents can pair **SolidCraft MCP** (authoring, parameter updates,
 
 [`skills/printlint/`](skills/printlint/SKILL.md) is an [Agent Skills](https://agentskills.io/specification) folder that tells an agent when and how to run `printlint` (check before export/print and after slicing, read tiers and `hint`s, iterate until exit code 0). The same folder works in [Hermes Agent](https://hermes-agent.nousresearch.com/docs/user-guide/features/skills), Claude Code and Codex. Install the CLI first (`pip install "printlint==0.7.0"`, see [Install](#install)), then install the skill pinned to the same release tag (v0.5.1 is the first release that ships it). Read the skill before you install it.
 
+For development features, use the reviewed `skills/printlint` folder from the same source copy you installed. Point the assistant at that environment's executable, restart the connection and compare `tools/list` with [the local check](#check-your-installation). The public commands below stay pinned to v0.7.0.
+
 **Hermes Agent** — install from the tag-pinned URL. Hermes security-scans the bundle; recent Hermes versions also fetch the linked `references/` file, while older ones install `SKILL.md` only (for those, use the checkout route below and point `skills.external_dirs` at `~/.agents/skills`):
 
 ```sh
@@ -450,6 +464,8 @@ skills:
 ## Contributing
 
 ### Install from Source
+
+For a local install, [activate a fresh environment](#create-a-design-from-source) and run `python -m pip install .` from the folder with `pyproject.toml`. You can also give pip a local wheel or source archive. Installing the development wheel directly upgrades 0.7.0. To refresh a wheel with the **same** development version, use `python -m pip install --force-reinstall --no-deps printlint-0.8.0.dev0-py3-none-any.whl` if its dependencies are already installed. To return to the public release in that environment, run `python -m pip install "printlint==0.7.0"`.
 
 ```sh
 # Install the pinned release from GitHub (file checks, no project commands):
