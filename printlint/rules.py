@@ -886,8 +886,9 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
 
 @rule("P006", tier=2, severity="error", scope="profile")
 def min_wall(ctx: Context) -> Iterator[Finding]:
-    """Opposing-wall thickness meets min_wall_mm (< 2% thin surface, corner-filtered)."""
+    """Limit thin area samples to 2%. Warn on local walls below both min_wall_mm and two nominal line widths."""
     lim = ctx.profile.min_wall_mm
+    warn_below = min(lim, round(2 * ctx.profile.line_width_mm, 3))
     sev = "warning" if ctx.brief.mode == "advisory" else "error"
     for f in ctx.meshes:
         for label, m in eval_targets(ctx, f):
@@ -899,7 +900,7 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
                 )
                 continue
             rep = analyze_wall_thickness(m, lim)
-            if rep.samples == 0:
+            if rep.samples == 0 or rep.min_thickness_mm is None or rep.thinnest_location is None:
                 yield Finding(
                     "P006", False, "wall thickness unmeasured (0 valid opposing-wall samples)", label, severity=sev, tier=2,
                     hint={"samples": 0, "required_mm": lim},
@@ -907,47 +908,81 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
                     fix=f"Check the model's units and measure its walls in CAD against the {lim:g} mm minimum, then re-export and recheck.",
                 )
                 continue
+
             ok = rep.thin_fraction <= 0.02
-            p006_hint: dict[str, Any] | None = None
-            if not ok and rep.min_thickness_mm is not None and rep.thinnest_location is not None:
-                msg = (
-                    f"{rep.thin_fraction:.1%} of surface thinner than {lim} mm "
-                    f"(min {rep.min_thickness_mm:.2f} mm at {list(rep.thinnest_location)})"
-                )
-                loc = rep.thinnest_location
-            else:
-                min_note = f" (min {rep.min_thickness_mm:.2f} mm)" if rep.min_thickness_mm is not None else ""
-                msg = f"{rep.thin_fraction:.1%} of surface thinner than {lim} mm{min_note}"
-                loc = None
+            patch = rep.local_patch
+            local_warning = ok and patch is not None and patch.max_thickness_mm < warn_below
+            loc = None if ok else rep.thinnest_location
+            at = f" at {list(loc)}" if loc else ""
+            # Unchanged checks must still match saved design reports byte for byte.
+            msg = f"{rep.thin_fraction:.1%} of surface thinner than {lim} mm (min {rep.min_thickness_mm:.2f} mm{at})"
+            p006_hint: dict[str, Any] = {}
             p006_plain = p006_fix = None
             if not ok:
-                thinnest = f"; the thinnest is {mm(rep.min_thickness_mm)}" if rep.min_thickness_mm is not None else ""
-                at = f", {where(rep.thinnest_location, *m.bounds)}" if rep.thinnest_location is not None else ""
                 p006_plain = (
-                    f"{rep.thin_fraction:.0%} of the surface is thinner than the profile minimum of {lim:g} mm{thinnest}{at}."
+                    f"{rep.thin_fraction:.0%} of the surface is thinner than the profile minimum of {lim:g} mm"
+                    f"; the thinnest is {mm(rep.min_thickness_mm)}, {where(loc, *m.bounds)}."
                 )
                 p006_fix = f"Thicken these walls to at least {lim:g} mm in the model, then export and check again."
-            if not ok and rep.min_thickness_mm is not None:
-                p006_hint = {
-                    "min_thickness_mm": round(rep.min_thickness_mm, 3),
-                    "required_mm": lim,
-                    "deficit_mm": round(max(0.0, lim - rep.min_thickness_mm), 3),
-                    "location": list(rep.thinnest_location) if rep.thinnest_location else None,
-                }
+                p006_hint.update(
+                    min_thickness_mm=rep.min_thickness_mm, required_mm=lim,
+                    deficit_mm=round(max(0.0, lim - rep.min_thickness_mm), 3), location=list(rep.thinnest_location),
+                )
+
+            # The targeted rays have no area weight. Keep them out of both
+            # the fraction and its verdict, even when they find a thinner wall.
+            evidence: dict[str, Any] = {}
+            if patch is not None or rep.local_limited:
+                msg = (
+                    f"{rep.thin_fraction:.1%} of {rep.samples} area samples below {lim:g} mm "
+                    f"(sample minimum {rep.min_thickness_mm:g} mm{at})"
+                )
+                evidence.update(
+                    faces_sampled=rep.local_faces, total_faces=len(m.faces), budget_limited=rep.local_limited,
+                    required_mm=lim, warning_below_mm=warn_below,
+                )
+                if patch is not None:
+                    evidence.update(
+                        location=list(patch.location), opposite_location=list(patch.opposite_location),
+                        min_thickness_mm=patch.min_thickness_mm, max_thickness_mm=patch.max_thickness_mm,
+                        radius_mm=patch.radius_mm, samples=patch.samples,
+                    )
+                    msg += f", local sample {patch.min_thickness_mm:g} mm at {list(patch.location)}"
+                if rep.local_limited:
+                    msg += ", local search limited by probe budget"
+                if not local_warning:
+                    p006_hint["local_wall"] = evidence
+                if not ok:
+                    p006_plain = (
+                        f"{rep.thin_fraction:.0%} of the area samples are thinner than the profile minimum of {lim:g} mm. "
+                        f"The shortest of these measures {mm(rep.min_thickness_mm)}, {where(loc, *m.bounds)}."
+                    )
             yield Finding(
-                "P006",
-                ok,
-                msg,
-                label,
-                round(rep.thin_fraction, 4),
-                0.02,
-                severity=sev,
-                tier=2,
-                location=loc,
-                hint=p006_hint,
-                plain=p006_plain,
-                fix=p006_fix,
+                "P006", ok, msg, label, round(rep.thin_fraction, 4), 0.02,
+                severity=sev, tier=2, location=loc, hint=p006_hint or None, plain=p006_plain, fix=p006_fix,
             )
+            if local_warning and patch is not None:
+                yield Finding(
+                    "P006", False,
+                    f"{patch.samples} nearby measurements below {warn_below:g} mm. Shortest local sample "
+                    f"{patch.min_thickness_mm:g} mm from {list(patch.location)} to {list(patch.opposite_location)}.",
+                    label, severity="warning", tier=2, location=patch.location,
+                    hint={
+                        "min_thickness_mm": patch.min_thickness_mm,
+                        "required_mm": lim,
+                        "deficit_mm": round(lim - patch.min_thickness_mm, 3),
+                        "location": list(patch.location),
+                        "local_wall": evidence,
+                    },
+                    plain=(
+                        f"A local wall measures about {mm(patch.min_thickness_mm)}, below the {lim:g} mm profile minimum, "
+                        f"{where(patch.location, *m.bounds)}."
+                    ),
+                    fix=(
+                        f"Check this spot in CAD and the sliced paths. If the wall is too thin, thicken it to at least {lim:g} mm "
+                        "and check again."
+                    ),
+                )
 
 
 @rule("P007", tier=1, severity="error", scope="universal")
