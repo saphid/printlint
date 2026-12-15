@@ -76,6 +76,96 @@ It cannot establish other motions, retention, strength, manufacturing
 tolerances or physical assembly. Use `sweep_clearance` for the existing
 sampled motion check of a printed part.
 
+## Check whether a printed part can slide out
+
+The [half-lap example](../examples/motion) has a runner that lines up with
+an anchor. It can still slide right off. Compare the same assembly before
+and after fitting the stop at instance 2.
+
+```sh
+printlint check examples/motion --brief examples/motion/lap.toml --strict --details
+printlint check examples/motion --brief examples/motion/stopped.toml --strict --json
+```
+
+The first command exits 1. Runner 1 slides 14 mm along +Y and clears
+anchor 0 by 6 mm, contradicting the request to stop it. The second exits
+0. With the stop installed, the runner hits it between 1 and 11 mm even
+though both end positions are clear. At 6 mm of travel the solids share
+48 mm³ around (15, 10, 6) mm. A separate check confirms removal along −Y.
+
+```toml
+[[probes]]
+type = "assembly_motion"
+moving_instance = 1
+fixed_instances = [0, 2]
+translate_mm = [0, 14, 0]
+intent = "retain"
+```
+
+Choose zero-based indices from `assembly_instances` in `submission.json`.
+Select one moving copy and list each already installed obstacle once.
+Omit `role` in the probe. Give the parts roles in the manifest and match
+each selected file's quantity with distinct placements. Other copies of
+the same file stay out of this check unless listed. The probe uses the
+actual posed meshes, including openings and hooks. Give one nonzero X,
+Y or Z displacement in assembly millimetres. Poses can use quarter turns
+about X, Y and Z. Orientation stays fixed along the path.
+
+| Intent | What passes |
+|---|---|
+| `travel` | The full stroke is clear. The part may still be inside the assembly. |
+| `remove` | The stroke is clear and the entire moving part passes beyond every selected member along the specified direction. |
+| `retain` | A selected member obstructs this path after a valid start. A clear exit contradicts this requirement. |
+
+The check includes both ends and permits exact contact. Any positive
+overlap between the moving part and a selected member at the start
+fails all three intents. Check the installed members' fit with one
+another separately. For an exit, the moving part's trailing coordinate
+along the signed direction must go from at
+or behind the furthest fixed coordinate to strictly beyond it. The final
+difference is `exit_margin_mm`. A zero or negative margin after clear travel
+leaves both removal and retention unresolved. Extend the path to test them.
+A part already beyond the plane gives an inconclusive result.
+
+For example, the Folio lid slides 100 mm along −X without interference.
+It is still 7.5 mm short of passing the tray, and lifting it 1 mm there
+hits the hooks. A 110.5 mm slide along −X clears the tray by 3 mm. That
+same path passes `remove` and fails `retain`. No such requirement applies
+unless you add the probe.
+
+In `--json` or MCP `printlint_check`, read each `assembly_motion` finding's
+`hint.status` (`clear_exit`, `clear_short`, `blocked`, `initial_overlap` or
+`inconclusive`). Compare the requested `travel_mm` with `clear_travel_mm`,
+the distance before the first obstruction from a valid start.
+Each entry in `hint.blockers` identifies one copy and its
+first positive `interval_mm`. The flags `include_start` and `include_end`
+refer to those two bounds. `point_mm` lies inside both parts at
+`witness_travel_mm`. If rounding would lose the witness, use the fraction
+strings in `exact_witness`. The finding's `location` and `value`, when
+available, describe the first blocker's point and instantaneous overlap
+in mm³. Later blockers describe the requested path even if an earlier
+stop prevents reaching them.
+
+The optional `joining_method` records a short description such as
+`"adhesive"`. It is untested and cannot change the result. Neither
+hardware inventory nor A002 proximity establishes retention. A blocked
+path establishes geometric interference only in that direction. Other
+paths, simultaneous motions, friction, flex, loads, wear, manufacturing
+variation and safe transport are outside this check.
+
+Use closed, consistently oriented solids. The check works on parsed
+binary coordinates with no clearance tolerance. Write displacement
+and pose numbers that round-trip through a double without changing
+their decimal value. Limits are 16 motion probes per brief,
+256 placements per assembly, and 20,000 selected
+triangles per path counting copies. A path also has limits of 2 million
+projected edge pairs, 16,384 projection cuts, 100,000 combined edge,
+surface and interval operations, 8,192 overlapping cells, 128 fractional
+bits for inputs and 10 CPU seconds for the geometry sweep. Unsupported
+or exhausted checks fail with an input error or inconclusive finding.
+Use `sweep_clearance` for sampled motion with rotation and `insertion_path`
+for the separate held box.
+
 ## Check screw seating at two joints
 
 For the [VESA adapter](../examples/briefs/vesa_adapter_plate.toml), use one

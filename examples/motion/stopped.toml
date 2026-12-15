@@ -1,0 +1,20 @@
+title = "Half-lap with a stop"
+archetype = "structural"
+request = "The installed stop must block positive Y travel and allow removal in negative Y."
+
+[budget]
+max_pieces = 3
+
+[[probes]]
+type = "assembly_motion"
+moving_instance = 1
+fixed_instances = [0, 2]
+translate_mm = [0, 14, 0]
+intent = "retain"
+
+[[probes]]
+type = "assembly_motion"
+moving_instance = 1
+fixed_instances = [0, 2]
+translate_mm = [0, -14, 0]
+intent = "remove"

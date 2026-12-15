@@ -1,0 +1,12 @@
+{
+  "parts": [
+    {"file": "anchor.obj", "role": "anchor"},
+    {"file": "runner.obj", "role": "runner"},
+    {"file": "stop.obj", "role": "stop"}
+  ],
+  "assembly_instances": [
+    {"file": "anchor.obj"},
+    {"file": "runner.obj", "rotate_deg": [0, 180, 0], "translate_mm": [34, 0, 8]},
+    {"file": "stop.obj", "translate_mm": [10, 9, 0]}
+  ]
+}

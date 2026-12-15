@@ -85,7 +85,8 @@ def _parse_vec3(val: Any, where: str) -> tuple[float, float, float]:
     for x in val:
         if isinstance(x, bool) or not isinstance(x, (int, float)) or not -sys.float_info.max <= x <= sys.float_info.max:
             raise SpecError(f"{where}: non-numeric or non-finite value {x!r}")
-        out.append(float(x))
+        # Preserve the file reader's rounding marker for probes which need it.
+        out.append(x if isinstance(x, float) else float(x))
     return (out[0], out[1], out[2])
 
 
@@ -118,6 +119,7 @@ DEFAULT_CAVITY_TOL_MM = 0.15
 DEFAULT_CLEARANCE_MAX_MM = 2.0
 MAX_SWEEP_STEPS = 50
 MAX_INSERTION_INSTANCES = 256
+MAX_MOTION_PROBES = 16
 
 _PROBE_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "dims": ((), ("min_dims_mm", "max_dims_mm", "min_x_mm", "max_x_mm", "min_y_mm", "max_y_mm", "min_z_mm", "max_z_mm")),
@@ -131,6 +133,7 @@ _PROBE_FIELDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "clearance": ((), ("min_mm", "max_mm", "other_role")),
     "sweep_clearance": ((), ("translate_mm", "rotate_deg", "pivot_mm", "steps", "max_overlap_mm3", "min_clearance_mm", "against_roles")),
     "insertion_path": (("size_mm", "seated_center_mm", "incoming_offset_mm", "already_in_place"), ()),
+    "assembly_motion": (("moving_instance", "fixed_instances", "translate_mm", "intent"), ("joining_method",)),
     "fastener_stack": (("joint", "datum", "stack_mm", "usable_depth_mm", "depth_source"), ("gap_mm", "min_engagement_mm")),
 }
 
@@ -172,6 +175,11 @@ def _check_path_precision(value: float, where: str) -> None:
         raise SpecError(f"{where} is outside the supported coordinate precision")
 
 
+def _instance_index(value: object, where: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < MAX_INSERTION_INSTANCES:
+        raise SpecError(f"{where} must be an assembly instance index from 0 to {MAX_INSERTION_INSTANCES - 1}")
+
+
 def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None = None) -> None:
     """Validate both file-backed probes and probes passed directly to check()."""
     if not isinstance(probe, Probe):
@@ -203,13 +211,28 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
             if not isinstance(value, (list, tuple)) or len(value) not in lengths:
                 raise SpecError(f"{label} must be a list of {'1 or 2' if key == 'pitch_mm' else '3'} numbers")
             for index, item in enumerate(value):
-                _probe_number(item, f"{label}[{index}]")
-                if kind == "insertion_path":
+                _probe_number(item, f"{label}[{index}]", exact=kind == "assembly_motion")
+                if kind in ("insertion_path", "assembly_motion"):
                     _check_path_precision(item, f"{label}[{index}]")
                 if key == "min_dims_mm" and item < 0:
                     raise SpecError(f"{label}[{index}] must be non-negative")
                 if key in ("max_dims_mm", "min_size_mm", "pitch_mm", "size_mm") and item <= 0:
                     raise SpecError(f"{label}[{index}] must be positive")
+        elif key == "moving_instance":
+            _instance_index(value, label)
+        elif key == "fixed_instances":
+            if not isinstance(value, (list, tuple)) or not 0 < len(value) < MAX_INSERTION_INSTANCES:
+                raise SpecError(f"{label} must list 1 to {MAX_INSERTION_INSTANCES - 1} installed instance indices")
+            for index, item in enumerate(value):
+                _instance_index(item, f"{label}[{index}]")
+            if len(set(value)) != len(value):
+                raise SpecError(f"{label} must contain distinct indices")
+        elif key == "intent":
+            if value not in ("travel", "remove", "retain"):
+                raise SpecError(f"{label} must be 'travel', 'remove' or 'retain'")
+        elif key == "joining_method":
+            if not isinstance(value, str) or not 1 <= len(value) <= 120 or value != value.strip() or not value.isprintable():
+                raise SpecError(f"{label} must be 1 to 120 printable characters without surrounding whitespace")
         elif key == "joint":
             _joint_name(value, label)
         elif key == "datum":
@@ -291,6 +314,13 @@ def validate_probe(probe: Probe, where: str, *, min_clearance_mm: float | None =
             raise SpecError(f"{where}: select the screw by 'joint' and omit the printed part 'role'")
         if "min_engagement_mm" in params and Decimal(str(params["min_engagement_mm"])) > Decimal(str(params["usable_depth_mm"])):
             raise SpecError(f"{where}.min_engagement_mm must not exceed usable_depth_mm")
+    elif kind == "assembly_motion":
+        if probe.role is not None:
+            raise SpecError(f"{where}: omit 'role' and select assembly instances by index")
+        if params["moving_instance"] in params["fixed_instances"]:
+            raise SpecError(f"{where}.fixed_instances must exclude the moving_instance")
+        if sum(value != 0 for value in params["translate_mm"]) != 1:
+            raise SpecError(f"{where}.translate_mm must be a non-zero translation along one assembly axis")
     elif kind == "insertion_path":
         if probe.role is not None:
             raise SpecError(f"{where}: omit 'role' for a held item. Select the assembled roles with already_in_place")
@@ -450,7 +480,7 @@ class Brief:
 
     @property
     def requires_assembly(self) -> bool:
-        return any(isinstance(probe, Probe) and probe.type == "insertion_path" for probe in self.probes)
+        return any(isinstance(probe, Probe) and probe.type in ("insertion_path", "assembly_motion") for probe in self.probes)
 
     @property
     def fastener_joints(self) -> frozenset[str]:
@@ -608,6 +638,14 @@ class Instance:
     translate_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     rotate_deg: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
+    def validate_motion_pose(self, index: int) -> None:
+        """A literal must not silently round onto a contact or quarter-turn boundary."""
+        for field_name, values in (("translate_mm", self.translate_mm), ("rotate_deg", self.rotate_deg)):
+            label = f"assembly_instances[{index}].{field_name}"
+            for value in values:
+                _probe_number(value, label, exact=True)
+                _check_path_precision(value, label)
+
 
 @dataclass(frozen=True)
 class Submission:
@@ -706,7 +744,7 @@ def load_submission(
         raw = json.loads(
             mf.read_text(encoding="utf-8"),
             object_pairs_hook=_unique_fields if require_assembly or fastener_joints else None,
-            parse_float=_file_float if fastener_joints else float,
+            parse_float=_file_float if require_assembly or fastener_joints else float,
         )
     except json.JSONDecodeError as e:
         raise SpecError(f"{mf}: malformed JSON: {e}") from e
@@ -738,7 +776,7 @@ def load_submission(
         if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
             raise SpecError(f"{mf}: {fname} quantity must be an integer >= 1")
         if require_assembly and qty > MAX_INSERTION_INSTANCES:
-            raise SpecError(f"{mf}: {fname} quantity exceeds the insertion limit of {MAX_INSERTION_INSTANCES}")
+            raise SpecError(f"{mf}: {fname} quantity exceeds the assembly limit of {MAX_INSERTION_INSTANCES}")
         bodies_explicit = "bodies" in p
         bodies = p.get("bodies", 1)
         if isinstance(bodies, bool) or not isinstance(bodies, int) or bodies < 1:
@@ -774,14 +812,14 @@ def load_submission(
 
     primary_fasteners = sum(f.quantity for f in fastener_objs if f.is_primary)
     hardware_items = sum(f.quantity for f in fastener_objs)
-    if fastener_joints and hardware_items > sys.maxsize:
+    if (require_assembly or fastener_joints) and hardware_items > sys.maxsize:
         raise SpecError(f"{mf}: total fastener quantity exceeds the supported count")
 
     raw_insts = raw.get("assembly_instances", [])
     if not isinstance(raw_insts, list):
         raise SpecError(f"{mf}: 'assembly_instances' must be a list")
     if require_assembly and len(raw_insts) > MAX_INSERTION_INSTANCES:
-        raise SpecError(f"{mf}: insertion supports at most {MAX_INSERTION_INSTANCES} assembly_instances")
+        raise SpecError(f"{mf}: at most {MAX_INSERTION_INSTANCES} assembly_instances are supported")
     instances_list: list[Instance] = []
     for idx, inst in enumerate(raw_insts):
         if not isinstance(inst, dict):
