@@ -123,7 +123,7 @@ def test_find_slicer_checks_the_default_windows_prusaslicer_install(monkeypatch)
     assert slicer.find_slicer("orca") is None
 
 
-def test_slicer_output_in_utf8_does_not_crash_under_a_windows_code_page(tmp_path, monkeypatch):
+def test_slicer_output_in_utf8_does_not_crash_under_a_windows_code_page(tmp_path, monkeypatch, capfd):
     """Slicer stdout is never used; bytes cp1252 cannot decode (e.g. ``Ł`` in a Windows user path) must not abort."""
     from printlint import slicer
     from printlint.profiles import resolve_profile
@@ -134,11 +134,14 @@ def test_slicer_output_in_utf8_does_not_crash_under_a_windows_code_page(tmp_path
         # Stand-in slicer that prints a UTF-8 path, decoded the way Windows does by default (ANSI code page).
         if kwargs.get("text") and "encoding" not in kwargs:
             kwargs["encoding"] = "cp1252"
-        fake = [sys.executable, "-c", "import sys; sys.stdout.buffer.write('C:\\\\Users\\\\\\u0141ukasz\\\\out.gcode\\n'.encode())"]
-        return real_run(fake, **kwargs)
+        code = "import sys; sys.stdout.buffer.write('C:\\\\Users\\\\\\u0141ukasz\\\\out.gcode\\n'.encode()); sys.stderr.write('slicer diagnostic')"
+        proc = real_run([sys.executable, "-c", code], **kwargs)
+        assert proc.stdout is None and proc.stderr is None
+        return proc
 
     monkeypatch.setattr(slicer, "find_slicer", lambda _preferred="auto": ("prusa", "prusa-slicer-console"))
     monkeypatch.setattr(slicer.subprocess, "run", windows_like_run)
     stl = tmp_path / "box.stl"
     trimesh.creation.box(extents=[20, 20, 5]).export(stl)
     assert slicer.slice_stl(stl, resolve_profile("a1")) is None  # no G-code written → no slicer result, no exception
+    assert capfd.readouterr() == ("", "")
