@@ -21,6 +21,7 @@ import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
 
+from ._finding import Finding as Finding
 from .geometry import (
     aabb_distance,
     analyze_overhangs,
@@ -55,23 +56,6 @@ _MAX_CLEARANCE_PAIRS = 200
 _MAX_GAP_TOLERANCE_MM = 1e-4
 
 TIER_LABELS = {1: "T1:math", 2: "T2:slice", 3: "T3:empirical"}
-
-
-@dataclass(frozen=True)
-class Finding:
-    rule: str
-    ok: bool
-    message: str
-    part: str | None = None
-    value: float | None = None
-    limit: float | None = None
-    severity: str = "error"  # "error" | "warning"
-    tier: int = 1
-    location: tuple[float, float, float] | None = None
-    hint: dict[str, Any] | None = field(default=None, hash=False, compare=False)
-    # Plain-language text for people: what is wrong and where (``plain``), and what to do about it (``fix``).
-    plain: str | None = field(default=None, hash=False, compare=False)
-    fix: str | None = field(default=None, hash=False, compare=False)
 
 
 @dataclass(frozen=True)

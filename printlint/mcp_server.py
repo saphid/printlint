@@ -18,17 +18,11 @@ import sys
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import feedback
+from ._feedback_kinds import KINDS
+from ._project_spec import DESCRIPTION, PRESET, unique_fields
 from ._version import __version__
 from .check import Report, check, inspect_target
-from .geometry import face_cap
-from .orient import orient
-from .probes import PROBES
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
-from .project import DESCRIPTION, PRESET, project, unique_fields
-from .project.handoff import handoff
-from .render import load_report_findings, render_with_markers
-from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -283,7 +277,7 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["confusing", "wrong", "install", "idea"], "default": "confusing"},
+                "kind": {"type": "string", "enum": list(KINDS), "default": "confusing"},
                 "message": {"type": "string", "description": "One line, in the user's words, on what happened"},
                 "command": {"type": "string", "description": "The printlint command that was run, if any"},
                 "output": {"type": "string", "description": "The text report (or error) printlint gave, if any"},
@@ -331,7 +325,12 @@ def _opt_int(args: dict[str, Any], key: str) -> int | None:
 
 def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Execute one printlint MCP tool and return a JSON-serializable payload."""
-    with face_cap(_opt_int(args, "max_faces")):
+    max_faces = _opt_int(args, "max_faces")
+    if max_faces is None:
+        return _call_tool(name, args)
+    from .geometry import face_cap
+
+    with face_cap(max_faces):
         return _call_tool(name, args)
 
 
@@ -367,12 +366,19 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         return folio_return(**args)
     if name == "printlint_handoff":
+        from .project.handoff import handoff
+
         return handoff(**args)
     if name == "printlint_project":
+        from .project import project
+
         if any(value is None for value in args.values()):
             raise ValueError("Omit unused project fields instead of sending null.")
         return project(**args)
     if name == "printlint_rules":
+        from .probes import PROBES
+        from .rules import TIER_LABELS, describe_detailed
+
         return {
             "rules": describe_detailed(),
             "probes": [
@@ -408,6 +414,8 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "printlint_feedback":
         return _feedback(args)
     if name == "printlint_render":
+        from .render import load_report_findings, render_with_markers
+
         findings: list[Any] | None = None
         if args.get("annotate") and args.get("from_check"):
             raise ValueError("use either annotate or from_check, not both")
@@ -428,6 +436,8 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             payload["markers"] = drawn
         return payload
     if name == "printlint_orient":
+        from .orient import orient
+
         idx = _opt_int(args, "index")
         return orient(
             args["target"],
@@ -460,6 +470,8 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _feedback(args: dict[str, Any]) -> dict[str, Any]:
+    from . import feedback
+
     kind = args.get("kind") or "confusing"
     if kind not in feedback.KINDS:
         raise ValueError(f"kind must be one of {', '.join(feedback.KINDS)}, got {kind!r}")

@@ -5,14 +5,13 @@ import hashlib
 import subprocess
 from pathlib import Path
 
+from .._project_spec import FILAMENT, MACHINE, PROCESS
+
 ENGINE = Path("/usr/bin/prusa-slicer")
 VERSION = "2.7.2"
 BUNDLE = Path("/usr/share/PrusaSlicer/profiles/PrusaResearch.ini")
 BUNDLE_VERSION = "1.11.12"
 BUNDLE_SHA256 = "1639cc2660a756a630a330d99b77e82f1c03029e3309cb52c779c4c2a253fbcf"
-MACHINE = "Original Prusa MK4 0.4 nozzle"
-PROCESS = "0.20mm QUALITY @MK4 0.4"
-FILAMENT = "Prusament PLA @PG"
 IDENTITY = {
     "printer_model": "MK4",
     "printer_variant": "0.4",

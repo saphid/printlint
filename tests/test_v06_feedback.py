@@ -606,7 +606,7 @@ def test_orient_rejects_non_mesh_targets_and_mcp_survives_tool_bugs(tmp_path, mo
     def boom(*_a, **_k):
         raise RuntimeError("tool bug")
 
-    monkeypatch.setattr(mcp_server, "orient", boom)
+    monkeypatch.setattr("printlint.orient.orient", boom)
     stl = tmp_path / "b.stl"
     _box(10, 10, 10).export(stl)
     resp = mcp_server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "printlint_orient", "arguments": {"target": str(stl)}}})

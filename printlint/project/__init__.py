@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from .._project_spec import DESCRIPTION, PRESET, unique_fields
 from ..assembly import BuildSheet, ChangedInputs, Fit, _locked, _replace, build_sheet
 from ..design import Box, generate, load_design, parse_request
 from ..design.folio import Folio, is_folio_request
@@ -20,9 +21,7 @@ from ..slice import SliceError, _prusa, export_stl
 from ..slice._evidence import verify_output
 from ._page import PAGE_START, next_step, page
 
-PRESET = "mk4-quality-pla"
 SELECTION = {"machine": _prusa.MACHINE, "process": _prusa.PROCESS, "filament": _prusa.FILAMENT}
-DESCRIPTION = f"{_prusa.MACHINE} (non-IS) / {_prusa.PROCESS} / {_prusa.FILAMENT}"
 PARTS = ("body", "lid")
 MAX_PROJECT_FILE_BYTES = 16 * 1024 * 1024
 COMMON_FILES = ("design.json", "brief.toml", "submission.json", "lid.stl", "check.json", "inspect.json", "preview.png", "assembly.md")
@@ -34,13 +33,6 @@ _SIBLING = ("Keep the original folder. From inside it, run `printlint project ..
 RECOVERY = "Cannot confirm this assembly record belongs to the prepared jobs. " + _SIBLING
 STOP_PAGE = (PAGE_START + '<title>Check required</title></head><body><h1>Stop. Project not confirmed.</h1>'
              'Run printlint project . in this directory and resolve any errors before use.</body></html>')
-
-
-def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Duplicate JSON key")
-    return fields
 
 
 def _read(path: Path) -> dict[str, Any]:
