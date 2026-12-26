@@ -271,17 +271,23 @@ def test_rebuild_matches_each_distinct_output_once(tmp_path, outputs, passed, fi
         _block(original)
     parts[0]["file"] = first
     (tmp_path / "submission.json").write_text(json.dumps({"parts": parts}))
+    # Exercise real filesystem matching without importing trimesh in every child.
+    block = trimesh.creation.box((20, 20, 10)).apply_translation((0, 0, 5))
     (tmp_path / "model.py").write_text(
-        "from pathlib import Path\nimport trimesh\n"
-        "block = trimesh.creation.box((20, 20, 10)).apply_translation((0, 0, 5))\n"
-        f"for path in {outputs!r}:\n    Path(path).parent.mkdir(exist_ok=True)\n    block.export(path)\n"
+        "from pathlib import Path\n"
+        f"block = {block.export(file_type='stl')!r}\n"
+        f"for path in {outputs!r}:\n    Path(path).parent.mkdir(exist_ok=True)\n    Path(path).write_bytes(block)\n"
     )
     report = check(tmp_path, do_rebuild=True)
     assert report.metrics["pieces"] == 3
     result = next(row for row in report.findings if row.rule == "M002")
-    assert result.ok is passed
-    if len(outputs) == 1 and outputs[0] in ("left/block.stl", "right/block.stl"):
-        assert ("right/block.stl" if outputs[0] == "left/block.stl" else first) in result.message
+    assert result.ok is passed, result.message
+    if not passed:
+        if "block.stl" in outputs:
+            assert "ambiguous rebuild outputs" in result.message
+        else:
+            missing = "right/block.stl" if "left/block.stl" in outputs else first
+            assert f"rebuild did not produce {missing}" in result.message
 
 
 @pytest.mark.parametrize("linked", ["right/block.stl", "block.stl"])
