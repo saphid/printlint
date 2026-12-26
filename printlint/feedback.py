@@ -27,6 +27,8 @@ from functools import lru_cache, partial
 from pathlib import Path
 from typing import TextIO
 
+from ._feedback_kinds import FIELD_IDS as FIELD_IDS
+from ._feedback_kinds import KINDS, Kind
 from ._version import __version__
 from .plain import _SAFE_ARG_WIN
 
@@ -45,35 +47,6 @@ LAST_CHECK_FILE = "last-check.json"
 HINT_TEXT = "Something unclear or wrong? Run: printlint feedback"
 HINT_ENV = "PRINTLINT_NO_FEEDBACK_HINT"
 CACHE_ENV = "PRINTLINT_CACHE_DIR"
-FIELD_IDS = ("description", "command", "output", "environment")
-
-
-@dataclass(frozen=True)
-class Kind:
-    key: str
-    template: str
-    label: str  # kind label, applied by the form together with "feedback"
-    menu: str  # plain words for the prompt
-    title: str  # default issue title
-    fields: tuple[str, ...]
-
-
-KINDS: dict[str, Kind] = {
-    k.key: k
-    for k in (
-        Kind("confusing", "confusing-output.yml", "confusing-output", "The output was hard to understand", "Confusing output", FIELD_IDS),
-        Kind(
-            "wrong",
-            "wrong-result.yml",
-            "wrong-result",
-            "A result looks wrong (a false alarm, or it missed a problem)",
-            "Wrong result",
-            FIELD_IDS,
-        ),
-        Kind("install", "install-problem.yml", "install-problem", "printlint will not install or run", "Install or run problem", FIELD_IDS),
-        Kind("idea", "idea.yml", "idea", "An idea or a request", "Idea", ("description", "environment")),
-    )
-}
 PRIVACY_NOTE = (
     "Opening the link sends these fields to GitHub, even before sign-in.\n"
     "Only clicking Create on GitHub posts a public issue. You can edit the form there.\n"

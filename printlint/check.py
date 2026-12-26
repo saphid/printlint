@@ -4,34 +4,15 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from .gcode import check_gcode, parse_gcode, validate_plate
-from .geometry import (
-    analyze_overhangs,
-    count_degenerate_faces,
-    find_floating_islands,
-    min_footprint_rect,
-    suggest_print_orientations,
-)
-from .geometry.overhangs import _bed_contact
+from ._finding import Finding
 from .plain import words
-from .probes import rebuild, run_probes
 from .profiles import PrintProfile, resolve_profile
-from .rules import (
-    _ORIENT_FACE_CAP,
-    BED_TOL_MM,
-    Context,
-    Finding,
-    _body_checks,
-    estimate_mass_g,
-    eval_targets,
-    load_scene_meshes,
-    run_rules,
-    scene_manifold_status,
-)
-from .slicer import find_slicer, slice_stl
 from .spec import MODES, Brief, SpecError, is_cad_path, is_gcode_path, load_brief, load_submission
+
+if TYPE_CHECKING:
+    from .rules import Context
 
 
 @dataclass
@@ -124,6 +105,10 @@ def _resolve_effective_profile(
 
 
 def _collect_mesh_metrics(ctx: Context) -> dict[str, Any]:
+    from .geometry import count_degenerate_faces, min_footprint_rect
+    from .geometry.overhangs import _bed_contact
+    from .rules import estimate_mass_g, scene_manifold_status
+
     prof = ctx.profile
     parts_meta: list[dict[str, Any]] = []
     qty_map = {p.file: p.quantity for p in ctx.sub.parts}
@@ -184,6 +169,8 @@ def _check_plate_arg(target: Path, plate: int | None) -> None:
         return
     if not (target.is_file() and is_gcode_path(target)):
         raise SpecError("plate applies only to .gcode / .gcode.3mf targets")
+    from .gcode import validate_plate
+
     validate_plate(target, plate)
 
 
@@ -229,6 +216,8 @@ def check(
     if target.is_file() and is_gcode_path(target):
         if do_rebuild or (brief is not None and brief.probes):
             raise SpecError("CAD probes and --rebuild cannot be evaluated on G-code; check the mesh or CAD submission instead")
+        from .gcode import check_gcode
+
         try:
             findings, analysis = check_gcode(
                 target,
@@ -273,6 +262,9 @@ def check(
             raise  # Invalid stack evidence is an input error, distinct from an unseated screw.
         return Report([Finding("M000", False, str(e), tier=1)])
 
+    from .probes import rebuild, run_probes
+    from .rules import Context, load_scene_meshes, run_rules
+
     meshes, scene_objects, load_errors = load_scene_meshes(sub)
     ctx = Context(
         brief=eff_brief,
@@ -289,6 +281,8 @@ def check(
         msg = f"printlint does not pass .step/.stp files to external slicers (requested '{slicer}'); export .stl/.3mf or use --slicer off"
         return Report([Finding("S000", False, msg, tier=2)])
     elif slicer != "off" and meshes and not has_step_parts:
+        from .slicer import find_slicer, slice_stl
+
         found = find_slicer(slicer)
         if found is None and slicer != "auto":
             return Report([Finding("S000", False, f"requested slicer '{slicer}' is not installed", tier=2)])
@@ -342,7 +336,12 @@ def inspect_target(
         profile_file=profile_file,
     )
     if target.is_file() and is_gcode_path(target):
+        from .gcode import parse_gcode
+
         return {"kind": "gcode", "profile": prof.to_dict(), "gcode": parse_gcode(target, plate=plate).to_metrics()}
+
+    from .geometry import analyze_overhangs, find_floating_islands, suggest_print_orientations
+    from .rules import _ORIENT_FACE_CAP, BED_TOL_MM, Context, _body_checks, eval_targets, load_scene_meshes
 
     sub = load_submission(target, require_manifest=False)
     meshes, scene_objects, load_errors = load_scene_meshes(sub)

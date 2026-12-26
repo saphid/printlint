@@ -10,8 +10,8 @@ import shapely
 from shapely.geometry import LineString, MultiLineString, Polygon
 from shapely.ops import unary_union
 
+from .._finding import Finding
 from ..profiles import PrintProfile
-from ..rules import Finding
 from .metadata import _is_filament_used, _material_family
 from .parser import GcodeAnalysis
 

@@ -14,9 +14,9 @@ from scipy.spatial.distance import cdist
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
+from .._finding import Finding
 from ..plain import mm, num, plural, printer_label, profile_label, where
 from ..profiles import PRINTER_PROFILES, PrintProfile
-from ..rules import Finding
 from .metadata import _material_family, _normalize_printer_model
 from .parser import GcodeAnalysis, ToolpathSegment, _segment_intersects_box, parse_gcode
 from .preflight import run_preflight

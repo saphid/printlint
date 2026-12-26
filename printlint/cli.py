@@ -5,23 +5,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import ExitStack
 from typing import Any, TextIO, cast
 
-from . import feedback
+from ._feedback_kinds import KINDS
+from ._project_spec import DESCRIPTION, PRESET
 from ._version import __version__
 from .check import Report, check, inspect_target
-from .geometry import face_cap
 from .plain import plural, printer_label, profile_label, words
 from .profiles import MATERIAL_PROFILES, PRINTER_PROFILES, parse_bed_spec
-from .project import DESCRIPTION, PRESET, project
-from .project._page import dimensions, estimates
-from .project.handoff import handoff
-from .rules import TIER_LABELS, describe_detailed
 from .spec import SpecError, load_brief
 
 
 def _cmd_rules(as_json: bool) -> int:
     from .probes import PROBES
+    from .rules import TIER_LABELS, describe_detailed
 
     rules = describe_detailed()
     probes = [
@@ -249,7 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
             "With a pipe or no interactive terminal, printlint only prints the link. Your model file is never uploaded."
         ),
     )
-    fb.add_argument("--kind", choices=list(feedback.KINDS), default=None, help="confusing, wrong, install or idea (asked if omitted)")
+    fb.add_argument("--kind", choices=list(KINDS), default=None, help="confusing, wrong, install or idea (asked if omitted)")
     fb.add_argument("-m", "--message", default=None, help="one line on what happened (asked if omitted)")
     fb.add_argument("--last", action="store_true", help="include the last scrubbed text check from the past 24 hours")
     fb.add_argument("--no-open", action="store_true", help="print the preview and link without prompts or a browser")
@@ -273,14 +271,20 @@ def main(argv: list[str] | None = None) -> int:
     _tolerate_narrow_console()
     a = build_parser().parse_args(argv)
     if a.cmd == "check":
+        from . import feedback
+
         feedback.clear_last_check()
     max_faces = getattr(a, "max_faces", None)
     if max_faces is not None and max_faces <= 0:
         print("config error: --max-faces must be a positive integer", file=sys.stderr)
         return 2
-    if a.cmd == "check" and not a.json:
-        return _check_with_record(a, list(sys.argv[1:] if argv is None else argv), max_faces)
-    with face_cap(max_faces):
+    with ExitStack() as stack:
+        if max_faces is not None:
+            from .geometry import face_cap
+
+            stack.enter_context(face_cap(max_faces))
+        if a.cmd == "check" and not a.json:
+            return _check_with_record(a, list(sys.argv[1:] if argv is None else argv))
         return _main(a)
 
 
@@ -299,14 +303,15 @@ class _Recorder:
         return getattr(self._stream, name)
 
 
-def _check_with_record(a: argparse.Namespace, argv: list[str], max_faces: int | None) -> int:
+def _check_with_record(a: argparse.Namespace, argv: list[str]) -> int:
     """Run a human-readable check, save its text for `printlint feedback --last`, and add the feedback hint."""
+    from . import feedback
+
     written: list[str] = []
     real_out = sys.stdout
     sys.stdout = cast(TextIO, _Recorder(real_out, written))
     try:
-        with face_cap(max_faces):
-            code = _main(a)
+        code = _main(a)
     finally:
         sys.stdout = real_out
     text = "".join(written)
@@ -339,6 +344,9 @@ def _cmd_render(args: argparse.Namespace, report: Report | None = None) -> int:
 
 
 def _cmd_project(args: argparse.Namespace) -> int:
+    from .project import project
+    from .project._page import dimensions, estimates
+
     options = vars(args).copy()
     options.pop("cmd")
     options.pop("json")
@@ -387,6 +395,7 @@ def _cmd_project(args: argparse.Namespace) -> int:
 def _main(a: argparse.Namespace) -> int:
 
     if a.cmd == "folio-return":
+        from .project._page import estimates
         from .project.folio_return import describe as describe_plate
         from .project.folio_return import folio_return
 
@@ -414,6 +423,8 @@ def _main(a: argparse.Namespace) -> int:
             print(review["next"], review["limits"])
         return int(review["status"] == "stop")
     if a.cmd == "handoff":
+        from .project.handoff import handoff
+
         try:
             pair = handoff(a.target, a.directory, verify=a.verify)
         except (ValueError, OSError) as error:
@@ -435,6 +446,8 @@ def _main(a: argparse.Namespace) -> int:
 
         return serve_stdio()
     if a.cmd == "feedback":
+        from . import feedback
+
         return feedback.run(a.kind, a.message, a.last, a.no_open, sys.stdout, a.save_output)
     if a.cmd == "render" and not a.from_check:
         return _cmd_render(a)
