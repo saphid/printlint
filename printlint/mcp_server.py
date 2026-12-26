@@ -513,6 +513,10 @@ def _render_image_block(payload: dict[str, Any]) -> dict[str, Any] | None:
     return {"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": "image/png"}
 
 
+# The text block is JSON inside JSON-RPC. Indentation also costs escaped newlines on the wire.
+_compact_json = json.JSONEncoder(separators=(",", ":")).encode
+
+
 def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
     """Process a single JSON-RPC 2.0 MCP message. Returns response dict or None for notifications."""
     method = msg.get("method")
@@ -562,19 +566,19 @@ def handle_message(msg: dict[str, Any]) -> dict[str, Any] | None:
         try:
             payload = call_tool(tool_name, tool_args)
         except (SpecError, ValueError, KeyError, OSError, TypeError) as e:
-            return ok({"content": [{"type": "text", "text": json.dumps({"error": str(e)})}], "isError": True})
+            return ok({"content": [{"type": "text", "text": _compact_json({"error": str(e)})}], "isError": True})
         except Exception as e:  # a tool bug must fail this call, never the stdio server
             detail = f"internal error: {type(e).__name__}: {e}"
-            return ok({"content": [{"type": "text", "text": json.dumps({"error": detail})}], "isError": True})
+            return ok({"content": [{"type": "text", "text": _compact_json({"error": detail})}], "isError": True})
         # Normalise to strict JSON: tuples -> lists, NaN/Infinity -> null (bare tokens would break the JSON-RPC line).
-        payload = json.loads(json.dumps(payload), parse_constant=lambda _c: None)
+        payload = json.loads(_compact_json(payload), parse_constant=lambda _c: None)
         if tool_name == "printlint_render":
             image_block = _render_image_block(payload) if isinstance(payload, dict) else None
-            content: list[dict[str, Any]] = [{"type": "text", "text": json.dumps(payload, indent=2)}]
+            content: list[dict[str, Any]] = [{"type": "text", "text": _compact_json(payload)}]
             if image_block is not None:
                 content.append(image_block)
             return ok({"content": content, "isError": False})
-        result: dict[str, Any] = {"content": [{"type": "text", "text": json.dumps(payload, indent=2)}], "isError": False}
+        result: dict[str, Any] = {"content": [{"type": "text", "text": _compact_json(payload)}], "isError": False}
         if isinstance(payload, dict):
             result["structuredContent"] = payload
         return ok(result)
@@ -618,6 +622,6 @@ def serve_stdio(stdin: TextIO | None = None, stdout: TextIO | None = None) -> in
             else:
                 resp = handle_message(msg)
         if resp is not None:
-            stdout.write(json.dumps(resp) + "\n")
+            stdout.write(_compact_json(resp) + "\n")
             stdout.flush()
     return 0
