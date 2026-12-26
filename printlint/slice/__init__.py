@@ -90,6 +90,21 @@ def export_stl(
 
     Only ``verified`` passed strict readback. Neither status asserts physical readiness.
     """
+    return _export_stl(source, destination, printer=printer, machine=machine, process=process, filament=filament,
+                       timeout_s=timeout_s, fitted_box=False)
+
+
+def _export_stl(
+    source: str | Path,
+    destination: str | Path,
+    *,
+    printer: str,
+    machine: str,
+    process: str,
+    filament: str,
+    fitted_box: bool,
+    timeout_s: float = 120,
+) -> dict[str, Any]:
     try:
         output = Path(destination).absolute()
         if output.exists() or output.is_symlink():
@@ -104,7 +119,7 @@ def export_stl(
             version = _prusa.run_slicer(work, model, timeout_s)
             gcode = work / "job.gcode"
             try:
-                evidence = verify_output(gcode, model)
+                evidence = verify_output(gcode, model, tray=load_mesh_strict(model) if fitted_box else None)
             except SliceError as exc:
                 raise SliceError(f"{Path(source).name}: {exc}") from exc
             profile = resolve_profile(printer, "pla", nozzle_mm=0.4, layer_height_mm=0.2)

@@ -12,11 +12,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from trimesh.exchange.stl import export_stl as encode_stl
+
 from ..assembly import BuildSheet, ChangedInputs, Fit, _locked, _replace, build_sheet
 from ..design import Box, generate, load_design, parse_request
 from ..design.folio import Folio, is_folio_request
 from ..gcode import MAX_GCODE_TOTAL_BYTES
-from ..slice import SliceError, _prusa, export_stl
+from ..geometry import load_mesh_strict
+from ..slice import _export_stl, _prusa
 from ..slice._evidence import verify_output
 from ._page import PAGE_START, next_step, page
 
@@ -136,16 +139,16 @@ def _require_evidence(part: str, job: dict[str, Any], report: dict[str, Any]) ->
         raise ChangedInputs(f"{part}: Mismatched first model heater targets for layer 1. {_SIBLING}")
     geometry = evidence.get("geometry")
     if not isinstance(geometry, dict):
-        raise ChangedInputs("Missing model geometry. Prepare a new revision.")
+        raise ChangedInputs(f"{part}: Missing model geometry. {_SIBLING}")
     angle = geometry.get("footprint_angle_deg")
     if not isinstance(angle, (int, float)) or isinstance(angle, bool) or not -45 <= angle <= 45:
-        raise ChangedInputs("Missing or invalid footprint angle. Prepare a new revision.")
+        raise ChangedInputs(f"{part}: Missing or invalid footprint angle. {_SIBLING}")
     for key, size in (("input_extents_mm", 3), ("model_span_and_top_mm", 3), ("input_uv_mm", 2), ("model_uv_mm", 2)):
         values = geometry.get(key)
         if not isinstance(values, list) or len(values) != size or not all(
             type(value) in (float, int) and 0 < value and math.isfinite(value) for value in values
         ):
-            raise ChangedInputs(f"Missing or invalid model geometry ({key}). Prepare a new revision.")
+            raise ChangedInputs(f"{part}: Missing or invalid model geometry ({key}). {_SIBLING}")
 
 
 def _project_sheet(design: Path, pair: Path, state: dict[str, Any], *, initialize: bool = False,
@@ -192,8 +195,8 @@ def _slice(root: Path, state: dict[str, Any], box: Box) -> None:
         hashes = {}
         for part in PARTS:
             source = f"{part}.stl"
-            manifest = export_stl(design / source, stage / part, printer=box.printer, machine=_prusa.MACHINE,
-                                  process=_prusa.PROCESS, filament=_prusa.FILAMENT)
+            manifest = _export_stl(design / source, stage / part, printer=box.printer, machine=_prusa.MACHINE,
+                                   process=_prusa.PROCESS, filament=_prusa.FILAMENT, fitted_box=True)
             _require_evidence(part, manifest, _read(stage / part / "readback.json"))
             hashes[part] = _hashes(stage / part, JOB_FILES)
             if manifest["input_sha256"] != state["design"][source] or manifest["artifacts"] != {
@@ -245,10 +248,15 @@ def _jobs(root: Path, state: dict[str, Any]) -> dict[str, Any]:
 def _verify_saved_commands(root: Path, jobs: dict[str, Any]) -> None:
     """Older jobs can predate the all-moves check. A broken assembly record must not mask a bad job."""
     for part, job in jobs.items():
-        model = Path(job["manifest"]["input_sha256"] + ".stl")
+        manifest = job["manifest"]
+        model = Path(manifest["input_sha256"] + ".stl")
         try:
-            verify_output(root / job["directory"] / "job.gcode", model)
-        except (OSError, SliceError) as error:
+            tray = load_mesh_strict(root / "design" / f"{part}.stl")
+            prepared = manifest.get("sliced_stl_sha256")
+            if prepared != manifest["input_sha256"] and prepared != hashlib.sha256(encode_stl(tray)).hexdigest():
+                raise ValueError("Cannot confirm the prepared STL for the fitted-box wall check")
+            verify_output(root / job["directory"] / "job.gcode", model, tray=tray)
+        except (OSError, ValueError) as error:
             raise ChangedInputs(f"{part}: {error}. Do not print. {_SIBLING}") from error
 
 

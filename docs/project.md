@@ -71,16 +71,25 @@ command. On resume, repeating it reuses the same intact pair, not a new slice.
 | `vendor-handoff` | Geometry passed, but no matching local preset. Use the STLs externally. |
 | `design-failed` | Strict geometry failed. Stop and revise. |
 | `review-required` | At least one job needs review. Do not print the pair. Inspect the findings and job evidence. |
-| `checked` | Both exported jobs passed strict independent readback. Inspect both previews and the machine setup yourself. This is not print or fit confirmation. |
+| `checked` | Both jobs passed strict readback, heater and fitted-box wall checks. Inspect both previews and the machine setup yourself. This is not print or fit confirmation. |
 
 The page links to each job's toolpath image, readback, preset and manifest.
 It shows commanded temperatures at first model deposition. The exporter checks
 the nozzle and bed targets at every model deposition in both jobs. A mismatch
 even for one move stops preparation and identifies the part and layer.
-Compare the model centerline spans and top Z with the input extents. The
-footprint comparison also measures along the part's own axes. These checks
-cannot establish that every detail survived slicing. Jobs without current
-heater, height and footprint evidence require a new revision.
+The exporter compares centerline spans and top Z with the input extents,
+including the spans along the part's own axes.
+
+For a fitted box the project also checks the outside and cavity face of each
+of the four walls on **every expected open layer**. The body and lid are
+checked separately, both open side up. A gap can leave the overall dimensions
+unchanged. More than 0.10 mm total uncovered length on one face in one layer,
+an empty face or a missing layer stops preparation. The error identifies the
+part, layer and affected face when known. Neither job is offered for download.
+Inspect the [wall check and its limits](slicing.md#fitted-box-wall-coverage)
+before relying on the result. In particular, covered faces do not establish
+that the wall core is filled or that layers will bond.
+
 Only a checked pair gets G-code download links. The manifests retain input,
 config and job hashes, engine identity and estimates. Total time excludes manual
 changeover. A total is unavailable if either part lacks that estimate.
@@ -123,9 +132,10 @@ operator record must match that ID, both job manifests and the design. Do not
 copy a progress file between projects. A review-only pair cannot accept print
 or fit observations.
 
-Each resume, preset reuse or observation rechecks heater commands in both saved
-jobs, including jobs prepared by earlier builds. This needs no slicer installation.
-If a target is wrong or cannot be verified, the command replaces the project
+Each resume, preset reuse or observation rechecks the heater commands and
+wall coverage in the actual saved jobs, including jobs prepared by earlier
+builds. This needs no slicer installation and does not re-slice either part.
+If either job fails or lacks the required evidence, the command replaces the project
 page with a stop notice and removes both download links, even if the observation
 record is also missing or stale. The original jobs, assembly sheet and saved
 observations stay intact. Printed or previously opened pages are still snapshots.

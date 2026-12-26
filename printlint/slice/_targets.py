@@ -8,6 +8,7 @@ from typing import Literal
 from ..gcode import _NUM_RE, _PRINTING_OBJ_RE, _classify_feature
 from ..gcode.parser import _LABEL_ID_RE, _LAYER_Z_MARKER_RE
 from ._prusa import IDENTITY, SliceError
+from ._walls import WallCoverage
 
 _HEATER = re.compile(r"(M104|M109|M140|M190)\s+(?:T0\s+)?([SR])([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:\s+T0)?")
 _OPCODE = re.compile(r"[GMT](?:0|[1-9]\d*)|M862\.[13]")
@@ -33,18 +34,23 @@ class ModelTargets:
     in_model: bool = False
     deposited: bool = False
     _declaration: Literal["selected", "named"] | None = None
+    _label_z: float | None = None
+    walls: WallCoverage | None = None
 
     def marker(self, line: str) -> None:
         # A second semicolon starts a note. It cannot change a layer height
         # or turn a perimeter into a purge.
         field, separator, _ = line[1:].partition(";")
+        marker = field.strip().upper()
+        if self.walls is not None:
+            self.walls.marker(marker)
         if match := _LAYER_Z_MARKER_RE.fullmatch(";" + field):
-            self.z = float(match[1])
+            # Labels locate heater diagnostics but never move the nozzle.
+            self._label_z = float(match[1])
             self.in_model = True
         # Once a layer or object starts, a late startup label cannot hide a move.
         if self.in_model:
             return
-        marker = field.strip().upper()
         if (_LAYER_CHANGE.fullmatch(marker)
                 or (not separator and marker in ("EXECUTABLE_BLOCK_START", "MACHINE_START_GCODE_END"))
                 or _PRINTING_OBJ_RE.match(line) or _LABEL_ID_RE.match(line)):
@@ -53,11 +59,13 @@ class ModelTargets:
             self.in_model = _classify_feature(marker.partition(":")[2].strip()) == "model"
 
     def _location(self, number: int) -> str:
-        layer = self.z / _LAYER_HEIGHT
+        layer = (self.z if self._label_z is None else self._label_z) / _LAYER_HEIGHT
         where = f"layer {max(1, round(layer))}" if self.in_model and math.isfinite(layer) else "layer 1 startup"
         return f"{where}, line {number}"
 
     def command(self, opcode: str, command: str, number: int) -> None:
+        if self.walls is not None:
+            self.walls.command(opcode, command, number)
         if not self.in_model:
             # A closed S0 / A<file> / S-1 just names the object, even after M83.
             # Any other command inside the selection starts the model immediately.
@@ -101,6 +109,7 @@ class ModelTargets:
                 self.y = 0
             if "Z" in axes:
                 self.z = 0
+                self._label_z = None
             return
         params: dict[str, float] = {}
         end = 0
@@ -112,9 +121,10 @@ class ModelTargets:
             end = match.end()
         if args[end:].strip():
             raise SliceError(f"Ambiguous {opcode} motion at {self._location(number)}")
-        previous = self.x, self.y
+        previous = self.x, self.y, self.z
         self.x, self.y = params.get("X", self.x), params.get("Y", self.y)
-        self.z = params.get("Z", self.z)
+        if "Z" in params:
+            self.z, self._label_z = params["Z"], None
         if opcode == "G92" or "E" not in params:
             return
         if not self.relative_e:
@@ -123,7 +133,7 @@ class ModelTargets:
             return
         # A full circle with a center offset deposits despite coincident endpoints.
         arc = opcode in ("G2", "G3") and (params.get("I") or params.get("J"))
-        if previous == (self.x, self.y) and not arc:
+        if previous[:2] == (self.x, self.y) and not arc:
             return
         # This preset purges along X in front of the bed. On the bed, even
         # the first layer and object markers can arrive after deposition.
@@ -139,3 +149,7 @@ class ModelTargets:
                 raise SliceError(f"Unknown {field} at {self._location(number)}: {reason}, expected {expected:g} °C")
             raise SliceError(f"{field} mismatch at {self._location(number)}: expected {expected:g} °C, got {target} °C")
         self.deposited = True
+        # Match the general reader's extrusion threshold for path evidence.
+        # Heater checks above still apply to every positive E.
+        if self.walls is not None and params["E"] > 1e-6:
+            self.walls.deposit(previous, (self.x, self.y, self.z), opcode, params, number)
