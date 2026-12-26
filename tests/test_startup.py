@@ -27,10 +27,14 @@ def test_mcp_discovery_without_site_packages():
         {"id": 3, "method": "tools/call", "params": {"name": "printlint_profiles", "arguments": {}}},
     ]
     stdin = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages)
-    init, tools, profiles = map(json.loads, _stdlib_cli("mcp", stdin=stdin).splitlines())
+    lines = _stdlib_cli("mcp", stdin=stdin).splitlines()
+    init, tools, profiles = map(json.loads, lines)
     assert init["result"]["serverInfo"]["name"] == "printlint"
     assert "printlint_check" in {tool["name"] for tool in tools["result"]["tools"]}
-    assert "p1s" in profiles["result"]["structuredContent"]["printers"]
+    payload = profiles["result"]["structuredContent"]
+    assert "p1s" in payload["printers"]
+    assert profiles["result"]["content"][0]["text"] == json.dumps(payload, separators=(",", ":"))
+    assert lines[2] == json.dumps(profiles, separators=(",", ":"))
 
 
 def test_public_exports_remain_discoverable():
