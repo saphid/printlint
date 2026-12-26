@@ -17,7 +17,7 @@ from printlint.cli import main as cli_main
 from printlint.judge import build_packet, calibration, combined, parse_score
 from printlint.plain import where
 from printlint.profiles import resolve_profile
-from printlint.render import render
+from printlint.render import _rasterize_panel, render
 
 
 def _sample_gcode_with_arcs(
@@ -99,6 +99,25 @@ def test_gcode_3mf_archive_supported(tmp_path):
     rep = check(archive, printer="a1mini", material="pla")
     assert rep.passed, rep.to_dict()
     assert rep.metrics["gcode"]["filament_g"] == 37.4
+
+
+@pytest.mark.parametrize("repeats, extent", [(1, 18.0), (500, 18.0), (1, np.float64(18.125))])
+def test_crossing_faces_keep_first_color_only_at_equal_depth(repeats, extent):
+    # Opposing slopes meet at the center pixel. Both triangles have the same
+    # projected outline and mean depth, but the lighting gives them distinct colors.
+    vertices = [[-4, -3, -2], [4, -3, 2], [0, 5, 0], [-4, -3, 2], [4, -3, -2]]
+    rising, falling = [0, 1, 2], [3, 4, 2]
+
+    def panel(faces):
+        mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+        return _rasterize_panel([(mesh, (1.0, 1.0, 1.0))], (0, 0, 1), (0, 1, 0), np.zeros(3), extent, 40, 40)
+
+    left, right = panel([falling]), panel([rising])
+    assert not np.array_equal(left[19, 19], right[19, 19])
+    for first, second, split in [(rising, falling, 19), (falling, rising, 20)]:
+        actual = panel([first] * repeats + [second] * repeats)
+        np.testing.assert_array_equal(actual[:, :split], left[:, :split])
+        np.testing.assert_array_equal(actual[:, split:], right[:, split:])
 
 
 def test_zbuffered_render_single_multipart_and_gcode(tmp_path):

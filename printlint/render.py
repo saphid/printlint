@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import math
 import unicodedata
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -252,6 +252,23 @@ def _clip_mesh_halfspace(
     return new_V, new_F, all_n.astype(np.float32)
 
 
+def _face_batches(faces: np.ndarray, widths: np.ndarray, heights: np.ndarray) -> Iterator[int | np.ndarray]:
+    """Keep face order and bound the temporary pixel arrays, even for overlapping triangles."""
+    sizes = widths[faces] * heights[faces]
+    ends = np.cumsum(sizes, dtype=np.int64)
+    start = 0
+    while start < len(faces):
+        offset = ends[start] - sizes[start]
+        stop = max(start + 1, int(ends.searchsorted(offset + 32768, side="right")))
+        batch = faces[start:stop]
+        # Broad faces already amortize the cost of a NumPy call over many pixels.
+        if ends[stop - 1] - offset > 256 * len(batch) or len(batch) == 1:
+            yield from map(int, batch)
+        else:
+            yield batch
+        start = stop
+
+
 def _rasterize_panel(
     meshes: list[tuple[trimesh.Trimesh, tuple[float, float, float]]],
     view_from: tuple[float, float, float],
@@ -377,14 +394,24 @@ def _rasterize_panel(
                     img[py_s[win], px_s[win]] = c_s[win]
 
         large_idxs = np.nonzero(valid & ~small_mask)[0]
-        for i in large_idxs:
-            ax0, ax1, ay0, ay1 = int(x0[i]), int(x1[i]), int(y0[i]), int(y1[i])
-            if ax1 < ax0 or ay1 < ay0:
-                continue
-            inv_a = 1.0 / float(area[i])
-            xs = np.arange(ax0, ax1 + 1, dtype=np.float32) + 0.5
-            ys = np.arange(ay0, ay1 + 1, dtype=np.float32) + 0.5
-            gx, gy = np.meshgrid(xs, ys)
+        # Higher-precision projections round after each individual depth write.
+        # Reducing those depths in the float32 buffer would lose the winning face.
+        batches = _face_batches(large_idxs, bw_arr, bh_arr) if area.dtype == zbuf.dtype else map(int, large_idxs)
+        for i in batches:
+            if isinstance(i, int):
+                ax0, ax1, ay0, ay1 = int(x0[i]), int(x1[i]), int(y0[i]), int(y1[i])
+                inv_a = 1.0 / float(area[i])
+                gx = np.arange(ax0, ax1 + 1, dtype=np.float32)[None, :] + 0.5
+                gy = np.arange(ay0, ay1 + 1, dtype=np.float32)[:, None] + 0.5
+            else:
+                counts = bw_arr[i] * bh_arr[i]
+                i = np.repeat(i, counts)
+                starts = np.cumsum(counts, dtype=np.int32) - counts
+                local = np.arange(len(i), dtype=np.int32) - np.repeat(starts, counts)
+                dy, dx = np.divmod(local, bw_arr[i])
+                x, y = x0[i] + dx, y0[i] + dy
+                gx, gy = x.astype(np.float32) + 0.5, y.astype(np.float32) + 0.5
+                inv_a = (1.0 / area[i].astype(np.float64)).astype(np.float32)
             w0 = ((v1x[i] - gx) * (v2y[i] - gy) - (v2x[i] - gx) * (v1y[i] - gy)) * inv_a
             w1 = ((v2x[i] - gx) * (v0y[i] - gy) - (v0x[i] - gx) * (v2y[i] - gy)) * inv_a
             w2 = 1.0 - w0 - w1
@@ -392,6 +419,17 @@ def _rasterize_panel(
             if not np.any(inside):
                 continue
             zp = w0 * tz[i, 0] + w1 * tz[i, 1] + w2 * tz[i, 2]
+            if isinstance(i, np.ndarray):
+                # A strict depth test keeps earlier faces on ties, including across batches.
+                closer = inside & (zp > zbuf[y, x])
+                pixels = y[closer] * width + x[closer]
+                depths = zp[closer]
+                np.maximum.at(zbuf.ravel(), pixels, depths)
+                winners = np.flatnonzero(depths == zbuf.ravel()[pixels])
+                unique, first = np.unique(pixels[winners], return_index=True)
+                faces = i[closer][winners[first]]
+                img.reshape(-1, 3)[unique] = tri_colors[faces]
+                continue
             sub_z = zbuf[ay0 : ay1 + 1, ax0 : ax1 + 1]
             closer = inside & (zp > sub_z)
             if np.any(closer):
