@@ -1,0 +1,13 @@
+title = "Half-lap joint"
+archetype = "structural"
+request = "Check whether the half-lap alone stops the runner from sliding out."
+
+[budget]
+max_pieces = 3
+
+[[probes]]
+type = "assembly_motion"
+moving_instance = 1
+fixed_instances = [0]
+translate_mm = [0, 14, 0]
+intent = "retain"
