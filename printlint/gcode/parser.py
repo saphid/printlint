@@ -11,6 +11,7 @@ import zipfile
 from array import array
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from itertools import islice, tee
 from pathlib import Path
 from typing import Any
@@ -647,28 +648,30 @@ def _scarf_layer_map(level_len: dict[float, float]) -> tuple[dict[float, float],
     if not gaps:
         return {}, {}
     default_h = float(np.median(gaps))
+    zs = np.asarray(levels)
     major_zs = np.asarray(majors)
 
-    def local_h(z: float) -> float:
-        k = int(np.searchsorted(major_zs, z, side="right"))  # first heavy layer strictly above z
+    @lru_cache(maxsize=1)
+    def local_h(k: int) -> float:
         if 1 <= k < len(major_zs) and 0.04 <= major_zs[k] - major_zs[k - 1] <= 1.0:
             # Trust the gap only when everything between the two heavy layers looks alike (ramp steps). A short,
             # narrow neck of real layers between two plates stands out from its own ramp steps, so it keeps the
             # median height instead of being folded into the plate above.
-            mid = [level_len[w] for w in levels if major_zs[k - 1] < w < major_zs[k]]
+            lo, hi = zs.searchsorted(major_zs[k - 1 : k + 1])
+            mid = [level_len[w] for w in levels[lo + 1 : hi]]
             if not mid or max(mid) <= 4.0 * float(np.median(mid)):
                 return float(round(major_zs[k] - major_zs[k - 1], 3))
         return default_h
 
     ramp: dict[float, float] = {}
-    zs = np.asarray(levels)
     for i, z in enumerate(levels):
         near = min((levels[j] - z if j > i else z - levels[j]) for j in (i - 1, i + 1) if 0 <= j < len(levels))
         if near > _RAMP_STEP_MAX_MM + 1e-6:
             continue
         # Look strictly under one layer height up: a ramp step always has its real layer closer than that, while a
         # real layer one full layer below a bigger one (a peg's top under a wider plate) is never folded into it.
-        h = local_h(z)
+        k = int(major_zs.searchsorted(z, side="right"))  # first heavy layer strictly above z
+        h = local_h(k)
         hi = int(np.searchsorted(zs, z + h - 0.005, side="right"))  # Zs are rounded to 0.01 mm
         if hi > i + 1 and level_len[z] < _RAMP_LEN_RATIO * max(level_len[w] for w in levels[i + 1 : hi]):
             ramp[z] = h
