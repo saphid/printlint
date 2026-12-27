@@ -1,0 +1,10 @@
+title = "Headband rest"
+request = "Make a curved rest for a headphone stand, at least 70 mm long and 30 mm wide."
+archetype = "hybrid"
+
+[[probes]]
+type = "top_rest"
+role = "rest"
+min_len_mm = 70
+min_width_mm = 30
+max_flat_frac = 0.5
