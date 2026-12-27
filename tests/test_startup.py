@@ -37,6 +37,26 @@ def test_mcp_discovery_without_site_packages():
     assert lines[2] == json.dumps(profiles, separators=(",", ":"))
 
 
+def test_rules_discovery_without_site_packages_matches_registered_checks():
+    from printlint.probes import PROBES
+    from printlint.rules import RULES, TIER_LABELS, describe_detailed
+
+    cli = json.loads(_stdlib_cli("rules", "--json"))
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "printlint_rules", "arguments": {}}}
+    result = json.loads(_stdlib_cli("mcp", stdin=json.dumps(request) + "\n"))["result"]
+    mcp = result["structuredContent"]
+    assert json.loads(result["content"][0]["text"]) == mcp
+    assert cli["rules"] == mcp["rules"] == describe_detailed()
+    assert [(r["id"], r["description"]) for r in cli["rules"] if r["scope"] != "gcode"] == [
+        (name, fn.__doc__) for name, fn in RULES.items()
+    ]
+    assert mcp["probes"] == [
+        {"id": name, "tier": 1, "tier_label": TIER_LABELS[1], "description": fn.__doc__} for name, fn in PROBES.items()
+    ]
+    assert cli["probes"] == [dict(probe, scope="probe") for probe in mcp["probes"]]
+    assert [entry["id"] for entry in cli["extra"]] == ["M002"]
+
+
 def test_public_exports_remain_discoverable():
     import printlint
     from printlint.check import check

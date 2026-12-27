@@ -21,6 +21,10 @@ import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
 
+from ._catalog import RULE_META as RULE_META
+from ._catalog import TIER_LABELS as TIER_LABELS
+from ._catalog import RuleMeta as RuleMeta
+from ._catalog import describe_detailed as describe_detailed
 from ._finding import Finding as Finding
 from .geometry import (
     aabb_distance,
@@ -54,18 +58,6 @@ _ORIENT_FACE_CAP = 50_000  # orientation search re-runs overhang analysis per ca
 _MAX_CLEARANCE_BODIES = 64
 _MAX_CLEARANCE_PAIRS = 200
 _MAX_GAP_TOLERANCE_MM = 1e-4
-
-TIER_LABELS = {1: "T1:math", 2: "T2:slice", 3: "T3:empirical"}
-
-
-@dataclass(frozen=True)
-class RuleMeta:
-    rule_id: str
-    tier: int
-    severity: str
-    scope: str  # "universal" | "profile" | "brief"
-    doc: str
-
 
 @dataclass
 class SceneGroup:
@@ -123,26 +115,25 @@ class Context:
 
 RuleFn = Callable[[Context], Iterator[Finding]]
 RULES: dict[str, RuleFn] = {}
-RULE_META: dict[str, RuleMeta] = {}
+RULE_CATALOG = RULE_META
 
 
 def rule(
-    rule_id: str,
+    rule_id: str | RuleMeta,
     *,
     tier: int = 1,
     severity: str = "error",
     scope: str = "universal",
 ) -> Callable[[RuleFn], RuleFn]:
     def deco(fn: RuleFn) -> RuleFn:
-        RULES[rule_id] = fn
-        RULE_META[rule_id] = RuleMeta(
-            rule_id=rule_id,
-            tier=tier,
-            severity=severity,
-            scope=scope,
-            doc=(fn.__doc__ or "").strip(),
-        )
-        fn.rule_id = rule_id  # type: ignore[attr-defined]
+        if isinstance(rule_id, RuleMeta):
+            meta = rule_id
+            fn.__doc__ = meta.doc
+        else:
+            meta = RuleMeta(rule_id, tier, severity, scope, (fn.__doc__ or "").strip())
+        RULES[meta.rule_id] = fn
+        RULE_META[meta.rule_id] = meta
+        fn.rule_id = meta.rule_id  # type: ignore[attr-defined]
         return fn
 
     return deco
@@ -385,9 +376,8 @@ def estimate_mass_g(mesh: trimesh.Trimesh, density: float, wall_mm: float = 1.6,
 # --- Files and manifest ----------------------------------------------------
 
 
-@rule("M001", tier=1, severity="error", scope="universal")
+@rule(RULE_META["M001"])
 def files_exist(ctx: Context) -> Iterator[Finding]:
-    """Every declared part exists and loads within mesh safety limits (<= 50 MiB, <= 500k faces)."""
     for p in ctx.sub.parts:
         if p.file in ctx.load_errors:
             yield Finding(
@@ -404,9 +394,8 @@ def files_exist(ctx: Context) -> Iterator[Finding]:
             )
 
 
-@rule("M003", tier=1, severity="warning", scope="universal")
+@rule(RULE_META["M003"])
 def no_undeclared_meshes(ctx: Context) -> Iterator[Finding]:
-    """No extra printable STL/3MF files sit outside submission.json."""
     if not ctx.sub.manifest_present:
         return
     if ctx.sub.undeclared_files:
@@ -480,9 +469,8 @@ def _check_one_watertight(label: str, m: trimesh.Trimesh) -> tuple[list[Finding]
     return findings, man, man_ok
 
 
-@rule("P001", tier=1, severity="error", scope="universal")
+@rule(RULE_META["P001"])
 def watertight(ctx: Context) -> Iterator[Finding]:
-    """Each mesh is a closed, consistently wound topological 2-manifold solid with positive volume."""
     for f, m in ctx.meshes.items():
         if _is_multi_object_file(ctx, f):
             objs = ctx.scene_objects[f]
@@ -511,9 +499,8 @@ def watertight(ctx: Context) -> Iterator[Finding]:
             yield from obj_findings
 
 
-@rule("P002", tier=1, severity="error", scope="universal")
+@rule(RULE_META["P002"])
 def fits_bed(ctx: Context) -> Iterator[Finding]:
-    """Each mesh fits the printer's usable build volume at some XY bed yaw."""
     prof = ctx.profile
     ux, uy, uz = prof.usable_bed_mm
     printer = printer_label(prof.printer.base or prof.printer.name, prof.printer.name)
@@ -576,9 +563,8 @@ def _orient_command(ctx: Context, filename: str, *, seat: bool = False) -> str |
     return orient_cmd(ctx.sub.root / filename, seat=seat, printer=profile.printer.name)
 
 
-@rule("P003", tier=1, severity="error", scope="universal")
+@rule(RULE_META["P003"])
 def seated(ctx: Context) -> Iterator[Finding]:
-    """Each mesh sits flat on Z = 0 with adequate bed contact (advises brim on slender/narrow bases)."""
     for f in ctx.meshes:
         checks = _body_checks(ctx, f)
         if checks.incomplete:
@@ -745,9 +731,8 @@ def _bodies_plain(n: int, want: int) -> str:
     return f"The file holds {n} separate solid pieces where {want} {'was' if want == 1 else 'were'} expected."
 
 
-@rule("P004", tier=1, severity="error", scope="universal")
+@rule(RULE_META["P004"])
 def one_body(ctx: Context) -> Iterator[Finding]:
-    """Each mesh has its declared connected body count (default 1; >1 for print-in-place) with zero floating bodies."""
     want = {part.file: part.bodies for part in ctx.sub.parts}
     for filename, mesh in ctx.meshes.items():
         checks = _body_checks(ctx, filename)
@@ -797,9 +782,8 @@ def one_body(ctx: Context) -> Iterator[Finding]:
             )
 
 
-@rule("P005", tier=2, severity="error", scope="profile")
+@rule(RULE_META["P005"])
 def overhangs(ctx: Context) -> Iterator[Finding]:
-    """Unsupported overhangs/cantilevers past profile angle (excluding true two-sided bridges <= max_bridge_mm) <= max_overhang_mm2."""
     prof = ctx.profile
     lim = ctx.brief.max_overhang_mm2
     sev = "warning" if (ctx.brief.supports or ctx.brief.mode == "advisory") else "error"
@@ -868,9 +852,8 @@ def overhangs(ctx: Context) -> Iterator[Finding]:
             )
 
 
-@rule("P006", tier=2, severity="error", scope="profile")
+@rule(RULE_META["P006"])
 def min_wall(ctx: Context) -> Iterator[Finding]:
-    """Opposing-wall thickness meets min_wall_mm (< 2% thin surface, corner-filtered)."""
     lim = ctx.profile.min_wall_mm
     sev = "warning" if ctx.brief.mode == "advisory" else "error"
     for f in ctx.meshes:
@@ -934,9 +917,8 @@ def min_wall(ctx: Context) -> Iterator[Finding]:
             )
 
 
-@rule("P007", tier=1, severity="error", scope="universal")
+@rule(RULE_META["P007"])
 def no_floating_islands(ctx: Context) -> Iterator[Finding]:
-    """Zero mid-air local Z-minima (every slice island above the bed overlaps the layer below)."""
     prof = ctx.profile
     sev = "warning" if (ctx.brief.supports or ctx.brief.mode == "advisory") else "error"
     for f in ctx.meshes:
@@ -977,9 +959,8 @@ def _more_spots(spots: list[dict], m: trimesh.Trimesh) -> str:
     return f" There are {len(spots) - 1} more like it; the next is {nxt}."
 
 
-@rule("P008", tier=3, severity="warning", scope="universal")
+@rule(RULE_META["P008"])
 def slender_features(ctx: Context) -> Iterator[Finding]:
-    """Flag fragile narrow Z-loaded necks (delamination risk) and slender cantilevered clips/fingers."""
     for f in ctx.meshes:
         for label, m in eval_targets(ctx, f):
             rep = analyze_slender_features(m)
@@ -1051,9 +1032,8 @@ def slender_features(ctx: Context) -> Iterator[Finding]:
                 )
 
 
-@rule("P009", tier=1, severity="error", scope="universal")
+@rule(RULE_META["P009"])
 def body_clearance(ctx: Context) -> Iterator[Finding]:
-    """Separate bodies (print-in-place shells, multi-object 3MF/STEP solids) keep >= min_clearance_mm or they fuse."""
     limit = ctx.profile.min_clearance_mm
     for filename, mesh in ctx.meshes.items():
         checks = _body_checks(ctx, filename)
@@ -1100,9 +1080,8 @@ def body_clearance(ctx: Context) -> Iterator[Finding]:
             )
 
 
-@rule("S001", tier=1, severity="error", scope="brief")
+@rule(RULE_META["S001"])
 def piece_budget(ctx: Context) -> Iterator[Finding]:
-    """Printed pieces (sum of quantities) <= max_pieces (when set in brief)."""
     n, lim = ctx.sub.pieces, ctx.brief.max_pieces
     if lim is None:
         yield Finding("S001", True, f"{n} printed pieces (no limit set)", None, float(n), tier=1)
@@ -1114,9 +1093,8 @@ def piece_budget(ctx: Context) -> Iterator[Finding]:
         )
 
 
-@rule("S002", tier=2, severity="error", scope="brief")
+@rule(RULE_META["S002"])
 def mass_budget(ctx: Context) -> Iterator[Finding]:
-    """Printed mass (sliced if available, else shell+infill estimate) <= max_mass_g."""
     lim = ctx.brief.mass_limit_g
     prof = ctx.profile
     if ctx.slicer_mass_g is not None:
@@ -1139,9 +1117,8 @@ def mass_budget(ctx: Context) -> Iterator[Finding]:
         )
 
 
-@rule("S003", tier=1, severity="error", scope="brief")
+@rule(RULE_META["S003"])
 def fastener_budget(ctx: Context) -> Iterator[Finding]:
-    """Primary fasteners (screws/bolts/pins; or all hardware if fastener_mode='all') <= max_fasteners."""
     lim = ctx.brief.max_fasteners
     n = ctx.sub.hardware_items if ctx.brief.fastener_mode == "all" else ctx.sub.fasteners
     extra = (
@@ -1176,9 +1153,8 @@ def placed_instances(ctx: Context) -> list[tuple[str, trimesh.Trimesh]]:
     return out
 
 
-@rule("A001", tier=1, severity="error", scope="universal")
+@rule(RULE_META["A001"])
 def no_collisions(ctx: Context) -> Iterator[Finding]:
-    """Assembled instances overlap by <= 1 mm^3 pairwise in static assembled pose (use sweep_clearance probe for insertion/removal trajectories) and cover all declared printed parts."""
     placed = placed_instances(ctx)
 
     # Always validate multiset coverage whenever assembly_instances is provided
@@ -1250,9 +1226,8 @@ def no_collisions(ctx: Context) -> Iterator[Finding]:
     )
 
 
-@rule("A002", tier=3, severity="warning", scope="universal")
+@rule(RULE_META["A002"])
 def assembly_engagement(ctx: Context) -> Iterator[Finding]:
-    """Assembly instances form one group through neighbors with surface gaps of at most 3 mm. The ends of a chain can be farther apart. Proximity does not prove contact, attachment or retention."""
     placed = placed_instances(ctx)
     n = len(placed)
     if n < 2:
@@ -1345,9 +1320,8 @@ def _load_xy_z(mesh: trimesh.Trimesh, load_point_mm: tuple[float, float, float] 
     return np.asarray(mesh.center_mass[:2], dtype=np.float64), zmax
 
 
-@rule("C001", tier=1, severity="error", scope="brief")
+@rule(RULE_META["C001"])
 def stable(ctx: Context) -> Iterator[Finding]:
-    """Free-standing designs: combined CoM inside footprint edge (>= min_com_margin_mm) with safe tip-over angle."""
     if not ctx.brief.free_standing:
         return
     from shapely.geometry import MultiPoint, Point
@@ -1426,111 +1400,6 @@ def stable(ctx: Context) -> Iterator[Finding]:
             )
 
 
-# --- G-code readback rules (registered in RULE_CATALOG / RULE_META) --------
-
-_GCODE_RULES: tuple[RuleMeta, ...] = (
-    RuleMeta(
-        "G001",
-        tier=1,
-        severity="error",
-        scope="gcode",
-        doc="Sliced toolpath is non-empty, stays within printer bed bounds (Z >= -0.5 mm), and avoids bed exclusion zones.",
-    ),
-    RuleMeta(
-        "G002",
-        tier=2,
-        severity="error",
-        scope="gcode",
-        doc="Real printer start and end G-code sequences are present.",
-    ),
-    RuleMeta(
-        "G003",
-        tier=2,
-        severity="error",
-        scope="gcode",
-        doc="Layer-by-layer support and extrusion connectivity (no floating toolpath islands).",
-    ),
-    RuleMeta(
-        "G004",
-        tier=3,
-        severity="warning",
-        scope="gcode",
-        doc="Enclosed-chamber heat-creep advisory when bed temp >= material softening temperature (exempts printers with active chamber cooling).",
-    ),
-    RuleMeta(
-        "G005",
-        tier=3,
-        severity="warning",
-        scope="gcode",
-        doc="Minimum layer time cooling advisory (>= 6 s on upper layers).",
-    ),
-    RuleMeta(
-        "G006",
-        tier=2,
-        severity="warning",
-        scope="gcode",
-        doc="Unexpected filament/tool changes in single-filament G-code (AMS/multicolor aware via metadata or --multicolor).",
-    ),
-    RuleMeta(
-        "G007",
-        tier=2,
-        severity="warning",
-        scope="gcode",
-        doc="Simultaneous XYZ non-planar extrusion moves detected (exempts spiral vase); verify nozzle/fan-shroud clearance.",
-    ),
-    RuleMeta(
-        "G008",
-        tier=2,
-        severity="error",
-        scope="gcode",
-        doc=(
-            "Printer or nozzle mismatch: error for an explicitly selected printer or nozzle, warning for defaults. "
-            "Missing plate printer ID and filament family mismatch are warnings."
-        ),
-    ),
-    RuleMeta(
-        "G009",
-        tier=3,
-        severity="warning",
-        scope="gcode",
-        doc="Side/auxiliary part-cooling fan proximity advisory when model extrusions enter the printer's aux-fan band.",
-    ),
-    RuleMeta(
-        "G010",
-        tier=3,
-        severity="warning",
-        scope="gcode",
-        doc="Incompatible material families (e.g. PLA + PETG/ABS) both print model regions on one plate; support-only use is exempt.",
-    ),
-    RuleMeta(
-        "G011",
-        tier=3,
-        severity="warning",
-        scope="gcode",
-        doc="AMS flush + prime-tower waste outweighs the printed model (suggests fewer colour changes per layer or a split).",
-    ),
-    RuleMeta(
-        "G012",
-        tier=3,
-        severity="warning",
-        scope="gcode",
-        doc="Bed plate type vs filament: fails on a plate the slicer does not rate for the filament or a bed temp mismatch; release-agent advice (PETG/TPU on smooth plates) passes.",
-    ),
-    RuleMeta(
-        "G013",
-        tier=3,
-        severity="warning",
-        scope="gcode",
-        doc="Brim missing where the first-layer footprint (slender base), warp-prone material or aux fan says one is needed.",
-    ),
-)
-
-for _gm in _GCODE_RULES:
-    RULE_META[_gm.rule_id] = _gm
-
-RULE_CATALOG: dict[str, RuleMeta] = RULE_META
-
-
 def run_rules(ctx: Context, only: set[str] | None = None) -> list[Finding]:
     out: list[Finding] = []
     for rid, fn in RULES.items():
@@ -1542,20 +1411,6 @@ def run_rules(ctx: Context, only: set[str] | None = None) -> list[Finding]:
 
 def describe() -> list[tuple[str, str]]:
     return [(rid, (fn.__doc__ or "").strip()) for rid, fn in RULES.items()]
-
-
-def describe_detailed() -> list[dict[str, object]]:
-    return [
-        {
-            "id": m.rule_id,
-            "tier": m.tier,
-            "tier_label": TIER_LABELS[m.tier],
-            "severity": m.severity,
-            "scope": m.scope,
-            "description": m.doc,
-        }
-        for m in RULE_META.values()
-    ]
 
 
 def submission_root(path: str | Path) -> Path:
