@@ -134,6 +134,35 @@ including abstentions, without the public regression exceptions.
    independently recorded spool identity. Stop on a mismatch. A header alone
    cannot establish what was loaded.
 
+## Replay the CAD skill's final check
+
+The earlier studies below reported overweight pedestals, missing screw recesses
+and flat headband rests. To replay those mistakes offline, run this from the
+checkout with the development dependencies installed.
+
+```sh
+.venv/bin/pytest -v tests/test_agent_skill.py -k cad_verification
+```
+
+Each case exports a [synthetic part](../tests/fixtures/cad_skill/model.py) in
+a temporary submission. The [test](../tests/test_agent_skill.py) runs the CLI
+command in the [skill's Verification section](../skills/printlint/SKILL.md#verification).
+The defect must fail only its named check. The control must pass. Both reports
+must show the expected limit, honor the brief's profile and pass the clean
+rebuild (`M002`).
+
+| Check | Defect | Control | Requirement |
+| --- | --- | --- | --- |
+| `S002` | Solid pedestal | 67 mm radius bore | Estimated mass at most 220 g |
+| `head_recess` | Through holes only | 3 mm counterbores on the same face | At least 2.5 mm deep |
+| `top_rest` | Flat top | 72 mm radius crown | At most 50% flat in the top band |
+
+The previous example, `printlint check part.stl --json`, passed all six meshes.
+It had no mass limit and ran neither probe. The submission check caught all
+three defects and cleared all three controls. This measures what the command
+checks. It cannot establish which command an agent will choose, whether the
+parts meet every design goal or how they print.
+
 ## Earlier CAD-agent and slicer studies
 
 The historical ablations below measured agent output, lint scores and blind

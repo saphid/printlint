@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
+import runpy
 import shlex
+import shutil
 import tomllib
 from pathlib import Path
 
@@ -246,6 +249,44 @@ def test_skill_commands_parse_with_real_cli(doc: Path):
             assert ns.printer in PRINTER_PROFILES, f"{doc.name}: unknown printer in `{cmd}`"
         if getattr(ns, "material", None):
             assert ns.material in MATERIAL_PROFILES, f"{doc.name}: unknown material in `{cmd}`"
+
+
+@pytest.mark.parametrize("corrected", [False, True], ids=["defect", "control"])
+@pytest.mark.parametrize(
+    "part, brief, correction_mm, rule, limit",
+    [
+        ("pedestal", ROOT / "examples/briefs/speaker_pedestal.toml", 67, "S002", 220),
+        ("plate", ROOT / "examples/briefs/vesa_adapter_plate.toml", 3, "head_recess", 2.5),
+        ("rest", FIXTURES / "cad_skill/rest.toml", 72, "top_rest", 0.5),
+    ],
+    ids=["pedestal", "plate", "rest"],
+)
+def test_skill_cad_verification(tmp_path, monkeypatch, capsys, part, brief, correction_mm, rule, limit, corrected):
+    """Replay the skill's last check against the recurring failures in docs/benchmarks.md."""
+    monkeypatch.chdir(tmp_path)
+    shutil.copyfile(brief, "brief.toml")
+    shutil.copyfile(FIXTURES / "cad_skill/model.py", "model.py")
+    manifest = {"parts": [{"file": "part.stl", "role": part}]}
+    Path("submission.json").write_text(json.dumps(manifest), encoding="utf-8")
+    params = {"part": part, "mm": correction_mm if corrected else 0}
+    Path("parameters.json").write_text(json.dumps(params), encoding="utf-8")
+    runpy.run_path("model.py", run_name="__main__")
+
+    verification = SKILL_MD.read_text(encoding="utf-8").partition("\n## Verification\n")[2].partition("\n## ")[0]
+    (command,) = _printlint_commands(verification)
+    argv = shlex.split(command)[1:]
+    assert argv[0] == "check"
+    status = main(argv)
+    report = json.loads(capsys.readouterr().out)
+    assert status == (0 if corrected else 1)
+    assert report["passed"] is corrected
+    assert {key for key, ok in report["checks"].items() if not ok} == (set() if corrected else {rule})
+    assert [(f["ok"], f["limit"]) for f in report["findings"] if f["rule"] == rule] == [(corrected, limit)]
+    assert report["checks"]["M002"]
+    settings = tomllib.loads(brief.read_text(encoding="utf-8"))
+    for key in ("printer", "material"):
+        if key in settings:
+            assert report["metrics"]["profile"][key] == settings[key]
 
 
 def test_skill_separates_pinned_release_tools_from_source_projects():

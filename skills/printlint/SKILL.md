@@ -69,7 +69,7 @@ If the `printlint` MCP tools are available, prefer them: `printlint_check` takes
 | Pick printer / material / nozzle | `printlint check part.3mf --printer a1mini --material petg --nozzle 0.4 --json` |
 | Custom bed size | `printlint check part.stl --bed 220x220x250 --json` |
 | Decorative model printed with supports | `printlint check model.3mf --advisory --json` |
-| CAD submission vs brief, with rebuild | `printlint check ./my_part --brief brief.toml --rebuild --json` |
+| CAD submission vs brief | `printlint check ./my_part --brief brief.toml --json` |
 | Warnings fail too | `printlint check part.stl --strict --json` |
 | STEP B-rep (needs `[cad]`) | `printlint check bracket.step --json` |
 | Sliced G-code readback | `printlint check plate.gcode.3mf --printer p2s --material pla_silk --json` |
@@ -87,7 +87,7 @@ Built-in printers: `p2s`, `p1s` (default), `x1c`, `a1`, `a1mini`, `mk4`, `ender3
 ## Procedure
 
 1. Export the model in its intended print orientation, seated on Z = 0.
-2. Run `printlint check <target> --json` with the user's printer and material. Add `--brief` when a typed brief exists.
+2. Run `printlint check <target> --json` with the user's printer and material. Add `--brief` when a typed brief exists. For a CAD submission, target the directory containing `submission.json` so the check includes every declared part and quantity.
 3. Lead with `passed`, the problem and warning counts, and the effective printer, material and nozzle from `metrics.profile` when present. For findings with `ok: false`, give the first blocking issue and its `fix` before warnings. Use `plain` for the location and explanation. For human-readable measurements use `printlint check part.stl --details`.
    - `severity: "error"` blocks a pass. `severity: "warning"` is advisory unless you used `--strict`. The `score` measures progress across error-level checks, not the probability of a successful print.
    - `tier` says how the rule knows: `1` = `T1:math` (geometric fact, fix it), `2` = `T2:slice` (layer/slicer evidence, fix it or justify supports), `3` = `T3:empirical` (printer/material advice, usually a warning).
@@ -116,8 +116,14 @@ For full CAD submissions (`submission.json`, parametric source, `--rebuild`), fo
 
 ## Verification
 
+Repeat the original check after each edit. Keep the target, brief, profile overrides and any `--strict` setting. A standalone mesh can pass while the submission exceeds its mass budget or fails a required probe.
+
+For a CAD submission with a trusted rebuild command and source, run this from the submission directory. Adjust the brief path as needed.
+
 ```sh
-printlint check part.stl --json; echo "exit=$?"
+printlint check . --brief brief.toml --rebuild --json
 ```
 
-Done when the exit code is `0` (and, if the user wants warnings gated, with `--strict`). With MCP: `printlint_check` returns `passed: true` (with `strict: true` for gated warnings).
+`--rebuild` executes project code. If you cannot trust it, omit that flag and report the rebuild as unverified. With MCP, use the same directory and brief in `printlint_check` and set `rebuild: true` only for trusted rebuilds.
+
+Report a pass only when that check exits `0` or returns `passed: true` over MCP. Confirm the requested limits and probes appear in `findings` and a requested rebuild passed `M002`.
