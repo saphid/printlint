@@ -75,6 +75,36 @@ def _fake_cad_worker(monkeypatch, code: str) -> None:
     monkeypatch.setattr(io_step, "_worker_argv", lambda: [sys.executable, "-c", code])
 
 
+def test_render_tessellates_a_repeated_part_once_per_sheet(tmp_path, monkeypatch):
+    import trimesh
+
+    part = tmp_path / "block.step"
+    part.touch()
+    second_pose = {"file": part.name, "translate_mm": [40, 0, 0]}
+    manifest = {
+        "parts": [{"file": part.name, "quantity": 2}],
+        "assembly_instances": [{"file": part.name}, second_pose],
+    }
+    submission = tmp_path / "submission.json"
+    submission.write_text(json.dumps(manifest))
+    imports = []
+
+    def tessellate(path, *args):
+        imports.append(path)
+        box = trimesh.creation.box(extents=[30, 20, 10])
+        return [("block", box.vertices, box.faces)]
+
+    monkeypatch.setattr(io_step, "_cad_extra_importable", lambda: True)
+    monkeypatch.setattr(io_step, "_run_step_worker", tessellate)
+    first = render(tmp_path, tmp_path / "first.png")
+    assert imports == [part]
+    second_pose["translate_mm"] = [0, 0, 20]
+    submission.write_text(json.dumps(manifest))
+    second = render(tmp_path, tmp_path / "second.png")
+    assert imports == [part, part]
+    assert first.read_bytes() != second.read_bytes()
+
+
 def test_step_worker_crash_maps_to_value_error(tmp_path, monkeypatch):
     """A segfaulting/aborting OCCT child must surface as ValueError, never kill the parent."""
     step_file = tmp_path / "boom.step"
