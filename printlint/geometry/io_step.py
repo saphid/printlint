@@ -88,7 +88,11 @@ def _run_step_worker(path: Path, linear_mm: float, angular_rad: float, max_faces
         if proc.returncode == 3 and err_txt.exists():
             raise ValueError(f"{path.name}: {err_txt.read_text(encoding='utf-8', errors='replace').strip()}")
         if proc.returncode != 0 or not out_npz.exists():
-            tail = log_txt.read_bytes()[-400:].decode("utf-8", errors="replace").strip().splitlines()
+            tail_bytes = 400
+            with log_txt.open("rb") as log:
+                size = log.seek(0, os.SEEK_END)
+                log.seek(max(0, size - tail_bytes))
+                tail = log.read(tail_bytes).decode("utf-8", errors="replace").strip().splitlines()
             detail = f": {tail[-1]}" if tail else ""
             limit = f" or exceeded the {max_memory // (1024 * 1024)} MiB memory limit" if max_memory else ""
             raise ValueError(f"{path.name}: STEP loader crashed{limit} (exit {proc.returncode}){detail}")
