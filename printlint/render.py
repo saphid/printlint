@@ -504,15 +504,19 @@ def _build_assembled(
     instances: tuple[Instance, ...],
     color_map: dict[str, tuple[float, float, float]],
     explode_factor: float = 0.0,
+    *,
+    parts: Mapping[str, list[tuple[str, trimesh.Trimesh]]] | None = None,
 ) -> tuple[list[tuple[trimesh.Trimesh, tuple[float, float, float]]], np.ndarray, float] | None:
     if len(instances) < 2:
         return None
     inst_groups: list[list[tuple[trimesh.Trimesh, tuple[float, float, float]]]] = []
     for idx, inst in enumerate(instances):
-        p = root / inst.file
-        if not p.is_file():
-            continue
-        objs = load_mesh_objects_strict(p)
+        objs = parts.get(inst.file) if parts is not None else None
+        if objs is None:
+            p = root / inst.file
+            if not p.is_file():
+                continue
+            objs = load_mesh_objects_strict(p)
         rx, ry, rz = (math.radians(a) for a in inst.rotate_deg)
         rot_m = trimesh.transformations.euler_matrix(rx, ry, rz, "sxyz")
         grp: list[tuple[trimesh.Trimesh, tuple[float, float, float]]] = []
@@ -806,8 +810,9 @@ def render_with_markers(
     dims = bmax - bmin
     half_extent = max(0.5 * float(np.linalg.norm(dims)) * 1.05, 5.0)
 
-    asm_pack = _build_assembled(sub.root, sub.instances, color_map, explode_factor=0.0)
-    exp_pack = _build_assembled(sub.root, sub.instances, color_map, explode_factor=0.30) if asm_pack else None
+    parts = dict(part_groups)
+    asm_pack = _build_assembled(sub.root, sub.instances, color_map, parts=parts)
+    exp_pack = _build_assembled(sub.root, sub.instances, color_map, explode_factor=0.30, parts=parts) if asm_pack else None
 
     # Tuple: (label, view_from, up_hint, cutaway_axis, mode: "plate"|"asm"|"explode")
     elevations = _front_views(blind=blind, gcode=False)
