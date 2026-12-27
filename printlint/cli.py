@@ -18,13 +18,12 @@ from .spec import SpecError, load_brief
 
 
 def _cmd_rules(as_json: bool) -> int:
-    from .probes import PROBES
-    from .rules import TIER_LABELS, describe_detailed
+    from ._catalog import PROBE_DESCRIPTIONS, TIER_LABELS, describe_detailed
 
     rules = describe_detailed()
     probes = [
-        {"id": name, "tier": 1, "tier_label": TIER_LABELS[1], "scope": "probe", "description": (fn.__doc__ or "").strip()}
-        for name, fn in PROBES.items()
+        {"id": name, "tier": 1, "tier_label": TIER_LABELS[1], "scope": "probe", "description": doc}
+        for name, doc in PROBE_DESCRIPTIONS.items()
     ]
     extra = [
         {

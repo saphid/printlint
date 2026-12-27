@@ -24,6 +24,7 @@ import shapely
 import trimesh
 from shapely.geometry import MultiPoint, Point, Polygon
 
+from ._catalog import PROBE_DESCRIPTIONS
 from .geometry import MAX_MESH_FACES, count_degenerate_faces, load_mesh_strict, min_surface_distance, trimesh_to_manifold
 from .geometry._spatial import section_polygons
 from .plain import plural
@@ -37,6 +38,11 @@ PROBES: dict[str, Callable[[Context, Probe, str], Iterator[Finding]]] = {}
 def probe(name: str) -> Callable[[ProbeFn], ProbeFn]:
     """Adapt a probe of one printed part to the shared brief dispatcher."""
     def deco(fn: ProbeFn) -> ProbeFn:
+        if name in PROBE_DESCRIPTIONS and name not in PROBES:
+            fn.__doc__ = PROBE_DESCRIPTIONS[name]
+        else:
+            PROBE_DESCRIPTIONS[name] = (fn.__doc__ or "").strip()
+
         @wraps(fn)
         def run(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
             yield from _part_probe(ctx, pr, where, fn)
@@ -215,8 +221,6 @@ def _match_rect_quad(
 
 @probe("hole_pattern")
 def hole_pattern(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Slab-aware yaw-invariant pattern of through holes: pitch_mm=[x, y] (or [x] for pair), dia_min..dia_max, tol_mm (0.35);
-    optional recess_dia_min + recess_depth_min verified on the SAME face for every hole."""
     pitch = pr.params["pitch_mm"]
     dmin, dmax = float(pr.params["dia_min"]), float(pr.params["dia_max"])
     tol = float(pr.params.get("tol_mm", 0.35))
@@ -283,7 +287,6 @@ def hole_pattern(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> I
 
 @probe("dims")
 def dims(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Part extents within min_dims_mm..max_dims_mm (sorted) and/or axis-specific min_z_mm..max_z_mm."""
     raw_ex = [float(e) for e in mesh.extents]
     ex = sorted(raw_ex)
     ok = True
@@ -310,7 +313,6 @@ def dims(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[
 
 @probe("top_rest")
 def top_rest(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Load rest at the top: within top band_mm (10), footprint >= min_len_mm x min_width_mm and <= max_flat_frac flat."""
     band = float(pr.params.get("band_mm", 10.0))
     sel = mesh.triangles_center[:, 2] > mesh.bounds[1][2] - band
     if not np.any(sel):
@@ -360,7 +362,6 @@ def _fit_circle_2d(u: np.ndarray, w: np.ndarray) -> tuple[float, float, float] |
 
 @probe("curved_face")
 def curved_face(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Curved mating face: measures cylindrical sagitta/radius and optional max_residual_mm chordal deviation."""
     face = str(pr.params.get("face", "-z")).lower()
     axis_map = {"x": 0, "y": 1, "z": 2}
     if len(face) != 2 or face[0] not in ("+", "-") or face[1] not in axis_map:
@@ -602,7 +603,6 @@ def _cavity_span(mesh: trimesh.Trimesh, width: float, length: float) -> tuple[fl
 
 @probe("cavity")
 def cavity(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Check one clear rectangular volume [lx, ly, lz] within the mesh's cavity walls."""
     need_dims = [float(v) for v in pr.params["min_size_mm"]]
     if len(need_dims) != 3:
         yield Finding("cavity", False, "min_size_mm must be [lx, ly, lz]", name, tier=1)
@@ -649,7 +649,6 @@ def _assembled_gap(left: trimesh.Trimesh, right: trimesh.Trimesh) -> tuple[float
 
 @probe("clearance")
 def clearance_probe(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Minimum surface gap between print-in-place bodies (same STL) or between two assembled roles."""
     lo = float(pr.params.get("min_mm", ctx.profile.min_clearance_mm))
     hi = float(pr.params.get("max_mm", DEFAULT_CLEARANCE_MAX_MM))
     other_role = pr.params.get("other_role")
@@ -695,7 +694,6 @@ def _sweep_center(bounds: tuple[float, ...], origin: np.ndarray) -> tuple[float,
 
 @probe("sweep_clearance")
 def sweep_clearance(ctx: Context, pr: Probe, mesh: trimesh.Trimesh, name: str) -> Iterator[Finding]:
-    """Check overlap and optional clearance at sampled poses after leaving the assembled pose."""
     placed = placed_instances(ctx)
     if not placed:
         yield Finding("sweep_clearance", False, "no assembly_instances available for sweep_clearance", name, tier=1)
@@ -1368,7 +1366,6 @@ def _insertion_witness(
 
 
 def insertion_path(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
-    """Check an axis-aligned held box (size_mm) from seated_center_mm + incoming_offset_mm to its seat against all roles already_in_place."""
     seat = np.array(pr.params["seated_center_mm"], dtype=float)
     half = np.array(pr.params["size_mm"], dtype=float) / 2
     offset = np.array(pr.params["incoming_offset_mm"], dtype=float)
@@ -1443,11 +1440,11 @@ def insertion_path(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
         )
 
 
+insertion_path.__doc__ = PROBE_DESCRIPTIONS["insertion_path"]
 PROBES["insertion_path"] = insertion_path
 
 
 def fastener_stack(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
-    """Check one joint's declared under-head screw length against its stack, insertion limit, optional gap and minimum engagement."""
     params = pr.params
     joint = params["joint"]
     where = f"{where} (fastener_stack) joint {joint!r}"
@@ -1509,6 +1506,7 @@ def fastener_stack(ctx: Context, pr: Probe, where: str) -> Iterator[Finding]:
     )
 
 
+fastener_stack.__doc__ = PROBE_DESCRIPTIONS["fastener_stack"]
 PROBES["fastener_stack"] = fastener_stack
 
 

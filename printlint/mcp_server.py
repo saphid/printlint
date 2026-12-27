@@ -376,14 +376,13 @@ def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Omit unused project fields instead of sending null.")
         return project(**args)
     if name == "printlint_rules":
-        from .probes import PROBES
-        from .rules import TIER_LABELS, describe_detailed
+        from ._catalog import PROBE_DESCRIPTIONS, TIER_LABELS, describe_detailed
 
         return {
             "rules": describe_detailed(),
             "probes": [
-                {"id": pn, "tier": 1, "tier_label": TIER_LABELS[1], "description": (fn.__doc__ or "").strip()}
-                for pn, fn in PROBES.items()
+                {"id": pn, "tier": 1, "tier_label": TIER_LABELS[1], "description": doc}
+                for pn, doc in PROBE_DESCRIPTIONS.items()
             ],
         }
     if name == "printlint_profiles":
