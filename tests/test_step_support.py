@@ -119,6 +119,20 @@ def test_step_worker_crash_maps_to_value_error(tmp_path, monkeypatch):
     assert any(f.rule == "M001" and not f.ok and "crashed" in f.message for f in rep.findings)
 
 
+@pytest.mark.parametrize(
+    ("stderr", "detail"),
+    [(b"first\nlast\xff\n", "last\ufffd"), (b"x" * 512 + b"end", "x" * 397 + "end")],
+    ids=["short-invalid-utf8", "long-line"],
+)
+def test_step_crash_reports_last_line_of_final_400_bytes(tmp_path, monkeypatch, stderr, detail):
+    step_file = tmp_path / "failed.step"
+    step_file.touch()
+    _fake_cad_worker(monkeypatch, f"import sys; sys.stderr.buffer.write({stderr!r}); sys.exit(1)")
+    with pytest.raises(ValueError) as error:
+        load_step_objects_strict(step_file)
+    assert str(error.value).endswith(f"(exit 1): {detail}")
+
+
 def test_step_worker_timeout_maps_to_value_error(tmp_path, monkeypatch):
     step_file = tmp_path / "slow.step"
     step_file.write_text("ISO-10303-21;\n", encoding="utf-8")
