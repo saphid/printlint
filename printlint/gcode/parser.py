@@ -658,7 +658,7 @@ def _scarf_layer_map(level_len: dict[float, float]) -> tuple[dict[float, float],
             # narrow neck of real layers between two plates stands out from its own ramp steps, so it keeps the
             # median height instead of being folded into the plate above.
             lo, hi = zs.searchsorted(major_zs[k - 1 : k + 1])
-            mid = [level_len[w] for w in levels[lo + 1 : hi]]
+            mid = [level_len[w] for w in levels[int(lo) + 1 : int(hi)]]
             if not mid or max(mid) <= 4.0 * float(np.median(mid)):
                 return float(round(major_zs[k] - major_zs[k - 1], 3))
         return default_h
