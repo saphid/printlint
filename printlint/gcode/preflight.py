@@ -387,8 +387,13 @@ def _join_by_layer_regions(islands: list[Polygon], segs_above: np.ndarray, find:
     layer_z = segs_above[order, 4]
     grid = np.zeros((ny, nx), dtype=bool)
     eight = np.ones((3, 3), dtype=bool)
+    previous: np.ndarray | None = None
     for chunk in np.split(order, np.nonzero(np.diff(layer_z) > 1e-6)[0] + 1):
         seg = xy[chunk]
+        # The grid is fixed across layers. Identical XY would repeat the same unions.
+        if previous is not None and np.array_equal(seg, previous):
+            continue
+        previous = seg
         steps = np.maximum(1, np.ceil(np.hypot(seg[:, 2] - seg[:, 0], seg[:, 3] - seg[:, 1]) / (0.5 * cell))).astype(np.int64)
         rep = np.repeat(np.arange(len(seg)), steps + 1)
         starts = np.repeat(np.cumsum(steps + 1) - (steps + 1), steps + 1)
