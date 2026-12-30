@@ -19,7 +19,7 @@ from ..design.project import _write_parts
 from ..project import DESIGN_FILES, _create, project
 from ..project.handoff import _plain
 from ..project.inspection import SavedDesign, _stamp, inspect_design
-from .preview import views
+from .preview import Scene, draft, views
 
 FIELDS = ("Length", "Width", "Height", "Wall", "Overlap", "Side gap")
 _FILES = (*(f"design/{name}" for name in DESIGN_FILES), "index.html", ".assembly.lock", "project.json")
@@ -42,7 +42,8 @@ def fields(box: Box) -> tuple[str, ...]:
 
 
 def changes(original: Box, updated: Box) -> str:
-    edits = [f"{name} {old} to {new} mm" for name, old, new in zip(FIELDS, fields(original), fields(updated), strict=True) if old != new]
+    labels = ("Inside length", "Inside width", "Inside height", *FIELDS[3:])
+    edits = [f"{name} {old} to {new} mm" for name, old, new in zip(labels, fields(original), fields(updated), strict=True) if old != new]
     if original.printer != updated.printer:
         edits.append(f"Printer {original.printer} to {updated.printer}")
     return "   ·   ".join(edits)
@@ -75,12 +76,23 @@ def parse(values: Sequence[str], printer: str, request: str | None = None) -> Bo
 class Preview:
     box: Box
     summary: dict[str, Any]
-    views: dict[str, Image.Image]
+    scene: Scene
     files: dict[str, bytes]
+
+    @property
+    def views(self) -> dict[str, Image.Image]:
+        return {name: panel.image for name, panel in self.scene.panels.items()}
 
     @property
     def passed(self) -> bool:
         return self.summary["geometry_strict"] is True
+
+
+def sketch(box: Box, mode: str) -> Image.Image:
+    with TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        _write_parts(box, directory)
+        return draft(directory, mode)
 
 
 def build(box: Box) -> Preview:
