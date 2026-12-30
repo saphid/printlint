@@ -5,7 +5,7 @@ license: MIT
 compatibility: Needs Python 3.11+ and the printlint CLI (pip). STEP needs printlint[cad]. MCP server optional.
 metadata:
   author: SAPHID (saphid)
-  version: "0.7.0"
+  version: "0.8.0.dev0"
   hermes:
     category: 3d-printing
     tags: [3d-printing, cad, stl, 3mf, step, gcode, mcp, linting]
@@ -33,7 +33,7 @@ pip install "printlint[cad] @ git+https://github.com/saphid/printlint@v0.7.0"  #
 
 For MCP, run `printlint mcp` as a stdio server named `printlint`. The seven tools in the v0.7.0 release are `printlint_check`, `printlint_inspect`, `printlint_render`, `printlint_orient`, `printlint_rules`, `printlint_profiles` and `printlint_feedback`. Hermes registers them as `mcp_printlint_printlint_check` and so on. See "Agent Skill and MCP Setup" in the README.
 
-Both the release and the source build below report `0.7.0`. Before using an optional feature, check the connected MCP server's `tools/list` or run `printlint --help` for the CLI. Use only what that interface lists.
+Check the connected MCP server's `tools/list` or run `printlint --help` for the CLI. Older source copies also reported `0.7.0`. Use only what the active interface lists.
 
 The release lacks `project`, `handoff` and `folio-return`. If a tool is missing, say so and offer to check an exported model or sliced file. Try `printlint check part.stl --json` or `printlint inspect tray.gcode.3mf --json`. Neither verifies a pair.
 
@@ -41,7 +41,9 @@ On either build, `printlint check part.stl --slicer auto --json` can run an inst
 
 ## Source-only projects
 
-Source at `17f83c4` adds three MCP tools for ten total. If you switch to a separate source environment, recheck its CLI and MCP server.
+For development build `0.8.0.dev0`, activate a separate Python 3.11+ virtual environment. From the reviewed source folder run `python -m pip install .`. Move outside that folder and run `python -m printlint.doctor` to check the installation offline. If that module is missing, run `python -I printlint/doctor.py` in the source folder with the same environment active. Tk and a local display are only needed for the editor.
+
+This build adds three MCP tools for ten total. Point the assistant at the source environment's executable, reconnect and compare `tools/list` with the check. If a required tool is missing, offer a file check instead.
 
 - **Design.** Call `printlint_project` with a new `target` directory. For a box, pass a `request` like "box with lid inside 80x50x25 mm" and the maker's `printer` for geometry checks. For Folio, use `design: "folio"` instead. Return the local `page` path. Resume with `target` alone.
 - **Slice a fitted box locally.** Set `preset: "mk4-quality-pla"` only with the maker's explicit agreement on the exact setup. It requires Linux, PrusaSlicer 2.7.2, PrusaResearch 1.11.12, Original Prusa MK4 (non-IS), 0.4 mm nozzle, `0.20mm QUALITY @MK4 0.4` and `Prusament PLA @PG`. Review both saved jobs' toolpath previews and readbacks. For other setups, use the vendor slicer manually.

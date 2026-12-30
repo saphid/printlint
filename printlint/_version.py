@@ -1,3 +1,3 @@
-"""Single source for the printlint release version (kept in sync with pyproject.toml by tests)."""
+"""Runtime version, including the development suffix used by source distributions."""
 
-__version__ = "0.7.0"
+__version__ = "0.8.0.dev0"
