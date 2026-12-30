@@ -10,7 +10,7 @@ import math
 import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 class _DefaultName(str):
@@ -238,6 +238,18 @@ class PrintProfile:
             if self.min_clearance_mm_override is not None
             else self.material.min_clearance_mm
         )
+
+    @property
+    def clearance_source(self) -> Literal["generic", "preset"]:
+        """Describe the reference limit without changing saved profile metrics.
+
+        A named machine uses the resolved material's preset limit. Neither
+        a preset nor an explicit override is evidence of an actual test fit.
+        """
+        named = self.explicit_printer and (self.printer.base or self.printer.name) != "generic"
+        if named or self.material.base is not None or self.min_clearance_mm_override is not None:
+            return "preset"
+        return "generic"
 
     @property
     def first_layers_mm(self) -> float:
