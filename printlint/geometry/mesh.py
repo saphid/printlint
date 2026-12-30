@@ -384,12 +384,26 @@ def group_touching_objects(
         return [[0]]
     adj: list[list[int]] = [[] for _ in range(n)]
     search_lim = max(1.0, touch_tol_mm + 0.5)
-    for i in range(n):
+    boxes = [mesh.bounds for _, mesh in objects]
+    if any(box is None for box in boxes):
+        raise ValueError("Cannot group objects with empty mesh bounds")
+    bounds = np.asarray(boxes, dtype=np.float64)
+    limit = touch_tol_mm + 1e-6
+    # Squaring tiny gaps can underflow in the scalar norm. Leave those to it.
+    axis_limit = max(limit, float(np.finfo(np.float64).tiny) ** 0.5)
+    for i in range(n - 1):
         mi = objects[i][1]
-        for j in range(i + 1, n):
-            mj = objects[j][1]
-            if aabb_distance(mi, mj) > touch_tol_mm + 1e-6:
+        later = bounds[i + 1:]
+        gaps = np.maximum(bounds[i, 0] - later[:, 1], later[:, 0] - bounds[i, 1])
+        np.maximum(gaps, 0.0, out=gaps)
+        # Reject obvious misses one row at a time. Keep the scalar norm for
+        # diagonal gaps at the rounding boundary and the original NaN behavior.
+        candidates = np.flatnonzero(~(gaps.max(axis=1) > axis_limit))
+        for offset in candidates:
+            if float(np.linalg.norm(gaps[offset])) > limit:
                 continue
+            j = i + 1 + int(offset)
+            mj = objects[j][1]
             d = min_surface_distance(mi, mj, n_points=800, search_limit_mm=search_lim)
             if d <= touch_tol_mm + 1e-4:
                 adj[i].append(j)
