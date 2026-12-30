@@ -703,3 +703,20 @@ def test_g013_inset_legs_under_non_square_top_are_one_body(tmp_path):
     bare = tmp_path / "bare_legs.gcode"
     bare.write_text(_loops_gcode(40, lambda z: legs), encoding="utf-8")
     assert len([f for f in _findings(check(bare, printer="p2s"), "G013") if not f.ok]) == 4
+
+
+def test_brim_repeated_layers_then_changed_bridge() -> None:
+    from shapely import box
+
+    from printlint.gcode.preflight import _join_islands
+
+    islands = [box(x, 0, x + 4, 4) for x in (0, 20, 40)]
+
+    def layer(z: float, end: float) -> list[list[float]]:
+        # No single move spans two islands. Crossing a grid boundary closes the gap.
+        return [[2, 2, end, 2, z], [11, 2, 22, 2, z], [41, 2, 43, 2, z]]
+
+    repeated = layer(2, 9.99999) + layer(3, 9.99999)
+    assert _join_islands(islands, np.array(repeated)) == [[0], [1], [2]]
+    changed = layer(4, 10.0)
+    assert _join_islands(islands, np.array(repeated + changed)) == [[0, 1], [2]]

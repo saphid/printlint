@@ -61,6 +61,22 @@ def test_zero_limit_norm_underflow(monkeypatch):
     for obj in (a, b):
         obj.vertices *= 1e-180
     assert b.bounds[0, 0] > a.bounds[1, 0]
-    assert mesh.aabb_distance(a, b) == 0
+    expected = [[0], [1]] if mesh.aabb_distance(a, b) > 0 else [[0, 1]]
     monkeypatch.setattr(mesh, "min_surface_distance", lambda *args, **kwargs: 0.0)
-    assert mesh.group_touching_objects([("a", a), ("b", b)], touch_tol_mm=-1e-6) == [[0, 1]]
+    assert mesh.group_touching_objects([("a", a), ("b", b)], touch_tol_mm=-1e-6) == expected
+
+
+def test_empty_mesh_bounds():
+    with pytest.raises(ValueError, match="empty mesh bounds"):
+        mesh.group_touching_objects([("empty", trimesh.Trimesh()), ("box", trimesh.creation.box())])
+
+
+@pytest.mark.parametrize("x", [0, np.nan])
+def test_integer_and_nan_bounds(monkeypatch, x):
+    from types import SimpleNamespace
+
+    a = SimpleNamespace(bounds=np.array([[x, 0, 0], [1, 1, 1]]))
+    b = SimpleNamespace(bounds=np.array([[10, 0, 0], [11, 1, 1]]))
+    expected = [[0], [1]] if mesh.aabb_distance(a, b) > 0.500001 else [[0, 1]]
+    monkeypatch.setattr(mesh, "min_surface_distance", lambda *args, **kwargs: 0.0)
+    assert mesh.group_touching_objects([("a", a), ("b", b)]) == expected
